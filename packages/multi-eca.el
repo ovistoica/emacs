@@ -11,7 +11,7 @@
 ;; `M-x multi-eca' opens the `*multi-eca*' buffer listing every active
 ;; ECA session and every chat buffer across all projects, grouped by
 ;; session, with live per-chat status (idle / running / needs
-;; attention), cursor-follow preview in a side window, fold support,
+;; attention / unread), cursor-follow preview in a side window, fold support,
 ;; and management commands (accept tool calls, new/close/rename chat,
 ;; permanent server-side delete, stop/restart session).
 ;;
@@ -187,6 +187,11 @@ configuration."
   "Face for chat lines waiting on the user (pending approval or question)."
   :group 'multi-eca)
 
+(defface multi-eca-chat-unread
+  '((t :inherit eca-chat-tab-unread-face))
+  "Face for chat lines with a finished response not yet seen."
+  :group 'multi-eca)
+
 (defface multi-eca-chevron
   '((t :inherit success :weight bold))
   "Face for the chevron marking the currently visited chat."
@@ -226,12 +231,14 @@ via `register-val-jump-to'.")
 ;;;; Entry collection
 
 (defun multi-eca--chat-status (buf)
-  "Return the status symbol `attention', `running' or `idle' for chat BUF."
+  "Return the status symbol for chat BUF.
+One of `attention', `running', `unread' or `idle'."
   (cond
    ((and (fboundp 'eca-chat--needs-attention-p)
          (eca-chat--needs-attention-p buf))
     'attention)
    ((eq (buffer-local-value 'eca-chat--chat-loading buf) t) 'running)
+   ((and (fboundp 'eca-chat-unread-p) (eca-chat-unread-p buf)) 'unread)
    (t 'idle)))
 
 (defun multi-eca--chat-usage ()
@@ -436,9 +443,11 @@ one; its usage-level faces take precedence over the dim face."
                               entries))
          (attention (seq-count (lambda (e) (eq (plist-get e :status) 'attention))
                                chats))
+         (unread (seq-count (lambda (e) (eq (plist-get e :status) 'unread))
+                            chats))
          (quota (multi-eca--quota-string chats))
-         (str (concat (format "%d sessions · %d chats · %d need input"
-                              sessions (length chats) attention)
+         (str (concat (format "%d sessions · %d chats · %d need input · %d unread"
+                              sessions (length chats) attention unread)
                       (if quota (concat " · " quota) ""))))
     (add-face-text-property 0 (length str) 'multi-eca-detail t str)
     str))
@@ -463,6 +472,7 @@ one; its usage-level faces take precedence over the dim face."
   (pcase status
     ('attention '("◉" "needs input" multi-eca-chat-attention))
     ('running '("●" "working" multi-eca-chat-running))
+    ('unread '("●" "unread" multi-eca-chat-unread))
     (_ '("○" "idle" multi-eca-chat-idle))))
 
 (defun multi-eca--non-empty (str)
