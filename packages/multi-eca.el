@@ -10,10 +10,11 @@
 ;;
 ;; `M-x multi-eca' opens the `*multi-eca*' buffer listing every active
 ;; ECA session and every chat buffer across all projects, grouped by
-;; session, with live per-chat status (idle / running / needs
-;; attention / unread), cursor-follow preview in a side window, fold support,
-;; and management commands (accept tool calls, new/close/rename chat,
-;; permanent server-side delete, stop/restart session).
+;; session, with live per-chat status (idle / running / needs approval /
+;; has a question / unread), elapsed time and current tool call,
+;; cursor-follow preview in a side window, fold support, and management
+;; commands (accept tool calls, new/close/rename chat, permanent
+;; server-side delete, stop/restart session).
 ;;
 ;; The dashboard renders from normalized entry plists collected by the
 ;; functions in `multi-eca-backends', keeping a thin seam for future
@@ -48,6 +49,7 @@
 (declare-function eca-chat-completion-at-point "eca-chat-context")
 (declare-function eca-chat--completion-type-at-point "eca-chat-context")
 (declare-function eca--quota-short-str "eca-util" (quota))
+(declare-function hl-line-highlight "hl-line" ())
 
 (defvar yank-media--registered-handlers)
 
@@ -204,14 +206,17 @@ configuration."
 Each function takes no arguments and returns a list of entry
 plists: group entries (:type group :name STR :detail STR
 :status SYM :session SESSION) followed by their chat entries
-\(:type chat :title STR :status SYM :detail STR :buffer BUF
-:session SESSION).")
+\(:type chat :title STR :status SYM :elapsed STR :activity STR
+:detail STR :buffer BUF :session SESSION).")
 
 (defvar multi-eca--collapsed (make-hash-table :test #'equal)
   "Hash table of collapsed group fold state, keyed by session id.")
 
 (defvar multi-eca--refresh-timer nil
   "Pending idle timer for a debounced dashboard refresh, or nil.")
+
+(defvar multi-eca--ticker-timer nil
+  "Repeating 1s timer advancing elapsed times in the dashboard, or nil.")
 
 (defvar multi-eca--preview-timer nil
   "Pending idle timer for a debounced chat preview, or nil.")
@@ -228,18 +233,79 @@ via `register-val-jump-to'.")
 (defvar-local multi-eca--follow t
   "Non-nil when moving point in the dashboard previews the chat at point.")
 
+(defvar-local multi-eca--tool-calls nil
+  "In-flight tool calls of this chat buffer, newest first.
+Each element is a list (ID LABEL TURN), TURN being the value of
+`eca-chat--prompt-start-time' when the call was recorded.")
+
 ;;;; Entry collection
 
 (defun multi-eca--chat-status (buf)
   "Return the status symbol for chat BUF.
-One of `attention', `running', `unread' or `idle'."
-  (cond
-   ((and (fboundp 'eca-chat--needs-attention-p)
-         (eca-chat--needs-attention-p buf))
-    'attention)
-   ((eq (buffer-local-value 'eca-chat--chat-loading buf) t) 'running)
-   ((and (fboundp 'eca-chat-unread-p) (eca-chat-unread-p buf)) 'unread)
-   (t 'idle)))
+One of `approval', `question', `running', `unread' or `idle'."
+  (pcase (and (fboundp 'eca-chat-status) (eca-chat-status buf))
+    ('waiting-approval 'approval)
+    ('waiting-answer 'question)
+    ('running 'running)
+    (_ (if (and (fboundp 'eca-chat-unread-p) (eca-chat-unread-p buf))
+           'unread
+         'idle))))
+
+(defun multi-eca--attention-status-p (status)
+  "Return non-nil when chat STATUS waits on the user.
+That is `approval' or `question'."
+  (memq status '(approval question)))
+
+(defun multi-eca--in-progress-status-p (status)
+  "Return non-nil when chat STATUS belongs to a turn in progress.
+That is `approval', `question' or `running'."
+  (memq status '(approval question running)))
+
+(defun multi-eca--tool-call-label (content)
+  "Return a short single-line label for tool call CONTENT, or nil.
+File edits read as \"FILE +ADDED -REMOVED\"; other calls use their
+`:summary', else the tool `:name'."
+  (let* ((details (plist-get content :details))
+         (path (multi-eca--non-empty (plist-get details :path)))
+         (summary (plist-get content :summary)))
+    (cond
+     ((and path (equal (plist-get details :type) "fileChange"))
+      (format "%s +%d -%d"
+              (file-name-nondirectory path)
+              (or (plist-get details :linesAdded) 0)
+              (or (plist-get details :linesRemoved) 0)))
+     ((multi-eca--non-empty (and (stringp summary) (string-clean-whitespace summary))))
+     ((multi-eca--non-empty (plist-get content :name))))))
+
+(defun multi-eca--on-tool-call (_session content)
+  "Track tool call CONTENT of the current chat buffer and refresh.
+Installed on `eca-chat-tool-call-functions'.  A requested or running
+call becomes the newest element of `multi-eca--tool-calls', dropping
+the calls left over from earlier turns; a finished or rejected call
+is removed."
+  (let ((id (plist-get content :id))
+        (turn eca-chat--prompt-start-time))
+    (pcase (plist-get content :type)
+      ((or "toolCallRun" "toolCallRunning")
+       (let ((label (multi-eca--tool-call-label content))
+             (others (seq-filter (pcase-lambda (`(,other-id ,_ ,other-turn))
+                                   (and (eq other-turn turn)
+                                        (not (equal other-id id))))
+                                 multi-eca--tool-calls)))
+         (setq multi-eca--tool-calls
+               (if label (cons (list id label turn) others) others))))
+      ((or "toolCalled" "toolCallRejected")
+       (setq multi-eca--tool-calls
+             (seq-remove (lambda (call) (equal (car call) id))
+                         multi-eca--tool-calls)))))
+  (multi-eca--schedule-refresh))
+
+(defun multi-eca--chat-activity (buf)
+  "Return the label of the newest in-flight tool call of chat BUF, or nil.
+Only the calls recorded during BUF's current turn count."
+  (let ((turn (buffer-local-value 'eca-chat--prompt-start-time buf)))
+    (cadr (seq-find (lambda (call) (eq (nth 2 call) turn))
+                    (buffer-local-value 'multi-eca--tool-calls buf)))))
 
 (defun multi-eca--chat-usage ()
   "Return the current chat buffer's per-chat usage string, or nil.
@@ -269,6 +335,8 @@ collapsed back for plain buffer text."
         :title (with-current-buffer buf
                  (substring-no-properties (eca-chat-title)))
         :status (multi-eca--chat-status buf)
+        :elapsed (and (fboundp 'eca-chat-elapsed-str) (eca-chat-elapsed-str buf))
+        :activity (multi-eca--chat-activity buf)
         :detail (multi-eca--chat-detail buf)
         :buffer buf
         :session session))
@@ -441,7 +509,8 @@ one; its usage-level faces take precedence over the dim face."
          (sessions (seq-count (lambda (e) (and (eq (plist-get e :type) 'group)
                                                (not (plist-get e :custom))))
                               entries))
-         (attention (seq-count (lambda (e) (eq (plist-get e :status) 'attention))
+         (attention (seq-count (lambda (e)
+                                 (multi-eca--attention-status-p (plist-get e :status)))
                                chats))
          (unread (seq-count (lambda (e) (eq (plist-get e :status) 'unread))
                             chats))
@@ -470,7 +539,8 @@ one; its usage-level faces take precedence over the dim face."
 (defun multi-eca--status-style (status)
   "Return (GLYPH WORD FACE) describing chat STATUS."
   (pcase status
-    ('attention '("◉" "needs input" multi-eca-chat-attention))
+    ('approval '("◉" "needs approval" multi-eca-chat-attention))
+    ('question '("◉" "has a question" multi-eca-chat-attention))
     ('running '("●" "working" multi-eca-chat-running))
     ('unread '("●" "unread" multi-eca-chat-unread))
     (_ '("○" "idle" multi-eca-chat-idle))))
@@ -479,12 +549,27 @@ one; its usage-level faces take precedence over the dim face."
   "Return STR when it is a non-empty string, else nil."
   (and (stringp str) (not (string-empty-p str)) str))
 
+(defun multi-eca--elapsed-label (status elapsed)
+  "Return the elapsed-time label for a chat with STATUS, or nil.
+ELAPSED is the string from `eca-chat-elapsed-str'; its trailing
+ellipsis is dropped.  A chat in progress shows the time so far,
+any other chat how long its last turn took."
+  (when-let* ((elapsed (multi-eca--non-empty elapsed))
+              (time (string-remove-suffix "…" elapsed)))
+    (if (multi-eca--in-progress-status-p status)
+        time
+      (concat "took " time))))
+
 (defun multi-eca--render-chat (entry)
   "Insert the two-line dashboard block for chat ENTRY.
 The first line holds the visited chevron, status glyph and title;
-the second the status word and detail."
-  (pcase-let* ((`(,glyph ,word ,face)
-                (multi-eca--status-style (plist-get entry :status)))
+the second the status word, elapsed time, current tool call (while
+the chat is in progress) and detail."
+  (pcase-let* ((status (plist-get entry :status))
+               (`(,glyph ,word ,face) (multi-eca--status-style status))
+               (elapsed (multi-eca--elapsed-label status (plist-get entry :elapsed)))
+               (activity (and (multi-eca--in-progress-status-p status)
+                              (multi-eca--non-empty (plist-get entry :activity))))
                (detail (multi-eca--non-empty (plist-get entry :detail)))
                (visited (when-let* ((buf (plist-get entry :buffer)))
                           (and (buffer-live-p buf) (get-buffer-window buf)))))
@@ -495,10 +580,10 @@ the second the status word and detail."
     (multi-eca--insert-line
      (concat "    "
              (propertize word 'face face)
-             (if detail
-                 (concat (propertize " · " 'face 'multi-eca-detail)
-                         (propertize detail 'face 'multi-eca-detail))
-               ""))
+             (propertize (mapconcat (lambda (part) (concat " · " part))
+                                    (delq nil (list elapsed activity detail))
+                                    "")
+                         'face 'multi-eca-detail))
      entry t)))
 
 (defun multi-eca--render-group (group chats)
@@ -554,18 +639,62 @@ Collapsed groups render only the header block."
       (forward-line (1- line)))))
 
 (defun multi-eca--refresh (&rest _)
-  "Re-collect entries and re-render the dashboard, preserving point."
+  "Re-collect entries and re-render the dashboard, preserving point.
+Each window keeps its scroll position and the line highlight is
+redrawn, so the 1s elapsed-time ticker does not disturb the view."
   (setq multi-eca--refresh-timer nil)
   (when-let* ((buf (get-buffer multi-eca-buffer-name)))
     (with-current-buffer buf
-      (let ((key (multi-eca--entry-key (multi-eca--entry-at-point)))
-            (line (line-number-at-pos))
-            (inhibit-read-only t))
+      (let* ((key (multi-eca--entry-key (multi-eca--entry-at-point)))
+             (line (line-number-at-pos))
+             (windows (get-buffer-window-list buf nil t))
+             (starts (mapcar #'window-start windows))
+             (inhibit-read-only t))
         (erase-buffer)
         (multi-eca--render (multi-eca--collect-entries))
         (multi-eca--restore-point key line)
-        (dolist (window (get-buffer-window-list buf nil t))
-          (set-window-point window (point)))))))
+        (cl-mapc (lambda (window start)
+                   (set-window-point window (point))
+                   (set-window-start window (min start (point-max)) t))
+                 windows starts)
+        ;; Erasing the buffer collapsed the hl-line overlay.
+        (when (bound-and-true-p hl-line-mode)
+          (hl-line-highlight)))))
+  (multi-eca--ensure-ticker))
+
+(defun multi-eca--any-chat-running-p ()
+  "Return non-nil when any chat of any session is loading."
+  (seq-some (lambda (session)
+              (seq-some (lambda (buf)
+                          (eq (buffer-local-value 'eca-chat--chat-loading buf) t))
+                        (multi-eca--session-live-chats session)))
+            (eca-vals eca--sessions)))
+
+(defun multi-eca--stop-ticker ()
+  "Cancel the elapsed-time ticker timer."
+  (when (timerp multi-eca--ticker-timer)
+    (cancel-timer multi-eca--ticker-timer))
+  (setq multi-eca--ticker-timer nil))
+
+(defun multi-eca--ensure-ticker ()
+  "Start or stop the 1s ticker based on visibility and running chats."
+  (if (and (get-buffer-window multi-eca-buffer-name t)
+           (multi-eca--any-chat-running-p))
+      (unless (timerp multi-eca--ticker-timer)
+        (setq multi-eca--ticker-timer
+              (run-with-timer 1 1 #'multi-eca--tick)))
+    (multi-eca--stop-ticker)))
+
+(defun multi-eca--tick ()
+  "Refresh the dashboard from the elapsed-time ticker.
+Skip the ticks run where the text must not change, see
+`eca--text-change-unsafe-p'.  Stop the ticker once the dashboard
+is no longer displayed."
+  (if (get-buffer-window multi-eca-buffer-name t)
+      (unless (and (fboundp 'eca--text-change-unsafe-p)
+                   (eca--text-change-unsafe-p))
+        (multi-eca--refresh))
+    (multi-eca--stop-ticker)))
 
 (defun multi-eca--schedule-refresh (&rest _)
   "Schedule a debounced dashboard refresh.
@@ -677,9 +806,13 @@ entry block is a candidate.  Return nil when no line matches."
   (eq (plist-get entry :type) 'chat))
 
 (defun multi-eca--attention-line-p (entry)
-  "Return non-nil when ENTRY is a chat entry needing attention."
+  "Return non-nil when ENTRY is a chat entry worth jumping to.
+That is a chat needing attention (approval or question) or with an
+unread response."
   (and (multi-eca--chat-line-p entry)
-       (eq (plist-get entry :status) 'attention)))
+       (let ((status (plist-get entry :status)))
+         (or (multi-eca--attention-status-p status)
+             (eq status 'unread)))))
 
 (defun multi-eca-next-chat ()
   "Move point to the next chat line."
@@ -696,18 +829,18 @@ entry block is a candidate.  Return nil when no line matches."
     (message "No more chats")))
 
 (defun multi-eca-next-attention ()
-  "Move point to the next chat line needing attention."
+  "Move point to the next chat needing attention or with an unread response."
   (interactive)
   (if-let* ((pos (multi-eca--find-line 1 #'multi-eca--attention-line-p)))
       (goto-char pos)
-    (message "No chats need attention")))
+    (message "No chats need attention or are unread")))
 
 (defun multi-eca-previous-attention ()
-  "Move point to the previous chat line needing attention."
+  "Move point to the previous chat needing attention or with an unread response."
   (interactive)
   (if-let* ((pos (multi-eca--find-line -1 #'multi-eca--attention-line-p)))
       (goto-char pos)
-    (message "No chats need attention")))
+    (message "No chats need attention or are unread")))
 
 ;;;; Commands
 
@@ -723,6 +856,7 @@ configuration and point captured by `multi-eca' before it went
 fullscreen, like `magit-quit'.  Falls back to `quit-window' when
 no configuration was saved."
   (interactive)
+  (multi-eca--stop-ticker)
   (let ((prev multi-eca--previous-window-configuration))
     (setq multi-eca--previous-window-configuration nil)
     (if prev
@@ -1362,6 +1496,7 @@ frame; \\<multi-eca-list-mode-map>\\[multi-eca-quit] restores it."
 ;;;; Global hooks (added once at load; refresh no-ops when buffer is absent)
 
 (add-hook 'eca-chat-session-status-changed-functions #'multi-eca--on-status-change)
+(add-hook 'eca-chat-tool-call-functions #'multi-eca--on-tool-call)
 (add-hook 'eca-after-initialize-hook #'multi-eca--schedule-refresh)
 (add-hook 'kill-buffer-hook #'multi-eca--on-chat-kill)
 (add-hook 'window-buffer-change-functions #'multi-eca--on-window-change)
