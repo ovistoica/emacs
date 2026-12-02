@@ -16,6 +16,12 @@
 ;; commands (accept tool calls, new/close/rename chat, permanent
 ;; server-side delete, stop/restart session).
 ;;
+;; Every chat takes exactly two lines.  The second is reserved for the
+;; tool call in flight, or for the approval or question the chat is
+;; waiting on, and stays empty otherwise, so rows never move.  The mode
+;; line details the chat at point (model, usage, folders).  The chat
+;; counts and the subscription quota are pinned in the header line.
+;;
 ;; The dashboard renders from normalized entry plists collected by the
 ;; functions in `multi-eca-backends', keeping a thin seam for future
 ;; non-ECA backends.
@@ -161,6 +167,22 @@ configuration."
   :type 'boolean
   :group 'multi-eca)
 
+(defcustom multi-eca-context-warning-percent 80
+  "Context usage, in percent, from which a chat line warns about it.
+Every chat line shows how full its context window is as \"ctx NN%\"
+next to its elapsed time: dim below this threshold, in the `warning'
+face from it and in the `error' face from 90%."
+  :type 'integer
+  :group 'multi-eca)
+
+(defcustom multi-eca-row-padding 0.3
+  "Extra height of each dashboard entry, padding the rows apart.
+A fraction of the default line height, split evenly above and below
+each entry (a group header or a chat), never between the two lines
+of a chat.  Zero disables the padding."
+  :type 'number
+  :group 'multi-eca)
+
 ;;;; Faces
 
 (defface multi-eca-group-heading
@@ -170,7 +192,7 @@ configuration."
 
 (defface multi-eca-detail
   '((t :inherit shadow))
-  "Face for dim detail text (folders, model, usage, summary)."
+  "Face for dim detail text (elapsed time, activity, context use, counts)."
   :group 'multi-eca)
 
 (defface multi-eca-chat-idle
@@ -204,13 +226,18 @@ configuration."
 (defvar multi-eca-backends (list #'multi-eca--eca-entries)
   "List of entry-collector functions rendered in the dashboard.
 Each function takes no arguments and returns a list of entry
-plists: group entries (:type group :name STR :detail STR
-:status SYM :session SESSION) followed by their chat entries
-\(:type chat :title STR :status SYM :elapsed STR :activity STR
-:detail STR :buffer BUF :session SESSION).")
+plists: group entries (:type group :name STR :status SYM
+:subtitle STR :custom BOOL :session SESSION :group-key KEY)
+followed by their chat entries (:type chat :title STR :status SYM
+:elapsed STR :activity STR :model STR :variant STR :usage STR
+:context-percent INT :folders LIST :buffer BUF :session SESSION
+:group-key KEY).")
 
 (defvar multi-eca--collapsed (make-hash-table :test #'equal)
   "Hash table of collapsed group fold state, keyed by session id.")
+
+(defvar multi-eca--rendered-width nil
+  "Width in columns the dashboard was last rendered for, or nil.")
 
 (defvar multi-eca--refresh-timer nil
   "Pending idle timer for a debounced dashboard refresh, or nil.")
@@ -322,24 +349,35 @@ collapsed back for plain buffer text."
         (when-let* ((str (eca-chat--usage-str)))
           (string-replace "%%" "%" (substring-no-properties str)))))))
 
-(defun multi-eca--chat-detail (buf)
-  "Return the model and usage detail string for chat BUF."
-  (with-current-buffer buf
-    (let* ((model eca-chat--selected-model)
-           (usage (multi-eca--chat-usage)))
-      (string-join (delq nil (list model usage)) " · "))))
+(defun multi-eca--model-name (model)
+  "Return MODEL, a \"provider/model\" id, without its provider, or nil."
+  (when (stringp model)
+    (multi-eca--non-empty (car (last (split-string model "/"))))))
+
+(defun multi-eca--percent (part total)
+  "Return PART as a rounded integer percentage of TOTAL, or nil.
+Nil when either is not a number or TOTAL is 0."
+  (when (and (numberp part) (numberp total) (not (zerop total)))
+    (round (* 100.0 part) total)))
 
 (defun multi-eca--chat-entry (session buf)
   "Return a chat entry plist for chat BUF belonging to SESSION."
-  (list :type 'chat
-        :title (with-current-buffer buf
-                 (substring-no-properties (eca-chat-title)))
-        :status (multi-eca--chat-status buf)
-        :elapsed (and (fboundp 'eca-chat-elapsed-str) (eca-chat-elapsed-str buf))
-        :activity (multi-eca--chat-activity buf)
-        :detail (multi-eca--chat-detail buf)
-        :buffer buf
-        :session session))
+  (with-current-buffer buf
+    (list :type 'chat
+          :title (substring-no-properties (eca-chat-title))
+          :status (multi-eca--chat-status buf)
+          :elapsed (and (fboundp 'eca-chat-elapsed-str) (eca-chat-elapsed-str buf))
+          :activity (multi-eca--chat-activity buf)
+          :model (multi-eca--model-name (if (fboundp 'eca-chat--model)
+                                            (eca-chat--model)
+                                          eca-chat--selected-model))
+          :variant (and (fboundp 'eca-chat--variant) (eca-chat--variant))
+          :usage (multi-eca--chat-usage)
+          :context-percent (multi-eca--percent eca-chat--session-tokens
+                                               eca-chat--session-limit-context)
+          :folders (eca--session-workspace-folders session)
+          :buffer buf
+          :session session)))
 
 (defun multi-eca--group-entry (session)
   "Return a group entry plist for SESSION."
@@ -348,7 +386,6 @@ collapsed back for plain buffer text."
                             ", ")))
     (list :type 'group
           :name (eca--session-project-name session)
-          :detail (format "%s" (eca--session-status session))
           :subtitle folders
           :status (eca--session-status session)
           :session session)))
@@ -394,10 +431,7 @@ identifying its group for fold bookkeeping."
                          (member (multi-eca--buffer-chat-id (cdr pair))
                                  (cdr group)))
                        pairs)))
-        (push (list :type 'group :custom t :name name
-                    :detail (format "(%d chat%s)" (length members)
-                                    (if (= 1 (length members)) "" "s"))
-                    :group-key name)
+        (push (list :type 'group :custom t :name name :group-key name)
               entries)
         (dolist (pair members)
           (push (plist-put (multi-eca--chat-entry (car pair) (cdr pair))
@@ -444,18 +478,49 @@ Chat entries use their buffer; group entries use their group key
 
 ;;;; Rendering
 
-(defun multi-eca--insert-line (text entry &optional continuation)
-  "Insert TEXT as a dashboard line carrying ENTRY as a text property.
-When ENTRY is nil the line carries no entry property.  When
-CONTINUATION is non-nil the line is also marked with the
-`multi-eca-continuation' property, i.e. as a non-first line of
-ENTRY's block."
-  (insert (if entry
-              (propertize text
-                          'multi-eca-entry entry
-                          'multi-eca-continuation (and continuation t))
-            text)
-          "\n"))
+(defun multi-eca--line-position (index count)
+  "Return the position of line INDEX in an entry block of COUNT lines.
+One of `only', `first', `last' and `middle'; INDEX counts from zero."
+  (cond
+   ((= count 1) 'only)
+   ((zerop index) 'first)
+   ((= index (1- count)) 'last)
+   (t 'middle)))
+
+(defun multi-eca--line-height (position)
+  "Return the `line-height' of the line at POSITION in its entry block.
+POSITION is one of `only', `first', `last' and `middle', see
+`multi-eca--line-position'.  Half of `multi-eca-row-padding' goes
+above the block and half below it, none between its lines: the only
+line of a block takes both halves, its first line the half above and
+its last line the half below.  Nil for a middle line and without
+padding."
+  (when (> multi-eca-row-padding 0)
+    (let ((half (+ 1.0 (/ multi-eca-row-padding 2.0))))
+      (pcase position
+        ('only (list half (+ 1.0 multi-eca-row-padding)))
+        ('first half)
+        ('last (list 1.0 half))))))
+
+(defun multi-eca--insert-block (lines entry)
+  "Insert the strings LINES as the dashboard block of ENTRY.
+Every line carries ENTRY as a text property and all but the first
+are marked with the `multi-eca-continuation' property.  When ENTRY
+is nil the lines carry neither.  The newline ending each line
+carries its padding, see `multi-eca--line-height'."
+  (let ((count (length lines)))
+    (seq-do-indexed
+     (lambda (text index)
+       (insert (if entry
+                   (propertize text
+                               'multi-eca-entry entry
+                               'multi-eca-continuation (> index 0))
+                 text)
+               (if-let* ((height (multi-eca--line-height
+                                  (multi-eca--line-position index count))))
+                   (propertize "\n" 'line-height height)
+                 "\n")))
+     lines)))
 
 (defun multi-eca--continuation-line-p ()
   "Return non-nil when the current line continues an entry block."
@@ -474,6 +539,43 @@ beginning of the line after the block.  Used as
       (while (and (not (eobp)) (multi-eca--continuation-line-p))
         (forward-line 1))
       (cons start (point)))))
+
+(defun multi-eca--window-width ()
+  "Return the width in columns the dashboard lines must fit in.
+That is the narrowest of the windows showing the dashboard buffer
+on any frame.  While it is not displayed, fall back to
+`multi-eca-sidebar-width'."
+  (if-let* ((buf (get-buffer multi-eca-buffer-name))
+            (windows (get-buffer-window-list buf nil t)))
+      (apply #'min (mapcar #'window-max-chars-per-line windows))
+    (if (floatp multi-eca-sidebar-width)
+        (round (* multi-eca-sidebar-width (frame-width)))
+      multi-eca-sidebar-width)))
+
+(defun multi-eca--truncate (str width)
+  "Return STR cut to at most WIDTH columns, ending in \"…\" when cut.
+Text properties of the kept part are preserved and the ellipsis
+carries the `face' of the last kept character."
+  (cond
+   ((<= width 0) "")
+   ((<= (string-width str) width) str)
+   (t (let* ((kept (truncate-string-to-width str (1- width)))
+             (face (and (not (string-empty-p kept))
+                        (get-text-property (1- (length kept)) 'face kept))))
+        (concat kept (if face (propertize "…" 'face face) "…"))))))
+
+(defun multi-eca--line (left right width)
+  "Return a dashboard line of WIDTH columns with LEFT and RIGHT at its edges.
+LEFT is truncated to leave RIGHT, flush right, one column of
+padding at the right edge and at least two columns in between.
+Without RIGHT the line is LEFT truncated to fit the padding."
+  (if-let* ((right (multi-eca--non-empty right))
+            (right-width (string-width right)))
+      (concat (multi-eca--truncate left (- width 1 right-width 2))
+              (propertize " " 'display
+                          `(space :align-to (- right ,(1+ right-width))))
+              right)
+    (multi-eca--truncate left (1- width))))
 
 (defun multi-eca--latest-quota (chats)
   "Return the most recently updated subscription quota among CHATS, or nil.
@@ -501,25 +603,50 @@ Keeps the usage-level faces set by `eca--quota-short-str'."
     (unless (string-empty-p str)
       str)))
 
-(defun multi-eca--summary-string (entries)
-  "Return the dim summary line text for ENTRIES.
-Ends with the account-wide subscription quota when a chat reported
-one; its usage-level faces take precedence over the dim face."
-  (let* ((chats (seq-filter (lambda (e) (eq (plist-get e :type) 'chat)) entries))
-         (sessions (seq-count (lambda (e) (and (eq (plist-get e :type) 'group)
-                                               (not (plist-get e :custom))))
-                              entries))
-         (attention (seq-count (lambda (e)
-                                 (multi-eca--attention-status-p (plist-get e :status)))
-                               chats))
-         (unread (seq-count (lambda (e) (eq (plist-get e :status) 'unread))
-                            chats))
-         (quota (multi-eca--quota-string chats))
-         (str (concat (format "%d sessions · %d chats · %d need input · %d unread"
-                              sessions (length chats) attention unread)
-                      (if quota (concat " · " quota) ""))))
-    (add-face-text-property 0 (length str) 'multi-eca-detail t str)
-    str))
+(defun multi-eca--mode-line-escape (str)
+  "Return STR with every `%' doubled, to show literally in the mode line.
+Text properties of STR are kept."
+  (replace-regexp-in-string "%" (lambda (m) (concat m m)) str t t))
+
+(defun multi-eca--count-labels (entries)
+  "Return the propertized chat count labels for ENTRIES.
+In order: the chats needing the user (approval or question), working,
+unread and idle, each in its status face; zero counts are skipped.
+Without any chat the only label is \"no chats\"."
+  (let* ((chats (seq-filter #'multi-eca--chat-line-p entries))
+         (count (lambda (pred)
+                  (seq-count (lambda (chat) (funcall pred (plist-get chat :status)))
+                             chats)))
+         (attention (funcall count #'multi-eca--attention-status-p))
+         (working (funcall count (lambda (status) (eq status 'running))))
+         (unread (funcall count (lambda (status) (eq status 'unread))))
+         (idle (- (length chats) attention working unread)))
+    (if (null chats)
+        (list (propertize "no chats" 'face 'multi-eca-detail))
+      (seq-keep (pcase-lambda (`(,n ,label ,face))
+                  (unless (zerop n)
+                    (propertize (format "%d %s" n label) 'face face)))
+                `((,attention ,(if (= attention 1) "needs you" "need you")
+                              multi-eca-chat-attention)
+                  (,working "working" multi-eca-chat-running)
+                  (,unread "unread" multi-eca-chat-unread)
+                  (,idle "idle" multi-eca-detail))))))
+
+(defun multi-eca--header-line (entries)
+  "Return the summary of ENTRIES pinned in the dashboard header line.
+Holds the chat counts from `multi-eca--count-labels', lined up with
+the buffer text, and flush right the account-wide subscription quota
+when a chat reported one, keeping its usage-level faces."
+  (let ((quota (multi-eca--quota-string
+                (seq-filter #'multi-eca--chat-line-p entries))))
+    (multi-eca--mode-line-escape
+     (concat (propertize " " 'display '(space :align-to 0))
+             (string-join (multi-eca--count-labels entries) "   ")
+             (and quota
+                  (concat (propertize " " 'display
+                                      `(space :align-to
+                                              (- right ,(1+ (string-width quota)))))
+                          quota))))))
 
 (defun multi-eca--partition-groups (entries)
   "Partition flat ENTRIES into a list of (GROUP . CHATS) conses."
@@ -537,96 +664,181 @@ one; its usage-level faces take precedence over the dim face."
     (nreverse result)))
 
 (defun multi-eca--status-style (status)
-  "Return (GLYPH WORD FACE) describing chat STATUS."
+  "Return (GLYPH FACE VERB) describing chat STATUS.
+VERB is what the chat waits for the user to do, or nil."
   (pcase status
-    ('approval '("◉" "needs approval" multi-eca-chat-attention))
-    ('question '("◉" "has a question" multi-eca-chat-attention))
-    ('running '("●" "working" multi-eca-chat-running))
-    ('unread '("●" "unread" multi-eca-chat-unread))
-    (_ '("○" "idle" multi-eca-chat-idle))))
+    ('approval '("◉" multi-eca-chat-attention "approve"))
+    ('question '("◉" multi-eca-chat-attention "answer"))
+    ('running '("●" multi-eca-chat-running nil))
+    ('unread '("●" multi-eca-chat-unread nil))
+    (_ '("○" multi-eca-chat-idle nil))))
 
 (defun multi-eca--non-empty (str)
   "Return STR when it is a non-empty string, else nil."
   (and (stringp str) (not (string-empty-p str)) str))
 
-(defun multi-eca--elapsed-label (status elapsed)
-  "Return the elapsed-time label for a chat with STATUS, or nil.
+(defun multi-eca--elapsed-label (elapsed)
+  "Return the elapsed-time label for ELAPSED, or nil when there is none.
 ELAPSED is the string from `eca-chat-elapsed-str'; its trailing
-ellipsis is dropped.  A chat in progress shows the time so far,
-any other chat how long its last turn took."
-  (when-let* ((elapsed (multi-eca--non-empty elapsed))
-              (time (string-remove-suffix "…" elapsed)))
-    (if (multi-eca--in-progress-status-p status)
-        time
-      (concat "took " time))))
+ellipsis is dropped."
+  (when-let* ((elapsed (multi-eca--non-empty elapsed)))
+    (string-remove-suffix "…" elapsed)))
 
-(defun multi-eca--render-chat (entry)
-  "Insert the two-line dashboard block for chat ENTRY.
-The first line holds the visited chevron, status glyph and title;
-the second the status word, elapsed time, current tool call (while
-the chat is in progress) and detail."
+(defun multi-eca--context-face (percent)
+  "Return the face for a context window PERCENT full.
+Dim below `multi-eca-context-warning-percent', `warning' from it
+and `error' from 90%."
+  (cond
+   ((>= percent 90) 'error)
+   ((>= percent multi-eca-context-warning-percent) 'warning)
+   (t 'multi-eca-detail)))
+
+(defun multi-eca--chat-right (entry)
+  "Return the right-aligned text of chat ENTRY's line, or nil.
+That is how full its context window is, in its
+`multi-eca--context-face', then its elapsed time, dim unless the
+chat is mid-turn.  Either part may be missing."
+  (let ((percent (plist-get entry :context-percent))
+        (elapsed (multi-eca--elapsed-label (plist-get entry :elapsed))))
+    (multi-eca--non-empty
+     (string-join
+      (delq nil
+            (list (and percent
+                       (propertize (format "ctx %d%%" percent)
+                                   'face (multi-eca--context-face percent)))
+                  (if (multi-eca--in-progress-status-p (plist-get entry :status))
+                      elapsed
+                    (and elapsed (propertize elapsed 'face 'multi-eca-detail)))))
+      "  "))))
+
+(defun multi-eca--chat-activity-text (entry)
+  "Return what chat ENTRY does or waits for, with its faces, or nil.
+A chat waiting on the user reads as what to do, in its status face,
+then after two spaces the tool call waiting for it, without a face,
+e.g. \"approve  $ git push\".  A running chat reads as its current
+tool call, dim.  Any other chat has no text."
   (pcase-let* ((status (plist-get entry :status))
-               (`(,glyph ,word ,face) (multi-eca--status-style status))
-               (elapsed (multi-eca--elapsed-label status (plist-get entry :elapsed)))
-               (activity (and (multi-eca--in-progress-status-p status)
-                              (multi-eca--non-empty (plist-get entry :activity))))
-               (detail (multi-eca--non-empty (plist-get entry :detail)))
+               (`(,_ ,face ,verb) (multi-eca--status-style status))
+               (activity (multi-eca--non-empty (plist-get entry :activity))))
+    (cond
+     (verb (concat (propertize verb 'face face)
+                   (and activity (concat "  " activity))))
+     ((and activity (eq status 'running))
+      (propertize activity 'face 'multi-eca-detail)))))
+
+(defun multi-eca--chat-activity-line (entry width)
+  "Return the second line of chat ENTRY, WIDTH columns wide.
+That is four spaces, then `multi-eca--chat-activity-text' cut to
+fit.  Without that text the line is the four spaces alone."
+  (multi-eca--truncate (concat "    " (multi-eca--chat-activity-text entry))
+                       (1- width)))
+
+(defun multi-eca--render-chat (entry width)
+  "Insert the two dashboard lines of chat ENTRY, WIDTH columns wide.
+The first holds the visited chevron, status glyph and title, and
+flush right `multi-eca--chat-right'.  The second is
+`multi-eca--chat-activity-line': it is reserved for every chat, so
+rows never shift when a tool call starts or ends."
+  (pcase-let* ((`(,glyph ,face ,_) (multi-eca--status-style (plist-get entry :status)))
                (visited (when-let* ((buf (plist-get entry :buffer)))
                           (and (buffer-live-p buf) (get-buffer-window buf)))))
-    (multi-eca--insert-line
-     (concat (if visited (propertize "> " 'face 'multi-eca-chevron) "  ")
-             (propertize (concat glyph " " (plist-get entry :title)) 'face face))
-     entry)
-    (multi-eca--insert-line
-     (concat "    "
-             (propertize word 'face face)
-             (propertize (mapconcat (lambda (part) (concat " · " part))
-                                    (delq nil (list elapsed activity detail))
-                                    "")
-                         'face 'multi-eca-detail))
-     entry t)))
+    (multi-eca--insert-block
+     (list (multi-eca--line
+            (concat (if visited (propertize "> " 'face 'multi-eca-chevron) "  ")
+                    (propertize (concat glyph " " (plist-get entry :title)) 'face face))
+            (multi-eca--chat-right entry)
+            width)
+           (multi-eca--chat-activity-line entry width))
+     entry)))
 
-(defun multi-eca--render-group (group chats)
-  "Insert the header block for GROUP followed by its CHATS entries.
-The header is followed by the group's subtitle line, when any.
-Collapsed groups render only the header block."
+(defun multi-eca--render-group (group chats width)
+  "Insert the header line for GROUP, WIDTH columns wide, then its CHATS.
+The header shows flush right the chat count of a collapsed group,
+else the session status unless it is `started'.  Collapsed groups
+render only the header line; an expanded group without chats says
+so on a second line of its header block."
   (let* ((key (plist-get group :group-key))
          (collapsed (and key (gethash key multi-eca--collapsed)))
-         (detail (multi-eca--non-empty (plist-get group :detail)))
-         (subtitle (multi-eca--non-empty (plist-get group :subtitle))))
-    (multi-eca--insert-line
-     (concat (propertize (format "%s %s"
-                                 (if collapsed "▶" "▼")
-                                 (plist-get group :name))
-                         'face 'multi-eca-group-heading)
-             (if detail
-                 (concat "  " (propertize detail 'face 'multi-eca-detail))
-               ""))
+         (status (plist-get group :status))
+         (right (cond
+                 (collapsed (format "%d chat%s" (length chats)
+                                    (if (= 1 (length chats)) "" "s")))
+                 ((and status (not (eq status 'started))) (format "%s" status)))))
+    (multi-eca--insert-block
+     (cons (multi-eca--line
+            (propertize (format "%s %s" (if collapsed "▶" "▼") (plist-get group :name))
+                        'face 'multi-eca-group-heading)
+            (and right (propertize right 'face 'multi-eca-detail))
+            width)
+           (unless (or collapsed chats)
+             (list (propertize "  (no chats yet)" 'face 'multi-eca-detail))))
      group)
-    (when subtitle
-      (multi-eca--insert-line
-       (propertize (concat "  " subtitle) 'face 'multi-eca-detail)
-       group t))
     (unless collapsed
-      (if chats
-          (dolist (chat chats)
-            (multi-eca--render-chat chat))
-        (multi-eca--insert-line
-         (propertize "  (no chats yet)" 'face 'multi-eca-detail)
-         group t)))
-    (insert "\n")))
+      (dolist (chat chats)
+        (multi-eca--render-chat chat width)))))
 
-(defun multi-eca--render (entries)
-  "Render ENTRIES into the current (empty) dashboard buffer."
-  (multi-eca--insert-line (multi-eca--summary-string entries) nil)
-  (insert "\n")
-  (dolist (group (multi-eca--partition-groups entries))
-    (multi-eca--render-group (car group) (cdr group))))
+(defun multi-eca--render (entries width)
+  "Render ENTRIES into the current (empty) dashboard buffer.
+Lines are laid out for WIDTH columns and groups are separated by
+one blank line."
+  (if-let* ((groups (multi-eca--partition-groups entries)))
+      (seq-do-indexed (pcase-lambda (`(,group . ,chats) index)
+                        (unless (zerop index)
+                          (insert "\n"))
+                        (multi-eca--render-group group chats width))
+                      groups)
+    (multi-eca--insert-block
+     (list (propertize "No ECA sessions.  Start one with M-x eca."
+                       'face 'multi-eca-detail))
+     nil)))
+
+(defun multi-eca--folders-label (folders)
+  "Return FOLDERS shortened to the first one and a count of the rest.
+Nil without folders."
+  (when folders
+    (concat (abbreviate-file-name (car folders))
+            (and (cdr folders) (format " +%d" (length (cdr folders)))))))
+
+(defun multi-eca--inspector-string (entry)
+  "Return the details of ENTRY shown in the dashboard mode line.
+A chat shows its model, variant, usage and workspace folders; a
+group its folders, else its name.  Empty without an entry."
+  (pcase (plist-get entry :type)
+    ('chat (string-join
+            (seq-keep #'multi-eca--non-empty
+                      (list (plist-get entry :model)
+                            (plist-get entry :variant)
+                            (plist-get entry :usage)
+                            (multi-eca--folders-label (plist-get entry :folders))))
+            " · "))
+    ('group (or (multi-eca--non-empty (plist-get entry :subtitle))
+                (plist-get entry :name)))
+    (_ "")))
+
+(defun multi-eca--mode-line ()
+  "Return the mode line text detailing the entry at point.
+It runs during redisplay, so an error yields an empty string."
+  (condition-case nil
+      (multi-eca--mode-line-escape
+       (multi-eca--inspector-string (multi-eca--entry-at-point)))
+    (error "")))
 
 ;;;; Refresh
 
-(defun multi-eca--restore-point (key line)
-  "Move point to the line whose entry matches KEY, else to LINE."
+(defun multi-eca--block-offset ()
+  "Return how many lines point is below the first line of its entry block."
+  (save-excursion
+    (let ((offset 0))
+      (while (and (multi-eca--continuation-line-p)
+                  (zerop (forward-line -1)))
+        (setq offset (1+ offset)))
+      offset)))
+
+(defun multi-eca--restore-point (key line &optional offset)
+  "Move point to the line whose entry matches KEY, else to LINE.
+With OFFSET, then move that many lines down inside the entry's
+block, stopping at its last line, so point stays on the reserved
+line of a chat across refreshes."
   (goto-char (point-min))
   (let ((found nil))
     (when key
@@ -634,7 +846,12 @@ Collapsed groups render only the header block."
         (if (equal key (multi-eca--entry-key (multi-eca--entry-at-point)))
             (setq found t)
           (forward-line 1))))
-    (unless found
+    (if found
+        (dotimes (_ (or offset 0))
+          (when (save-excursion
+                  (and (zerop (forward-line 1))
+                       (multi-eca--continuation-line-p)))
+            (forward-line 1)))
       (goto-char (point-min))
       (forward-line (1- line)))))
 
@@ -647,12 +864,17 @@ redrawn, so the 1s elapsed-time ticker does not disturb the view."
     (with-current-buffer buf
       (let* ((key (multi-eca--entry-key (multi-eca--entry-at-point)))
              (line (line-number-at-pos))
+             (offset (multi-eca--block-offset))
              (windows (get-buffer-window-list buf nil t))
              (starts (mapcar #'window-start windows))
+             (width (multi-eca--window-width))
+             (entries (multi-eca--collect-entries))
              (inhibit-read-only t))
         (erase-buffer)
-        (multi-eca--render (multi-eca--collect-entries))
-        (multi-eca--restore-point key line)
+        (multi-eca--render entries width)
+        (setq multi-eca--rendered-width width)
+        (setq-local header-line-format (multi-eca--header-line entries))
+        (multi-eca--restore-point key line offset)
         (cl-mapc (lambda (window start)
                    (set-window-point window (point))
                    (set-window-start window (min start (point-max)) t))
@@ -727,6 +949,13 @@ Keeps the currently-visited chevron accurate when chat windows are
 shown or hidden through any code path (RET, preview, `C-x 1',
 window deletions)."
   (when (get-buffer-window multi-eca-buffer-name t)
+    (multi-eca--schedule-refresh)))
+
+(defun multi-eca--on-window-size-change (_window)
+  "Schedule a refresh when the dashboard no longer fits its window.
+Installed buffer-locally on `window-size-change-functions'; lines
+are laid out for a fixed width, see `multi-eca--rendered-width'."
+  (unless (eql (multi-eca--window-width) multi-eca--rendered-width)
     (multi-eca--schedule-refresh)))
 
 (defun multi-eca--revert (&rest _)
@@ -1455,8 +1684,16 @@ Kills the compose buffer afterwards."
   (setq-local truncate-lines t
               revert-buffer-function #'multi-eca--revert)
   (setq-local hl-line-range-function #'multi-eca--entry-range)
+  ;; Details of the entry at point; `mode-line-misc-info' is kept for
+  ;; the global indicators living there.
+  (setq-local mode-line-format
+              (if (boundp 'mode-line-format-right-align)
+                  '(" " (:eval (multi-eca--mode-line))
+                    mode-line-format-right-align mode-line-misc-info " ")
+                '(" " (:eval (multi-eca--mode-line)) "  " mode-line-misc-info)))
   (hl-line-mode 1)
-  (add-hook 'post-command-hook #'multi-eca--post-command nil t))
+  (add-hook 'post-command-hook #'multi-eca--post-command nil t)
+  (add-hook 'window-size-change-functions #'multi-eca--on-window-size-change nil t))
 
 ;;;###autoload
 (defun multi-eca ()
@@ -1481,7 +1718,9 @@ frame; \\<multi-eca-list-mode-map>\\[multi-eca-quit] restores it."
         (setq multi-eca--previous-window-configuration
               (list (current-window-configuration) (point-marker)))
         (multi-eca--single-main-window))
-      (pop-to-buffer buf (multi-eca--list-display-action)))
+      (pop-to-buffer buf (multi-eca--list-display-action))
+      ;; Lay the lines out again, now for the width of the real window.
+      (multi-eca--refresh))
     (with-current-buffer buf
       (unless (multi-eca--chat-line-p (multi-eca--entry-at-point))
         (when-let* ((pos (save-excursion
