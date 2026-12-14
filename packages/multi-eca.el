@@ -1660,6 +1660,8 @@ Kills the compose buffer afterwards."
     (define-key map (kbd "f") #'multi-eca-toggle-follow)
     (define-key map (kbd "a") #'multi-eca-accept-tool-calls)
     (define-key map (kbd "+") #'multi-eca-new-chat)
+    ;; Same key as `eca-chat-new' in eca chat buffers.
+    (define-key map (kbd "C-c C-n") #'multi-eca-new-chat)
     (define-key map (kbd "k") #'multi-eca-close-chat)
     (define-key map (kbd "D") #'multi-eca-delete-chat)
     (define-key map (kbd "G") #'multi-eca-group-menu)
