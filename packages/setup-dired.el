@@ -70,6 +70,32 @@ Dired directory in Nautilus."
        (t (dired-do-open)))))
   (define-key dired-mode-map (kbd "E") 'dired-do-open-or-nautilus))
 
+;; Annotate images (arrows, text, ...) with Omasnap, Omarchy's screenshot editor.
+(defun my/annotate-image (&optional file)
+  "Open image FILE in the Omasnap annotation editor.
+Interactively, use the image at point in Dired, or the file visited by
+the current buffer (e.g. in `image-mode').  Omasnap edits the image in a
+separate window; Emacs is not blocked."
+  (interactive)
+  (let ((file (expand-file-name
+               (or file
+                   (and (derived-mode-p 'dired-mode) (dired-get-filename nil t))
+                   buffer-file-name
+                   (user-error "No image at point")))))
+    (unless (executable-find "omasnap")
+      (user-error "Omasnap is not installed (Omarchy only)"))
+    (unless (and (file-regular-p file)
+                 (string-match-p (image-file-name-regexp) file))
+      (user-error "Not an image file: %s" (file-name-nondirectory file)))
+    (start-process "omasnap" nil "omasnap" "--file" file)
+    (message "Annotating %s" (file-name-nondirectory file))))
+
+(with-eval-after-load 'dired
+  (define-key dired-mode-map (kbd "C-c a") #'my/annotate-image))
+
+(with-eval-after-load 'image-mode
+  (define-key image-mode-map (kbd "C-c a") #'my/annotate-image))
+
 ;; Nicer navigation also in writeable dired
 (with-eval-after-load 'wdired
   (define-key wdired-mode-map (kbd "C-a") 'dired-back-to-start-of-files)
