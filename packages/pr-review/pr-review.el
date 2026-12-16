@@ -280,6 +280,127 @@ remote-tracking ref of the clone moves."
       (pr-review-magit-show worktree)
       (message "#%s: review opened in %s" id (abbreviate-file-name worktree)))))
 
+;;;; Review notes
+
+(defun pr-review--current-review ()
+  "Return the review of `default-directory' as (:worktree DIR :git-dir DIR).
+Signal a `user-error' outside a review worktree."
+  (unless (pr-review-magit-review-worktree-p)
+    (user-error "Not in a review worktree"))
+  (list :worktree (file-name-as-directory (magit-toplevel))
+        :git-dir (file-name-as-directory (magit-gitdir))))
+
+(defun pr-review--reviewed-commit (review)
+  "Return the reviewed commit of REVIEW, a plist of `pr-review--current-review'.
+It is `refs/pr-review/<id>/tip'.  Return nil when it cannot be read."
+  (let* ((git-dir (plist-get review :git-dir))
+         (state (pr-review-git-read-state
+                 (expand-file-name pr-review-git-state-file-name git-dir)))
+         (result (pr-review-git-run (plist-get review :worktree) "rev-parse" "--verify"
+                                    (concat (pr-review-git-ref (plist-get state :id) "tip")
+                                            "^{commit}"))))
+    (when (eql 0 (plist-get result :exit))
+      (string-trim (plist-get result :out)))))
+
+(defun pr-review--note-source ()
+  "Return (ORIGIN . DATA) for a note on point or region in this buffer.
+See `pr-review-notes-location'."
+  (if (derived-mode-p 'magit-mode)
+      (pr-review-magit-note-source)
+    (user-error "Write a note from the review status buffer")))
+
+(defun pr-review--note-label (note)
+  "Return NOTE as `<id>  <place>  <first line of the instruction>'."
+  (format "%d  %s  %s" (plist-get note :id) (pr-review-notes-place note)
+          (car (split-string (plist-get note :instruction) "\n"))))
+
+(defun pr-review--choose-note (review)
+  "Return the unsent note at point in REVIEW, or ask for one.
+REVIEW is a plist of `pr-review--current-review'.  The note at point is
+the note section at point in the status buffer.  Signal a `user-error'
+when the review has no unsent note."
+  (let* ((git-dir (plist-get review :git-dir))
+         (id (and (derived-mode-p 'magit-mode) (pr-review-magit-note-at-point))))
+    (or (and id (pr-review-notes-get git-dir id))
+        (let ((choices (mapcar (lambda (note) (cons (pr-review--note-label note) note))
+                               (pr-review-notes-unsent (pr-review-notes-read git-dir)))))
+          (unless choices
+            (user-error "This review has no notes"))
+          (cdr (assoc (completing-read "Note: " choices nil t) choices))))))
+
+;;;###autoload
+(defun pr-review-note-new ()
+  "Write a review note on the hunk, the file heading or the region at point.
+The note points at the hunk's new-side lines, the selected lines, or the
+whole file.  A selection of only removed lines, and a deleted file, give
+a note on the old side.  Type the instruction for the agent in the
+compose buffer that opens."
+  (interactive)
+  (let* ((review (pr-review--current-review))
+         (worktree (plist-get review :worktree))
+         (git-dir (plist-get review :git-dir))
+         (source (pr-review--note-source))
+         (location (pr-review-notes-location (car source) (cdr source)))
+         (code (pr-review-notes-code worktree location))
+         (commit (pr-review--reviewed-commit review)))
+    (deactivate-mark)
+    (pr-review-notes-compose
+     (pr-review-notes-place location) code nil
+     (lambda (instruction)
+       (let ((note (pr-review-notes-add
+                    git-dir
+                    (append (seq-take location 12)
+                            (list :code code
+                                  :diff (plist-get location :diff)
+                                  :instruction instruction
+                                  :commit commit
+                                  :created (format-time-string "%FT%T%:z"))))))
+         (pr-review-magit-refresh-status worktree)
+         (message "Note %d on %s saved" (plist-get note :id) (pr-review-notes-place note)))))))
+
+(defun pr-review-note-edit ()
+  "Edit the instruction of the review note at point, or of a chosen note."
+  (interactive)
+  (let* ((review (pr-review--current-review))
+         (note (pr-review--choose-note review))
+         (id (plist-get note :id)))
+    (pr-review-notes-compose
+     (pr-review-notes-place note) (plist-get note :code) (plist-get note :instruction)
+     (lambda (instruction)
+       (let ((stored (or (pr-review-notes-get (plist-get review :git-dir) id)
+                         (user-error "Note %d was deleted meanwhile" id))))
+         (pr-review-notes-replace (plist-get review :git-dir)
+                                  (plist-put (copy-sequence stored) :instruction instruction))
+         (pr-review-magit-refresh-status (plist-get review :worktree))
+         (message "Note %d edited" id))))))
+
+(defun pr-review-note-delete ()
+  "Delete the review note at point, or a chosen note, after confirmation."
+  (interactive)
+  (let* ((review (pr-review--current-review))
+         (note (pr-review--choose-note review)))
+    (when (y-or-n-p (format "Delete note %d on %s? "
+                            (plist-get note :id) (pr-review-notes-place note)))
+      (pr-review-notes-delete (plist-get review :git-dir) (plist-get note :id))
+      (pr-review-magit-refresh-status (plist-get review :worktree))
+      (message "Note %d deleted" (plist-get note :id)))))
+
+(defun pr-review-note-visit ()
+  "Visit the code of the review note at point, or of a chosen note.
+A note on the new side visits the file of the review worktree.  A note
+on the old side visits the file in `HEAD', the merge-base, read-only."
+  (interactive)
+  (let* ((review (pr-review--current-review))
+         (note (pr-review--choose-note review))
+         (lines (plist-get note :lines))
+         (default-directory (plist-get review :worktree)))
+    (if (eq (plist-get note :side) 'old)
+        (magit-find-file "HEAD" (plist-get note :file))
+      (find-file (expand-file-name (plist-get note :file))))
+    (when lines
+      (goto-char (point-min))
+      (forward-line (1- (car lines))))))
+
 ;;;; Menu
 
 ;;;###autoload (autoload 'pr-review-menu "pr-review" nil t)
@@ -287,7 +408,11 @@ remote-tracking ref of the clone moves."
   "Act on the review of the current review worktree.
 `C-c r' opens it in the review status buffer.  Each command adds its
 suffix to the Notes or the Review group."
-  [["Notes"]
+  [["Notes"
+    ("n" "New note" pr-review-note-new)
+    ("e" "Edit note" pr-review-note-edit)
+    ("k" "Delete note" pr-review-note-delete)
+    ("v" "Visit note's code" pr-review-note-visit)]
    ["Review"
     ("o" "Open a review" pr-review-open)]])
 

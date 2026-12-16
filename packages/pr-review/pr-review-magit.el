@@ -18,8 +18,13 @@
 
 (require 'magit)
 (require 'pr-review-git)
+(require 'pr-review-notes)
 
 (declare-function pr-review-menu "pr-review" ())
+(declare-function pr-review-note-new "pr-review" ())
+(declare-function pr-review-note-edit "pr-review" ())
+(declare-function pr-review-note-delete "pr-review" ())
+(declare-function pr-review-note-visit "pr-review" ())
 
 ;;;; Internals
 
@@ -99,6 +104,7 @@ inserts nothing."
 (defvar pr-review-magit-status-sections
   '(pr-review-magit-add-untracked
     magit-insert-error-header
+    pr-review-magit-insert-notes
     pr-review-magit-insert-to-review
     pr-review-magit-insert-reviewed)
   "Section inserters of the status buffer of a review worktree, in order.
@@ -188,6 +194,153 @@ window."
           (goto-char (point-min))
           (forward-line (1- line)))))))
 
+;;;; Review notes
+
+(defun pr-review-magit--file-status (file-section)
+  "Return the status of the file of FILE-SECTION in its diff.
+It is `new', `deleted', `renamed' or `modified'."
+  (let ((header (oref file-section header))
+        (source (oref file-section source)))
+    (cond ((and (stringp header) (string-match-p "^new file mode" header)) 'new)
+          ((and (stringp header) (string-match-p "^deleted file mode" header)) 'deleted)
+          ((and source (not (equal source (oref file-section value)))) 'renamed)
+          (t 'modified))))
+
+(defun pr-review-magit--head-path (path)
+  "Return the path in `HEAD' of PATH in the index, when the index renamed it.
+Return nil when the index has no rename to PATH."
+  (let ((items (magit-git-items "diff" "--cached" "-M" "--name-status" "-z"))
+        found)
+    ;; Each entry is a status, then one path, or two for a rename or copy.
+    (while (and items (not found))
+      (let ((status (pop items)))
+        (if (string-match-p "\\`[RC]" status)
+            (let ((old (pop items))
+                  (new (pop items)))
+              (when (and (string-prefix-p "R" status) (equal new path))
+                (setq found old)))
+          (pop items))))
+    found))
+
+(defun pr-review-magit--hunks (cached &rest paths)
+  "Return the ranges of `git diff -U0 -M -- PATHS', with `--cached' when CACHED.
+See `pr-review-notes-parse-hunks'."
+  (pr-review-notes-parse-hunks
+   (or (magit-git-output "diff" (and cached "--cached") "-U0" "-M" "--no-ext-diff"
+                         "--no-color" "--" (delete-dups (delq nil paths)))
+       "")))
+
+(defun pr-review-magit--file-data (file-section)
+  "Return the note data common to every origin, for FILE-SECTION.
+See `pr-review-notes-location'."
+  (let* ((file (oref file-section value))
+         (source (oref file-section source))
+         (old-file (or (and source (not (equal source file)) source)
+                       (and (eq (magit-diff-type file-section) 'unstaged)
+                            (pr-review-magit--head-path file)))))
+    (list :file file
+          :old-file old-file
+          :status (if old-file 'renamed (pr-review-magit--file-status file-section)))))
+
+(defun pr-review-magit--hunk-data (hunk)
+  "Return the note data of the stock HUNK, and of the region in it.
+See `pr-review-notes--stock-location'."
+  (let* ((data (pr-review-magit--file-data (oref hunk parent)))
+         (file (plist-get data :file))
+         (old-file (or (plist-get data :old-file) file))
+         (body (split-string (buffer-substring-no-properties (oref hunk content) (oref hunk end))
+                             "\n"))
+         (body (if (equal (car (last body)) "") (butlast body) body))
+         (line-index (lambda (position)
+                       (min (1- (length body))
+                            (count-lines (oref hunk content)
+                                         (save-excursion (goto-char position)
+                                                         (line-beginning-position)))))))
+    (append data
+            (list :section (magit-diff-type hunk)
+                  :from-start (car (oref hunk from-range))
+                  :to-start (car (oref hunk to-range))
+                  :body body
+                  :selected (and (magit-section-internal-region-p hunk)
+                                 (cons (funcall line-index (region-beginning))
+                                       (funcall line-index (region-end))))
+                  :staged-hunks (pr-review-magit--hunks t old-file file)
+                  :unstaged-hunks (pr-review-magit--hunks nil file)))))
+
+(defun pr-review-magit-note-source ()
+  "Return (ORIGIN . DATA) for a note on the diff section at point.
+ORIGIN and DATA are the arguments of `pr-review-notes-location'.  A
+stock hunk gives `stock-hunk', a region in one `stock-region', a file
+heading, or the `rename from/to' lines of a hunk section without
+ranges, `file'.  Signal a `user-error' elsewhere."
+  (let ((section (magit-current-section)))
+    (when (and (magit-hunk-section-p section) (not (oref section to-range)))
+      (setq section (oref section parent)))
+    (unless (memq (and section (magit-diff-type section)) '(unstaged staged))
+      (user-error "Put point on a file or a hunk to review, or select lines in a hunk"))
+    (cond
+     ((magit-file-section-p section)
+      (cons 'file (pr-review-magit--file-data section)))
+     ((magit-hunk-section-p section)
+      (let ((data (pr-review-magit--hunk-data section)))
+        (cons (if (plist-get data :selected) 'stock-region 'stock-hunk) data)))
+     (t (user-error "Put point on a file or a hunk to review, or select lines in a hunk")))))
+
+(defvar-keymap pr-review-magit-note-section-map
+  :doc "Keys on a review note in the review status buffer."
+  "RET" #'pr-review-note-visit
+  "<return>" #'pr-review-note-visit
+  "e" #'pr-review-note-edit
+  "k" #'pr-review-note-delete)
+
+(defclass pr-review-magit-note-section (magit-section)
+  ((keymap :initform 'pr-review-magit-note-section-map))
+  "Section of one review note in the \"Review notes\" section.
+Its value is the id of the note.")
+
+(defun pr-review-magit-note-at-point ()
+  "Return the id of the review note at point in the status buffer, or nil."
+  (magit-section-value-if 'pr-review-magit-note-section))
+
+(defun pr-review-magit--first-line (text)
+  "Return the first line of TEXT."
+  (car (split-string text "\n")))
+
+(defun pr-review-magit-insert-notes ()
+  "Insert the \"Review notes (N)\" section: the unsent notes of the review.
+Each note is a collapsed child: its place and the first line of its
+instruction; the body holds the full instruction and the code.  Insert
+nothing when the review has no unsent note."
+  (when-let* ((notes (pr-review-notes-unsent (pr-review-notes-read (magit-gitdir)))))
+    (magit-insert-section (pr-review-notes)
+      (magit-insert-heading
+        (propertize (format "Review notes (%d)" (length notes))
+                    'font-lock-face 'magit-section-heading))
+      (dolist (note notes)
+        (magit-insert-section (pr-review-magit-note-section (plist-get note :id) t)
+          (magit-insert-heading
+            (concat (propertize (pr-review-notes-place note) 'font-lock-face 'magit-filename)
+                    "  "
+                    (pr-review-magit--first-line (plist-get note :instruction))))
+          (insert (mapconcat (lambda (line) (concat "    " line))
+                             (split-string (plist-get note :instruction) "\n")
+                             "\n")
+                  "\n")
+          (when-let* ((code (plist-get note :code)))
+            (insert (propertize (mapconcat (lambda (line) (concat "    │ " line))
+                                           (split-string (string-trim-right code "\n+") "\n")
+                                           "\n")
+                                'font-lock-face 'shadow)
+                    "\n"))))
+      (insert "\n"))))
+
+(defun pr-review-magit-refresh-status (worktree)
+  "Redraw the Magit status buffer of WORKTREE, when there is one."
+  (let ((default-directory (file-name-as-directory worktree)))
+    (when-let* ((buffer (magit-get-mode-buffer 'magit-status-mode)))
+      (with-current-buffer buffer
+        (magit-refresh-buffer)))))
+
 ;;;; The mode
 
 (defvar-keymap pr-review-status-mode-map
@@ -197,6 +350,7 @@ section keymaps remap to `magit-stage', and a remap does not chain."
   "s" #'pr-review-magit-stage
   "<remap> <magit-stage>" #'pr-review-magit-stage
   "<remap> <magit-diff-visit-worktree-file>" #'pr-review-magit-visit-worktree-file
+  "." #'pr-review-note-new
   "C-c r" #'pr-review-menu)
 
 (define-minor-mode pr-review-status-mode

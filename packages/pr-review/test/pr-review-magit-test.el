@@ -165,6 +165,227 @@
                 :to-equal "deleted line 1")
         (kill-buffer)))))
 
+(defun pr-review-magit-test-compose (instruction)
+  "Type INSTRUCTION in the note compose buffer and save it with C-c C-c."
+  (with-current-buffer pr-review-notes-compose-buffer-name
+    (goto-char (point-max))
+    (insert instruction)
+    (pr-review-status-fixture-press "C-c C-c")))
+
+(defun pr-review-magit-test-compose-header ()
+  "Return the header text of the note compose buffer."
+  (with-current-buffer pr-review-notes-compose-buffer-name
+    (buffer-substring-no-properties (point-min) pr-review-notes--compose-start)))
+
+(defun pr-review-magit-test-notes (worktree)
+  "Return the stored notes of the review WORKTREE."
+  (plist-get (pr-review-notes-read (pr-review-git-dir worktree)) :notes))
+
+(defun pr-review-magit-test-select-line (hunk regexp)
+  "Select the line of HUNK that matches REGEXP, from its start to its end."
+  (transient-mark-mode 1)
+  (goto-char (oref hunk content))
+  (re-search-forward regexp (oref hunk end))
+  (set-mark (line-beginning-position))
+  (goto-char (line-end-position))
+  (activate-mark)
+  (magit-section-update-highlight))
+
+(defun pr-review-magit-test-note-sections ()
+  "Return the note sections of the \"Review notes\" section."
+  (oref (pr-review-status-fixture-section 'pr-review-notes) children))
+
+(describe "Review notes in the review status buffer"
+  :var (fixture worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (require 'pr-review)
+    (setq fixture (pr-review-fixture-create))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-status-fixture-open fixture))))
+  (after-each
+    (when (get-buffer pr-review-notes-compose-buffer-name)
+      (kill-buffer pr-review-notes-compose-buffer-name))
+    (pr-review-status-fixture-kill-buffers)
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "starts a note at the right file and line with . on a hunk"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (cadr (pr-review-status-fixture-hunks 'unstaged "edited.txt")))
+      (pr-review-status-fixture-press ".")
+      (expect (pr-review-magit-test-compose-header)
+              :to-match "\\`Note on edited\\.txt:27-33\n.*edited line 27\n")
+      (pr-review-magit-test-compose "Use a constant.\n\nIt repeats.")
+      (let ((note (car (pr-review-magit-test-notes worktree))))
+        (expect (length (pr-review-magit-test-notes worktree)) :to-equal 1)
+        (expect (seq-take note 14)
+                :to-equal '(:id 1 :origin stock-hunk :side new :file "edited.txt"
+                                :old-file nil :status modified :lines (27 . 33)))
+        (expect (plist-get note :code)
+                :to-equal (mapconcat (lambda (n)
+                                       (format "edited line %d%s\n" n
+                                               (if (= n 30) " CHANGED BY PR" "")))
+                                     (number-sequence 27 33) ""))
+        (expect (plist-get note :diff) :to-match "^-edited line 30\n\\+edited line 30 CHANGED")
+        (expect (plist-get note :instruction) :to-equal "Use a constant.\n\nIt repeats.")
+        (expect (plist-get note :commit)
+                :to-equal (pr-review-fixture-git (plist-get fixture :agent) "rev-parse"
+                                                 (plist-get fixture :source)))
+        (expect (plist-get note :created)
+                :to-match "\\`[0-9]\\{4\\}-[0-9][0-9]-[0-9][0-9]T[0-9:]\\{8\\}[-+][0-9:]+\\'"))
+      ;; The section sits before "To review", one child per note.
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (expect (mapcar (lambda (section) (oref section type))
+                        (oref magit-root-section children))
+                :to-equal '(pr-review-notes unstaged))
+        (expect (pr-review-status-fixture-heading 'pr-review-notes)
+                :to-equal "Review notes (1)")
+        (let ((note (car (pr-review-magit-test-note-sections))))
+          (expect (oref note value) :to-equal 1)
+          (expect (string-trim (buffer-substring-no-properties (oref note start)
+                                                               (oref note content)))
+                  :to-equal "edited.txt:27-33  Use a constant.")
+          (expect (oref note hidden) :to-be-truthy)
+          (pr-review-status-fixture-goto note)
+          (pr-review-status-fixture-press "TAB")
+          (expect (oref note hidden) :not :to-be-truthy)
+          (expect (buffer-substring-no-properties (oref note content) (oref note end))
+                  :to-match "It repeats\\.\n\\(.*\n\\)*.*edited line 30 CHANGED BY PR")))))
+
+  (it "puts a selection of only removed lines on the old side, with the code of HEAD"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-magit-test-select-line
+       (cadr (pr-review-status-fixture-hunks 'unstaged "edited.txt")) "^-edited line 30$")
+      (pr-review-status-fixture-press ".")
+      (expect (pr-review-magit-test-compose-header)
+              :to-match "\\`Note on edited\\.txt:old 30\n")
+      (pr-review-magit-test-compose "Why was this removed?")
+      (let ((note (car (pr-review-magit-test-notes worktree))))
+        (expect (seq-take note 14)
+                :to-equal '(:id 1 :origin stock-region :side old :file "edited.txt"
+                                :old-file nil :status modified :lines (30 . 30)))
+        (expect (plist-get note :code) :to-equal "edited line 30\n")
+        (expect (plist-get note :diff) :to-equal "-edited line 30\n"))))
+
+  (it "reads old-side lines of a file whose rename is reviewed from its old path"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (car (pr-review-status-fixture-hunks 'unstaged "renamed-new.txt")))
+      (pr-review-status-fixture-press "s")
+      (pr-review-magit-test-select-line
+       (car (pr-review-status-fixture-hunks 'unstaged "renamed-new.txt"))
+       "^-renamed line 15$")
+      (pr-review-status-fixture-press ".")
+      (pr-review-magit-test-compose "Why?")
+      (let ((note (car (pr-review-magit-test-notes worktree))))
+        (expect (seq-take note 14)
+                :to-equal '(:id 1 :origin stock-region :side old :file "renamed-old.txt"
+                                :old-file "renamed-old.txt" :status renamed :lines (15 . 15)))
+        (expect (plist-get note :code) :to-equal "renamed line 15\n"))))
+
+  (it "puts a hunk of a deleted file on the old side"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (car (pr-review-status-fixture-hunks 'unstaged "deleted.txt")))
+      (pr-review-status-fixture-press ".")
+      (pr-review-magit-test-compose "Keep it.")
+      (let ((note (car (pr-review-magit-test-notes worktree))))
+        (expect (seq-take note 14)
+                :to-equal '(:id 1 :origin stock-hunk :side old :file "deleted.txt"
+                                :old-file nil :status deleted :lines (1 . 20)))
+        (expect (plist-get note :code) :to-match "\\`deleted line 1\n"))))
+
+  (it "puts a note on the whole file from a file heading and from the rename lines"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (pr-review-status-fixture-file-section 'unstaged "renamed-new.txt"))
+      (pr-review-status-fixture-press ".")
+      (expect (pr-review-magit-test-compose-header)
+              :to-match "\\`Note on renamed-new\\.txt (whole file)\n")
+      (pr-review-magit-test-compose "Why the new name?")
+      (pr-review-status-fixture-goto
+       (car (pr-review-status-fixture-hunks 'unstaged "renamed-new.txt")))
+      (pr-review-status-fixture-press ".")
+      (pr-review-magit-test-compose "Again.")
+      (dolist (note (pr-review-magit-test-notes worktree))
+        (expect (seq-subseq note 2 16)
+                :to-equal '(:origin file :side new :file "renamed-new.txt"
+                                    :old-file "renamed-old.txt" :status renamed
+                                    :lines nil :code nil)))))
+
+  (it "visits, edits and deletes the note at point"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (cadr (pr-review-status-fixture-hunks 'unstaged "edited.txt")))
+      (pr-review-status-fixture-press ".")
+      (pr-review-magit-test-compose "First.")
+      (pr-review-status-fixture-goto
+       (car (pr-review-status-fixture-hunks 'unstaged "deleted.txt")))
+      (pr-review-status-fixture-press ".")
+      (pr-review-magit-test-compose "Second.")
+      (let ((status (pr-review-status-fixture-show worktree)))
+        ;; RET visits the code of a new-side note in the worktree.
+        (pr-review-status-fixture-goto (car (pr-review-magit-test-note-sections)))
+        (pr-review-status-fixture-press "RET")
+        (expect buffer-file-name :to-equal (expand-file-name "edited.txt" worktree))
+        (expect (line-number-at-pos) :to-equal 27)
+        ;; RET opens the old version of an old-side note, read-only.
+        (set-buffer status)
+        (pr-review-status-fixture-goto (cadr (pr-review-magit-test-note-sections)))
+        (pr-review-status-fixture-press "RET")
+        (expect magit-buffer-revision :to-be-truthy)
+        (expect buffer-read-only :to-be-truthy)
+        (expect (buffer-substring-no-properties (line-beginning-position) (line-end-position))
+                :to-equal "deleted line 1")
+        ;; e edits the instruction in place.
+        (set-buffer status)
+        (pr-review-status-fixture-goto (car (pr-review-magit-test-note-sections)))
+        (pr-review-status-fixture-press "e")
+        (with-current-buffer pr-review-notes-compose-buffer-name
+          (expect (buffer-substring-no-properties pr-review-notes--compose-start (point-max))
+                  :to-equal "First.")
+          (delete-region pr-review-notes--compose-start (point-max)))
+        (pr-review-magit-test-compose "First, edited.")
+        (expect (mapcar (lambda (note) (plist-get note :instruction))
+                        (pr-review-magit-test-notes worktree))
+                :to-equal '("First, edited." "Second."))
+        ;; k deletes after confirmation.
+        (set-buffer status)
+        (spy-on 'y-or-n-p :and-return-value nil)
+        (pr-review-status-fixture-goto (car (pr-review-magit-test-note-sections)))
+        (pr-review-status-fixture-press "k")
+        (expect (length (pr-review-magit-test-notes worktree)) :to-equal 2)
+        (spy-on 'y-or-n-p :and-return-value t)
+        (pr-review-status-fixture-press "k")
+        (expect (mapcar (lambda (note) (plist-get note :id))
+                        (pr-review-magit-test-notes worktree))
+                :to-equal '(2))
+        (expect (pr-review-status-fixture-heading 'pr-review-notes)
+                :to-equal "Review notes (1)"))))
+
+  (it "lists only the unsent notes, and none without notes"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (expect (pr-review-status-fixture-section 'pr-review-notes) :not :to-be-truthy)
+      (pr-review-notes-write (pr-review-git-dir worktree)
+                             '(:next-id 3 :notes ((:id 1 :file "a" :side new :lines nil
+                                                   :instruction "Sent." :sent (:batch 1))
+                                                  (:id 2 :file "b" :side new :lines nil
+                                                   :instruction "Unsent."))))
+      (magit-refresh)
+      (expect (pr-review-status-fixture-heading 'pr-review-notes)
+              :to-equal "Review notes (1)")
+      (expect (mapcar (lambda (section) (oref section value))
+                      (pr-review-magit-test-note-sections))
+              :to-equal '(2)))))
+
 (describe "The review menu"
   (it "opens from C-c r in the review status buffer and offers pr-review-open"
     (require 'pr-review)
@@ -172,7 +393,14 @@
       (pr-review-status-mode 1)
       (expect (key-binding (kbd "C-c r")) :to-be 'pr-review-menu))
     (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu "o")) :command)
-            :to-be 'pr-review-open)))
+            :to-be 'pr-review-open))
+
+  (it "offers the note commands in its Notes group"
+    (require 'pr-review)
+    (dolist (entry '(("n" . pr-review-note-new) ("e" . pr-review-note-edit)
+                     ("k" . pr-review-note-delete) ("v" . pr-review-note-visit)))
+      (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu (car entry))) :command)
+              :to-be (cdr entry)))))
 
 (describe "The list of internals"
   (it "has every internal bound with the expected arity"
