@@ -63,6 +63,172 @@ worktree whose git directory holds `pr-review.eld'."
     (when-let* ((gitdir (magit-gitdir)))
       (file-exists-p (expand-file-name pr-review-git-state-file-name gitdir)))))
 
+;;;; Header
+
+(defun pr-review-magit-progress-text (to-review reviewed)
+  "Return the progress line for the files TO-REVIEW and REVIEWED.
+TO-REVIEW and REVIEWED are the file names that `git diff -M --name-only'
+lists without and with `--cached'.  A file is reviewed when it is only
+in REVIEWED, and partly reviewed when it is in both.  The text reads
+`N of M files reviewed', followed by `, K partly' when K is not 0."
+  (let ((partly (length (seq-intersection to-review reviewed))))
+    (concat (format "%d of %d files reviewed"
+                    (length (seq-difference reviewed to-review))
+                    (length (seq-union to-review reviewed)))
+            (if (> partly 0) (format ", %d partly" partly) ""))))
+
+(defun pr-review-magit--header-line (label &rest values)
+  "Return the header line of LABEL, padded, followed by VALUES."
+  (apply #'concat (propertize (format "%-11s" label) 'font-lock-face 'magit-section-heading)
+         values))
+
+(defun pr-review-magit-header-lines (facts)
+  "Return the lines of the header of a review status buffer, top to bottom.
+FACTS is a plist with :id, :title, :author, :source and :destination
+\(branch names), :tip and :subject (short hash and subject of the
+reviewed commit), :link, :progress (see `pr-review-magit-progress-text'),
+:state (`OPEN', `MERGED' or `DECLINED') and :submodules, a list of
+\(PATH OLD NEW) with the short hashes of each changed submodule.
+
+The lines are `Review:', `Author:', `Branch:', `Tip:', `Link:' and
+`Progress:', then `State:' only when the pull request is merged or
+declined, then one `Submodule:' line per changed submodule."
+  (let ((hash (lambda (text) (propertize text 'font-lock-face 'magit-hash)))
+        (branch (lambda (text) (propertize text 'font-lock-face 'magit-branch-remote))))
+    (append
+     (list (pr-review-magit--header-line
+            "Review:" (funcall hash (format "#%s" (plist-get facts :id))) " "
+            (propertize (or (plist-get facts :title) "") 'font-lock-face 'bold))
+           (pr-review-magit--header-line "Author:" (or (plist-get facts :author) ""))
+           (pr-review-magit--header-line
+            "Branch:" (funcall branch (plist-get facts :source)) " → "
+            (funcall branch (plist-get facts :destination)))
+           (pr-review-magit--header-line
+            "Tip:" (funcall hash (plist-get facts :tip)) " " (plist-get facts :subject))
+           (pr-review-magit--header-line
+            "Link:" (propertize (plist-get facts :link) 'font-lock-face 'link))
+           (pr-review-magit--header-line
+            "Progress:" (propertize (plist-get facts :progress) 'font-lock-face 'success)))
+     (when (member (plist-get facts :state) '("MERGED" "DECLINED"))
+       (list (pr-review-magit--header-line
+              "State:" (propertize (plist-get facts :state) 'font-lock-face 'warning))))
+     (mapcar (pcase-lambda (`(,path ,old ,new))
+               (pr-review-magit--header-line
+                "Submodule:" path " " (funcall hash old) " → " (funcall hash new)
+                (propertize " (not reviewed here)" 'font-lock-face 'shadow)))
+             (plist-get facts :submodules)))))
+
+(defun pr-review-magit--state ()
+  "Return the plist of `pr-review.eld' of the current review worktree, or nil."
+  (when-let* ((gitdir (magit-gitdir))
+              (file (expand-file-name pr-review-git-state-file-name gitdir))
+              ((file-exists-p file)))
+    (pr-review-git-read-state file)))
+
+(defun pr-review-magit--changed-submodules (base tip)
+  "Return the submodules that change from BASE to TIP, as (PATH OLD NEW).
+OLD and NEW are short hashes; an added or deleted submodule has zeros."
+  (let ((fields (split-string (or (magit-git-output "diff" "--raw" "--no-renames" "-z"
+                                                    base tip)
+                                  "")
+                              "\0"))
+        submodules)
+    (while (cdr fields)
+      (let ((meta (pop fields))
+            (path (pop fields)))
+        (when (string-match "\\`:\\([0-7]+\\) \\([0-7]+\\) \\([0-9a-f]+\\) \\([0-9a-f]+\\) "
+                            meta)
+          (when (member "160000" (list (match-string 1 meta) (match-string 2 meta)))
+            (push (list path (match-string 3 meta) (match-string 4 meta)) submodules)))))
+    (nreverse submodules)))
+
+(defun pr-review-magit--name-only (&rest args)
+  "Return the files that `git diff -M --name-only ARGS' lists."
+  (magit-git-items "diff" "-M" "--name-only" "-z" args))
+
+(defvar-keymap pr-review-magit-header-section-map
+  :doc "Keys on the header of a review status buffer."
+  "RET" #'pr-review-magit-browse-link)
+
+(defun pr-review-magit-browse-link ()
+  "Open the pull request of the current review with `browse-url'."
+  (interactive)
+  (if-let* ((link (plist-get (pr-review-magit--state) :link)))
+      (browse-url link)
+    (user-error "Not in a review worktree")))
+
+(defun pr-review-magit-insert-header ()
+  "Insert the header of the review status buffer.
+See `pr-review-magit-header-lines'.  The reviewed commit is the private
+ref `tip' of the review; the submodules are those that change from its
+`base' to it."
+  (when-let* ((state (pr-review-magit--state)))
+    (let* ((id (plist-get state :id))
+           (tip (magit-rev-verify (pr-review-git-ref id "tip")))
+           (base (magit-rev-verify (pr-review-git-ref id "base")))
+           (lines (pr-review-magit-header-lines
+                   (append
+                    (list :tip (or (and tip (magit-rev-abbrev tip)) "?")
+                          :subject (or (and tip (magit-rev-format "%s" tip)) "")
+                          :progress (pr-review-magit-progress-text
+                                     (pr-review-magit--name-only)
+                                     (pr-review-magit--name-only "--cached"))
+                          :submodules (and tip base
+                                           (pr-review-magit--changed-submodules base tip)))
+                    state))))
+      (magit-insert-section section (pr-review-header)
+        (oset section keymap 'pr-review-magit-header-section-map)
+        (magit-insert-heading (car lines))
+        (dolist (line (cdr lines))
+          (insert line "\n"))
+        (insert "\n")))))
+
+;;;; Description and commits
+
+(defun pr-review-magit--indent (text indent)
+  "Return TEXT with each line that is not empty prefixed with INDENT.
+Line ends `\\r\\n' become `\\n', and blank lines at the end go."
+  (mapconcat (lambda (line) (if (string-empty-p line) line (concat indent line)))
+             (split-string (string-trim-right text) "\r?\n")
+             "\n"))
+
+(defun pr-review-magit-insert-description ()
+  "Insert the description of the pull request, as raw Markdown, indented.
+It starts collapsed.  Nothing is inserted when the description is empty."
+  (when-let* ((text (plist-get (pr-review-magit--state) :description))
+              ((not (string-blank-p text))))
+    (magit-insert-section (pr-review-description nil t)
+      (magit-insert-heading "Description")
+      (insert (pr-review-magit--indent text "  ") "\n\n"))))
+
+(defun pr-review-magit--commits (range)
+  "Return the commits of RANGE, oldest first, as (HASH SHORT SUBJECT BODY)."
+  (mapcar (lambda (record) (split-string record "\0"))
+          (split-string (or (magit-git-output "log" "--reverse" "--no-show-signature"
+                                              "--format=%H%x00%h%x00%s%x00%b%x1e" range)
+                            "")
+                        "\x1e\n?" t)))
+
+(defun pr-review-magit-insert-commits ()
+  "Insert the commits of the pull request, from its `base' to its `tip'.
+One `commit' section per commit, oldest first.  The heading is the short
+hash and the subject; the body, open at start, is the rest of the
+message.  `RET' on a commit shows it."
+  (when-let* ((id (plist-get (pr-review-magit--state) :id))
+              (commits (pr-review-magit--commits
+                        (format "%s..%s" (pr-review-git-ref id "base")
+                                (pr-review-git-ref id "tip")))))
+    (magit-insert-section (pr-review-commits)
+      (magit-insert-heading (format "Commits of the pull request (%d)" (length commits)))
+      (pcase-dolist (`(,hash ,short ,subject ,body) commits)
+        (magit-insert-section (commit hash)
+          (magit-insert-heading (propertize short 'font-lock-face 'magit-hash) " " subject)
+          (unless (string-blank-p (or body ""))
+            (insert (propertize (pr-review-magit--indent body "    ")
+                                'font-lock-face 'magit-diff-context)
+                    "\n"))))
+      (insert "\n"))))
+
 ;;;; Diff sections
 
 (defun pr-review-magit--insert-diff (&rest args)
@@ -98,7 +264,10 @@ inserts nothing."
 
 (defvar pr-review-magit-status-sections
   '(pr-review-magit-add-untracked
+    pr-review-magit-insert-header
     magit-insert-error-header
+    pr-review-magit-insert-description
+    pr-review-magit-insert-commits
     pr-review-magit-insert-to-review
     pr-review-magit-insert-reviewed)
   "Section inserters of the status buffer of a review worktree, in order.
