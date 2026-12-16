@@ -18,6 +18,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'format-spec)
 (require 'seq)
 (require 'subr-x)
 (require 'pr-review-git)
@@ -381,6 +382,219 @@ The buffer opens at the bottom of the frame, in `markdown-mode', or in
   (interactive)
   (quit-window t)
   (message "Note not saved"))
+
+;;;; The batch text
+
+(defconst pr-review-notes-batch-instruction
+  (concat "Fix each note below in the worktree that has branch `%b` checked out. "
+          "Line numbers are those of %n. If the file changed since, find the code by "
+          "its text; `git diff %c -- <file>` shows what moved. If you disagree with "
+          "a note, say why instead of changing the code. Commit the fixes the way "
+          "this branch does it, push, and reply with one line per note.")
+  "The standing instruction to the agent that follows the header of a batch.
+It is a `format-spec' template: %b is the source branch, %n names the
+commit that line numbers belong to, and %c is that commit's short hash,
+or <commit> when the notes were written on different commits.")
+
+(defconst pr-review-notes-batch-fill-column 91
+  "Width at which the standing instruction of a batch is wrapped.")
+
+(defconst pr-review-notes-batch-hash-length 12
+  "Number of characters of a commit hash in the text of a batch.")
+
+(defconst pr-review-notes-batch-languages
+  '(("clj" . "clojure") ("cljs" . "clojure") ("cljc" . "clojure") ("edn" . "clojure")
+    ("bb" . "clojure") ("el" . "emacs-lisp") ("js" . "javascript") ("jsx" . "jsx")
+    ("ts" . "typescript") ("tsx" . "tsx") ("py" . "python") ("rb" . "ruby")
+    ("sh" . "bash") ("md" . "markdown") ("yml" . "yaml") ("sql" . "sql"))
+  "Alist from a file extension to the language of a code fence.
+Another extension is its own language.")
+
+(defun pr-review-notes--short-hash (commit)
+  "Return the first characters of the hash COMMIT, or nil when it is nil."
+  (and commit (substring commit 0 (min (length commit) pr-review-notes-batch-hash-length))))
+
+(defun pr-review-notes--path< (a b)
+  "Return non-nil when path A sorts before path B in git's path order.
+Git compares the bytes of the paths."
+  (string< (encode-coding-string a 'utf-8) (encode-coding-string b 'utf-8)))
+
+(defun pr-review-notes-batch-sort (notes)
+  "Return NOTES in the order of a batch.
+They are sorted by file in git's path order, then by first line, a note
+on the whole file first in its file.  Notes at the same place keep their
+order."
+  (seq-sort (lambda (a b)
+              (let ((file-a (plist-get a :file)) (file-b (plist-get b :file))
+                    (line-a (car (plist-get a :lines))) (line-b (car (plist-get b :lines))))
+                (cond ((not (equal file-a file-b)) (pr-review-notes--path< file-a file-b))
+                      ((not line-b) nil)
+                      ((not line-a) t)
+                      (t (< line-a line-b)))))
+            notes))
+
+(defun pr-review-notes--wrap (text width)
+  "Return TEXT, one paragraph, with its words wrapped at WIDTH columns."
+  (let (lines line)
+    (dolist (word (split-string text " " t))
+      (if (and line (> (+ (length line) 1 (length word)) width))
+          (progn (push line lines) (setq line word))
+        (setq line (if line (concat line " " word) word))))
+    (when line (push line lines))
+    (string-join (nreverse lines) "\n")))
+
+(defun pr-review-notes--mixed-commits-p (facts notes)
+  "Return non-nil when a note of NOTES was written on another commit.
+The other commit is one that is not :commit of FACTS, the reviewed
+commit.  A note without :commit counts as written on the reviewed
+commit."
+  (let ((commit (plist-get facts :commit)))
+    (seq-some (lambda (note)
+                (let ((own (plist-get note :commit)))
+                  (and own (not (equal own commit)))))
+              notes)))
+
+(defun pr-review-notes--batch-header (facts mixed)
+  "Return the header of a batch for the review FACTS.
+MIXED is non-nil when the notes were written on different commits."
+  (concat
+   (format "## Review of PR #%s: %s\n\n%s\nBranch: `%s`\nReviewed commit: `%s`%s\n"
+           (plist-get facts :id) (plist-get facts :title) (plist-get facts :link)
+           (plist-get facts :source)
+           (pr-review-notes--short-hash (plist-get facts :commit))
+           (if-let* ((base (plist-get facts :merge-base)))
+               (format " (merge-base `%s`)" (pr-review-notes--short-hash base))
+             ""))
+   (when mixed
+     "Line numbers belong to the commit that each note names after \"@\".\n")
+   "\n"
+   (pr-review-notes--wrap
+    (format-spec pr-review-notes-batch-instruction
+                 `((?b . ,(plist-get facts :source))
+                   (?n . ,(if mixed
+                              "the commit named on each note"
+                            "the reviewed commit"))
+                   (?c . ,(if mixed
+                              "<commit>"
+                            (pr-review-notes--short-hash (plist-get facts :commit))))))
+    pr-review-notes-batch-fill-column)
+   "\n"))
+
+(defun pr-review-notes--heading-suffix (note)
+  "Return the suffix of the batch heading of NOTE, or nil when none applies."
+  (cond ((plist-get note :lines)
+         (when (eq (plist-get note :side) 'old) "(old side, removed lines)"))
+        ((eq (plist-get note :status) 'deleted) "(whole file, deleted)")
+        ((and (eq (plist-get note :status) 'renamed) (plist-get note :old-file))
+         (format "(whole file, renamed from %s)" (plist-get note :old-file)))
+        (t "(whole file)")))
+
+(defun pr-review-notes--batch-heading (number note facts mixed)
+  "Return the batch heading of NOTE, numbered NUMBER.
+FACTS are the review facts.  With MIXED, a note written on another
+commit than the reviewed one names its commit."
+  (let ((lines (plist-get note :lines))
+        (commit (or (plist-get note :commit) (plist-get facts :commit))))
+    (string-join
+     (delq nil
+           (list (format "### %d. `%s`" number (plist-get note :file))
+                 (when lines
+                   (if (= (car lines) (cdr lines))
+                       (format "L%d" (car lines))
+                     (format "L%d-%d" (car lines) (cdr lines))))
+                 (pr-review-notes--heading-suffix note)
+                 (when mixed
+                   (format "@ `%s`" (pr-review-notes--short-hash commit)))))
+     " ")))
+
+(defun pr-review-notes--fence (code)
+  "Return the fence for a code block of CODE: three backticks, or more.
+The fence is longer than every run of backticks in CODE."
+  (let ((longest 2) (start 0))
+    (while (string-match "`+" code start)
+      (setq longest (max longest (- (match-end 0) (match-beginning 0)))
+            start (match-end 0)))
+    (make-string (1+ longest) ?`)))
+
+(defun pr-review-notes--language (file)
+  "Return the language of a code fence for FILE, or the empty string."
+  (let ((extension (file-name-extension file)))
+    (if (not extension)
+        ""
+      (or (cdr (assoc (downcase extension) pr-review-notes-batch-languages))
+          (downcase extension)))))
+
+(defun pr-review-notes--code-block (note)
+  "Return the code block of NOTE, or nil for a note on the whole file.
+It is a diff block of :diff when NOTE has it, else a block of :code
+fenced with the language of the file."
+  (when (plist-get note :lines)
+    (let* ((diff (plist-get note :diff))
+           (code (or diff (plist-get note :code) ""))
+           (fence (pr-review-notes--fence code)))
+      (concat fence (if diff "diff" (pr-review-notes--language (plist-get note :file))) "\n"
+              code (if (string-suffix-p "\n" code) "" "\n")
+              fence "\n"))))
+
+(defun pr-review-notes-batch-text (facts notes)
+  "Return the text of a batch of NOTES, as plain Markdown.
+FACTS is a plist of the review: :id, :title, :link, :source (the source
+branch), :commit (the reviewed commit) and :merge-base, full hashes.
+NOTES are note plists; they are put in the order of
+`pr-review-notes-batch-sort' and numbered from 1.  When a note was
+written on another commit than :commit, each heading names its
+commit.  Paths are repository-relative; no worktree path appears.
+This function is pure."
+  (let ((mixed (pr-review-notes--mixed-commits-p facts notes))
+        (number 0))
+    (concat
+     (pr-review-notes--batch-header facts mixed)
+     (mapconcat
+      (lambda (note)
+        (concat "\n" (pr-review-notes--batch-heading (cl-incf number) note facts mixed) "\n\n"
+                (when-let* ((block (pr-review-notes--code-block note)))
+                  (concat block "\n"))
+                (string-trim-right (plist-get note :instruction) "\n+") "\n"))
+      (pr-review-notes-batch-sort notes)
+      ""))))
+
+;;;; Sent marks
+
+(defun pr-review-notes--next-batch (git-dir)
+  "Count up :batch-counter in `pr-review.eld' of GIT-DIR and return it.
+The counter is the last batch number used, so a number is never used
+twice, even after notes are deleted."
+  (let* ((file (expand-file-name pr-review-git-state-file-name git-dir))
+         (state (and (file-exists-p file) (pr-review-git-read-state file)))
+         (batch (1+ (or (plist-get state :batch-counter) 0))))
+    (pr-review-git-write-state file (plist-put (copy-sequence state) :batch-counter batch))
+    batch))
+
+(defun pr-review-notes-mark-sent (git-dir ids target target-title &optional time)
+  "Mark the notes IDS of the review of GIT-DIR as sent in one new batch.
+IDS are the note ids in batch order; the note with the Kth id gets
+number K.  TARGET is the id of the target chat, or `copied' for Copy as
+Markdown, and TARGET-TITLE the text that names it.  TIME is the time of
+the send, now by default.  Each note gets
+:sent (:batch N :number K :time ISO :target TARGET :target-title
+TARGET-TITLE), replacing an earlier mark.  An id whose note is gone is
+skipped.  N comes from :batch-counter in `pr-review.eld', counted up
+first.  Return N."
+  (let ((batch (pr-review-notes--next-batch git-dir))
+        (stamp (format-time-string "%FT%T%:z" time)))
+    (pr-review-notes-update
+     git-dir
+     (lambda (notes)
+       (pr-review-notes--put
+        notes :notes
+        (mapcar (lambda (note)
+                  (if-let* ((position (seq-position ids (plist-get note :id))))
+                      (plist-put (copy-sequence note) :sent
+                                 (list :batch batch :number (1+ position) :time stamp
+                                       :target target :target-title target-title))
+                    note))
+                (plist-get notes :notes)))))
+    batch))
 
 (provide 'pr-review-notes)
 ;;; pr-review-notes.el ends here

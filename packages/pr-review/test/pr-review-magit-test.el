@@ -562,5 +562,79 @@
               :to-throw 'user-error
               '("Magit internals that pr-review needs are missing or changed: magit--git-wash")))))
 
+(describe "Submitting review notes by copying them as Markdown"
+  :var (fixture worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (require 'pr-review)
+    (setq fixture (pr-review-fixture-create))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-status-fixture-open fixture))))
+  (after-each
+    (when (get-buffer pr-review-notes-compose-buffer-name)
+      (kill-buffer pr-review-notes-compose-buffer-name))
+    (pr-review-status-fixture-kill-buffers)
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "copies the unsent notes as one batch, marks them sent, and leaves them out of the next"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (expect (call-interactively #'pr-review-submit)
+              :to-throw 'user-error '("No unsent review notes"))
+      (pr-review-status-fixture-goto
+       (cadr (pr-review-status-fixture-hunks 'unstaged "edited.txt")))
+      (pr-review-status-fixture-press ".")
+      (pr-review-magit-test-compose "Use a constant.")
+      (pr-review-status-fixture-goto
+       (pr-review-status-fixture-file-section 'unstaged "deleted.txt"))
+      (pr-review-status-fixture-press ".")
+      (pr-review-magit-test-compose "Keep it.")
+      (pr-review-status-fixture-show worktree)
+      (call-interactively #'pr-review-submit)
+      (let* ((agent (plist-get fixture :agent))
+             (tip (pr-review-fixture-git agent "rev-parse" (plist-get fixture :source)))
+             (base (pr-review-fixture-git agent "merge-base" (plist-get fixture :source)
+                                          (plist-get fixture :destination)))
+             (text (current-kill 0)))
+        (expect text :to-match
+                (concat "\\`"
+                        (regexp-quote
+                         (format (concat "## Review of PR #%s: The fixture pull request\n\n%s\n"
+                                         "Branch: `%s`\nReviewed commit: `%s` (merge-base `%s`)\n\n"
+                                         "Fix each note below")
+                                 (plist-get fixture :id) (pr-review-fixture-link fixture)
+                                 (plist-get fixture :source)
+                                 (substring tip 0 12) (substring base 0 12)))))
+        (expect text :to-match
+                (regexp-quote (concat "\n### 1. `deleted.txt` (whole file, deleted)\n\n"
+                                      "Keep it.\n\n### 2. `edited.txt` L27-33\n\n```diff\n")))
+        (expect text :not :to-match (regexp-quote (directory-file-name worktree))))
+      (expect (mapcar (lambda (note)
+                        (let ((sent (plist-get note :sent)))
+                          (list (plist-get note :id) (plist-get sent :batch)
+                                (plist-get sent :number) (plist-get sent :target))))
+                      (pr-review-magit-test-notes worktree))
+              :to-equal '((1 1 2 copied) (2 1 1 copied)))
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (expect (pr-review-status-fixture-section 'pr-review-notes) :not :to-be-truthy))
+      (expect (call-interactively #'pr-review-submit)
+              :to-throw 'user-error '("No unsent review notes"))
+      ;; The next batch holds only the new note, with the next batch number.
+      (pr-review-status-fixture-goto
+       (car (pr-review-status-fixture-hunks 'unstaged "other.txt")))
+      (pr-review-status-fixture-press ".")
+      (pr-review-magit-test-compose "Third.")
+      (pr-review-status-fixture-show worktree)
+      (call-interactively #'pr-review-submit)
+      (expect (current-kill 0) :to-match "\n### 1\\. `other\\.txt` L[0-9-]+\n")
+      (expect (current-kill 0) :not :to-match "### 2\\.")
+      (expect (plist-get (plist-get (car (last (pr-review-magit-test-notes worktree))) :sent)
+                         :batch)
+              :to-equal 2)))
+
+  (it "is s in the Review group of the menu"
+    (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu "s")) :command)
+            :to-be 'pr-review-submit)))
+
 (provide 'pr-review-magit-test)
 ;;; pr-review-magit-test.el ends here
