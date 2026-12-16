@@ -82,6 +82,12 @@ Signal an error with the output when git fails."
                (format "%s line %d %s" prefix number suffix)
                text t t)))))
 
+(defun pr-review-fixture-replace-line (file old new)
+  "In FILE, replace the whole line OLD with NEW."
+  (let ((text (with-temp-buffer (insert-file-contents file) (buffer-string))))
+    (with-temp-file file
+      (insert (replace-regexp-in-string (concat "^" (regexp-quote old) "$") new text t t)))))
+
 (defun pr-review-fixture-create ()
   "Build the fixture repositories and return a plist that describes them.
 The plist has :root, :origin, :agent and :clone (directories), :source
@@ -128,6 +134,136 @@ and :destination (branch names) and :id."
     (list :root root :origin origin :agent agent :clone clone
           :source pr-review-fixture-source :destination "main"
           :id pr-review-fixture-id)))
+
+(defun pr-review-fixture-state (fixture &rest fields)
+  "Return the state plist that opens FIXTURE's review, with FIELDS replaced."
+  (let ((state (list :link (pr-review-fixture-link fixture)
+                     :workspace "fixture" :repo "repo" :id (plist-get fixture :id)
+                     :clone (plist-get fixture :clone)
+                     :source (plist-get fixture :source)
+                     :destination (plist-get fixture :destination)
+                     :title "The fixture pull request" :author "Agent"
+                     :description "Changes." :state "OPEN")))
+    (while fields
+      (setq state (plist-put state (pop fields) (pop fields))))
+    state))
+
+(declare-function pr-review-git-open "pr-review-git" (state))
+
+(defun pr-review-fixture-open-reviewed (fixture)
+  "Open FIXTURE's review with the real open step, then review part of it.
+Reviewed (staged): the hunks of lines 5 and 30 of edited.txt, the new
+file new-file.txt, the deletion of deleted.txt and the rename of
+renamed-old.txt with its edit, which is all of the pull request's first
+commit.  Not reviewed: line 50 of edited.txt, other.txt and
+new-unreviewed.txt.  Return the review worktree."
+  (require 'pr-review-git)
+  (let* ((worktree (pr-review-git-open (pr-review-fixture-state fixture)))
+         (git (lambda (&rest args) (apply #'pr-review-fixture-git worktree args))))
+    (funcall git "read-tree" (concat (pr-review-fixture-git
+                                      (plist-get fixture :clone) "rev-parse"
+                                      (format "refs/pr-review/%s/tip"
+                                              (plist-get fixture :id)))
+                                     "~1"))
+    (ignore-errors (funcall git "update-index" "-q" "--refresh"))
+    (funcall git "add" "-N" "new-unreviewed.txt")
+    worktree))
+
+(defconst pr-review-fixture-cases
+  '(commit-on-top squash-amend rebase-clean rebase-conflict reviewed-hunk-changed
+    reviewed-file-deleted rebase-and-fix local-edit)
+  "The refresh cases of `prototypes/03-refresh/setup-case.sh'.")
+
+(defun pr-review-fixture--main-moves-clean (agent)
+  "In AGENT, move `main' on in five files, one the file the pull request renames."
+  (let ((file (lambda (name) (expand-file-name name agent)))
+        (git (lambda (&rest args) (apply #'pr-review-fixture-git agent args))))
+    (funcall git "checkout" "-q" "main")
+    (pr-review-fixture-change-line (funcall file "main-touch.txt") "main" 3 "CHANGED ON MAIN")
+    (pr-review-fixture-write-lines (funcall file "main-only.txt") 4 "main-only")
+    (pr-review-fixture-change-line (funcall file "edited.txt") "edited" 40 "CHANGED ON MAIN")
+    (pr-review-fixture-change-line (funcall file "other.txt") "other" 35 "CHANGED ON MAIN")
+    (pr-review-fixture-change-line (funcall file "renamed-old.txt") "renamed" 25
+                                   "CHANGED ON MAIN")
+    (funcall git "add" "-A")
+    (funcall git "commit" "-q" "-m" "main: moves on")
+    (funcall git "push" "-q" "origin" "main")
+    (funcall git "checkout" "-q" pr-review-fixture-source)))
+
+(defun pr-review-fixture--v2-changes (agent)
+  "In AGENT, make the extra changes of version 2: two new hunks and a new file."
+  (let ((file (lambda (name) (expand-file-name name agent))))
+    (pr-review-fixture-change-line (funcall file "edited.txt") "edited" 15 "ADDED IN V2")
+    (pr-review-fixture-change-line (funcall file "other.txt") "other" 30 "ADDED IN V2")
+    (pr-review-fixture-write-lines (funcall file "added-later.txt") 6 "later")))
+
+(defun pr-review-fixture-agent-push (fixture case)
+  "Let the agent of FIXTURE push version 2 of the pull request, as in CASE.
+CASE is a symbol of `pr-review-fixture-cases'.  `local-edit' pushes as
+`commit-on-top'; the test types the reviewer's line itself."
+  (let* ((agent (plist-get fixture :agent))
+         (file (lambda (name) (expand-file-name name agent)))
+         (git (lambda (&rest args) (apply #'pr-review-fixture-git agent args)))
+         (source pr-review-fixture-source))
+    (pcase case
+      ((or 'commit-on-top 'local-edit)
+       (pr-review-fixture--v2-changes agent)
+       (funcall git "add" "-A")
+       (funcall git "commit" "-q" "-m" "pr: v2, a commit on top")
+       (funcall git "push" "-q" "origin" source))
+      ('squash-amend
+       (funcall git "reset" "-q" "--soft" (funcall git "merge-base" "main" "HEAD"))
+       (pr-review-fixture--v2-changes agent)
+       (funcall git "add" "-A")
+       (funcall git "commit" "-q" "-m" "pr: v2, squashed into one commit")
+       (funcall git "push" "-q" "--force" "origin" source))
+      ('rebase-clean
+       (pr-review-fixture--main-moves-clean agent)
+       (funcall git "rebase" "-q" "main")
+       (funcall git "push" "-q" "--force" "origin" source))
+      ('rebase-conflict
+       (funcall git "checkout" "-q" "main")
+       (pr-review-fixture-change-line (funcall file "edited.txt") "edited" 5 "CHANGED ON MAIN")
+       (pr-review-fixture-change-line (funcall file "deleted.txt") "deleted" 10
+                                      "CHANGED ON MAIN")
+       (pr-review-fixture-write-lines (funcall file "main-only.txt") 4 "main-only")
+       (funcall git "add" "-A")
+       (funcall git "commit" "-q" "-m" "main: touches reviewed work")
+       (funcall git "push" "-q" "origin" "main")
+       (funcall git "checkout" "-q" source)
+       (unless (ignore-errors (funcall git "rebase" "-q" "main") t)
+         (with-temp-file (funcall file "edited.txt")
+           (insert (funcall git "show" "main:edited.txt") "\n"))
+         (pr-review-fixture-change-line (funcall file "edited.txt") "edited" 5
+                                        "CHANGED ON MAIN AND BY PR")
+         (pr-review-fixture-change-line (funcall file "edited.txt") "edited" 30 "CHANGED BY PR")
+         (funcall git "add" "edited.txt")
+         (funcall git "rm" "-q" "-f" "--ignore-unmatch" "deleted.txt")
+         (funcall git "-c" "core.editor=true" "rebase" "--continue"))
+       (funcall git "push" "-q" "--force" "origin" source))
+      ('reviewed-hunk-changed
+       (pr-review-fixture-change-line (funcall file "edited.txt") "edited" 5
+                                      "CHANGED BY PR, THEN CHANGED AGAIN")
+       (pr-review-fixture-replace-line (funcall file "edited.txt")
+                                       "edited line 30 CHANGED BY PR" "edited line 30")
+       (pr-review-fixture-change-line (funcall file "new-file.txt") "new" 3 "CHANGED IN V2")
+       (funcall git "add" "-A")
+       (funcall git "commit" "-q" "-m" "pr: v2, changes reviewed hunks")
+       (funcall git "push" "-q" "origin" source))
+      ('reviewed-file-deleted
+       (funcall git "rm" "-q" "new-file.txt" "edited.txt")
+       (funcall git "commit" "-q" "-m" "pr: v2, deletes reviewed files")
+       (funcall git "push" "-q" "origin" source))
+      ('rebase-and-fix
+       (pr-review-fixture--main-moves-clean agent)
+       (funcall git "rebase" "-q" "main")
+       (pr-review-fixture-change-line (funcall file "edited.txt") "edited" 5
+                                      "CHANGED BY PR, THEN CHANGED AGAIN")
+       (pr-review-fixture-change-line (funcall file "edited.txt") "edited" 15 "ADDED IN V2")
+       (funcall git "add" "-A")
+       (funcall git "commit" "-q" "--amend" "--no-edit")
+       (funcall git "push" "-q" "--force" "origin" source))
+      (_ (error "Fixture: unknown case %s" case)))))
 
 (defun pr-review-fixture-delete (fixture)
   "Delete the directory of FIXTURE."
