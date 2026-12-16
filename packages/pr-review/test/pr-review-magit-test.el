@@ -14,6 +14,56 @@
          (expand-file-name "pr-review-status-fixture"
                            (file-name-directory (or load-file-name buffer-file-name))))
 
+(describe "The progress line"
+  (it "counts a file as reviewed when its changes are only staged"
+    (expect (pr-review-magit-progress-text '("a.txt" "b.txt") '("c.txt"))
+            :to-equal "1 of 3 files reviewed"))
+
+  (it "adds the files that are partly reviewed"
+    (expect (pr-review-magit-progress-text '("a.txt" "b.txt") '("b.txt" "c.txt" "d.txt"))
+            :to-equal "2 of 4 files reviewed, 1 partly"))
+
+  (it "reads 0 of 0 when nothing is changed"
+    (expect (pr-review-magit-progress-text nil nil) :to-equal "0 of 0 files reviewed")))
+
+(describe "The header lines"
+  :var (facts)
+  (before-each
+    (setq facts (list :id 14593 :title "Change report part currencies"
+                      :author "Agent Smith" :source "feature/currencies" :destination "main"
+                      :tip "a1b2c3d" :subject "Convert report parts to EUR"
+                      :link "https://bitbucket.org/ws/kapital/pull-requests/14593"
+                      :progress "2 of 5 files reviewed, 1 partly"
+                      :state "OPEN")))
+
+  (it "has one fact per line and no State line for an open pull request"
+    (expect (pr-review-magit-header-lines facts)
+            :to-equal
+            '("Review:    #14593 Change report part currencies"
+              "Author:    Agent Smith"
+              "Branch:    feature/currencies → main"
+              "Tip:       a1b2c3d Convert report parts to EUR"
+              "Link:      https://bitbucket.org/ws/kapital/pull-requests/14593"
+              "Progress:  2 of 5 files reviewed, 1 partly")))
+
+  (it "adds a State line for a merged or a declined pull request"
+    (expect (car (last (pr-review-magit-header-lines (plist-put facts :state "MERGED"))))
+            :to-equal "State:     MERGED")
+    (expect (car (last (pr-review-magit-header-lines (plist-put facts :state "DECLINED"))))
+            :to-equal "State:     DECLINED"))
+
+  (it "adds one Submodule line per changed submodule, after the State line"
+    (expect (last (pr-review-magit-header-lines
+                   (thread-first facts
+                                 (plist-put :state "MERGED")
+                                 (plist-put :submodules '(("sql/pg_bitemporal" "a1b2c3d" "e4f5a6b")
+                                                          ("vendor/lib" "0000000" "1234567")))))
+                  3)
+            :to-equal
+            '("State:     MERGED"
+              "Submodule: sql/pg_bitemporal a1b2c3d → e4f5a6b (not reviewed here)"
+              "Submodule: vendor/lib 0000000 → 1234567 (not reviewed here)"))))
+
 (describe "The review status buffer"
   :var (fixture worktree)
   (before-each
@@ -32,7 +82,8 @@
       (expect pr-review-status-mode :to-be-truthy)
       (expect (mapcar (lambda (section) (oref section type))
                       (oref magit-root-section children))
-              :to-equal '(unstaged staged))
+              :to-equal '(pr-review-header pr-review-description pr-review-commits
+                                           unstaged staged))
       (expect (pr-review-status-fixture-heading 'unstaged) :to-equal "To review (4)")
       (expect (pr-review-status-fixture-files 'unstaged)
               :to-equal '("edited.txt" "new-file.txt" "new-unreviewed.txt"
@@ -41,6 +92,101 @@
       (expect (pr-review-status-fixture-files 'staged)
               :to-equal '("deleted.txt" "other.txt"))
       (expect (oref (pr-review-status-fixture-section 'staged) hidden) :not :to-be-truthy)))
+
+  (it "shows the header of the review, one fact per line"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-git worktree "add" "-A" "--" "deleted.txt")
+      (pr-review-status-fixture-show worktree)
+      (let ((section (pr-review-status-fixture-section 'pr-review-header))
+            (tip (pr-review-fixture-git worktree "rev-parse" "--short" "refs/pr-review/1/tip")))
+        (expect (split-string (buffer-substring-no-properties (oref section start)
+                                                              (oref section end))
+                              "\n" t)
+                :to-equal
+                (list "Review:    #1 The fixture pull request"
+                      "Author:    Agent"
+                      "Branch:    feature/the-pr → main"
+                      (concat "Tip:       " tip " pr: the part that stays unreviewed")
+                      (concat "Link:      " (pr-review-fixture-link fixture))
+                      "Progress:  1 of 6 files reviewed")))))
+
+  (it "opens the link of the pull request with RET on the header"
+    (pr-review-fixture-with-environment
+      (spy-on 'browse-url)
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto (pr-review-status-fixture-section 'pr-review-header))
+      (pr-review-status-fixture-press "RET")
+      (expect 'browse-url :to-have-been-called-with (pr-review-fixture-link fixture))))
+
+  (it "shows the description as indented raw Markdown, collapsed at start"
+    (pr-review-fixture-with-environment
+      (let* ((file (pr-review-git-state-file worktree))
+             (state (pr-review-git-read-state file)))
+        (pr-review-git-write-state
+         file (plist-put state :description "Changes **two** things.\r\n\r\n- one\r\n- two")))
+      (pr-review-status-fixture-show worktree)
+      (let ((section (pr-review-status-fixture-section 'pr-review-description)))
+        (expect (oref section hidden) :to-be-truthy)
+        (expect (pr-review-status-fixture-heading 'pr-review-description)
+                :to-equal "Description")
+        (expect (buffer-substring-no-properties (oref section content) (oref section end))
+                :to-equal "  Changes **two** things.\n\n  - one\n  - two\n\n"))))
+
+  (it "leaves the description out when it is empty"
+    (pr-review-fixture-with-environment
+      (let* ((file (pr-review-git-state-file worktree))
+             (state (pr-review-git-read-state file)))
+        (pr-review-git-write-state file (plist-put state :description " \n")))
+      (pr-review-status-fixture-show worktree)
+      (expect (pr-review-status-fixture-section 'pr-review-description) :not :to-be-truthy)))
+
+  (it "lists the commits of the pull request oldest first, with their full messages"
+    (pr-review-fixture-with-environment
+      (let ((agent (plist-get fixture :agent)))
+        (pr-review-fixture-git agent "commit" "-q" "--allow-empty" "-m" "pr: a third commit"
+                               "-m" "Why it is needed.\n\nWhat it leaves out.")
+        (pr-review-fixture-git agent "push" "-q" "origin" (plist-get fixture :source)))
+      ;; As a refresh would, move the reviewed commit to the new tip.
+      (pr-review-fixture-git (plist-get fixture :clone) "fetch" "-q" "origin"
+                             (format "+refs/heads/%s:refs/pr-review/1/tip"
+                                     (plist-get fixture :source)))
+      (pr-review-status-fixture-show worktree)
+      (let* ((section (pr-review-status-fixture-section 'pr-review-commits))
+             (commits (oref section children))
+             (short (lambda (rev) (pr-review-fixture-git worktree "rev-parse" "--short" rev))))
+        (expect (pr-review-status-fixture-heading 'pr-review-commits)
+                :to-equal "Commits of the pull request (3)")
+        (expect (mapcar (lambda (commit) (oref commit type)) commits)
+                :to-equal '(commit commit commit))
+        (expect (mapcar (lambda (commit)
+                          (buffer-substring-no-properties (oref commit start)
+                                                          (1- (oref commit content))))
+                        commits)
+                :to-equal
+                (list (concat (funcall short "refs/pr-review/1/tip~2")
+                              " pr: the part that gets reviewed")
+                      (concat (funcall short "refs/pr-review/1/tip~1")
+                              " pr: the part that stays unreviewed")
+                      (concat (funcall short "refs/pr-review/1/tip") " pr: a third commit")))
+        (expect (oref (car (last commits)) value)
+                :to-equal (pr-review-fixture-git worktree "rev-parse" "refs/pr-review/1/tip"))
+        (expect (oref (car (last commits)) hidden) :not :to-be-truthy)
+        (expect (buffer-substring-no-properties (oref (car (last commits)) content)
+                                                (oref (car (last commits)) end))
+                :to-equal "    Why it is needed.\n\n    What it leaves out.\n"))))
+
+  (it "shows a commit with RET"
+    (pr-review-fixture-with-environment
+      (spy-on 'magit-show-commit)
+      (pr-review-status-fixture-show worktree)
+      (let ((commit (car (oref (pr-review-status-fixture-section 'pr-review-commits)
+                               children))))
+        (pr-review-status-fixture-goto commit)
+        (pr-review-status-fixture-press "RET")
+        (expect 'magit-show-commit :to-have-been-called)
+        (expect (pr-review-fixture-git worktree "rev-parse"
+                                       (car (spy-calls-args-for 'magit-show-commit 0)))
+                :to-equal (oref commit value)))))
 
   (it "turns on by every path that opens Magit in the review worktree"
     (pr-review-fixture-with-environment
