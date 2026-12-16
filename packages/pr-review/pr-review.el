@@ -848,16 +848,161 @@ target `copied'.  Return the batch number."
 
 ;;;###autoload
 (defun pr-review-submit ()
-  "Send the unsent review notes of this review as one batch.
-The batch is plain Markdown; it is copied to the kill ring, ready to
-paste into any chat, and its notes become sent notes.  The next batch
-holds only notes written or reopened after it."
+  "Send the unsent review notes of this review as one batch to the target chat.
+The batch opens in ECA's compose buffer of the target chat, after the
+chat's draft; `eca-chat-compose-send' there sends it and its notes
+become sent notes, `eca-chat-compose-cancel' gives the draft back and
+leaves them unsent.  The
+first time, or when the target chat is closed, choose the chat from a
+list of every ECA chat; `Copy as Markdown', its last entry, puts the
+batch in the kill ring instead.  Without a running ECA session, or an
+ECA that cannot tell when the batch went out, the batch is copied at
+once.  The next batch holds only notes written or reopened after it."
   (interactive)
   (let ((review (pr-review--current-review)))
     (pr-review-check-interrupted (plist-get review :worktree))
-    ;; Ticket 31 chooses a target chat here and copies only for the
-    ;; Copy as Markdown entry.
-    (pr-review--copy-batch review (pr-review--batch review))))
+    (let* ((batch (pr-review--batch review))
+           (records (and (pr-review-magit-eca-available-p t)
+                         (pr-review--chat-records review)))
+           (target (plist-get (pr-review--chat-state review) :target-chat))
+           (record (or (and target
+                            (seq-find (lambda (record) (equal (plist-get record :id) target))
+                                      records))
+                       (and records (pr-review--choose-chat review records t)))))
+      (if (or (null record) (eq record 'copy))
+          (pr-review--copy-batch review batch)
+        (pr-review--attach review record)
+        (pr-review--send-to-chat review batch record)))))
+
+;;;; Target chat
+
+;; A chat record is a plist (:id :title :text :status :session :time
+;; :owner :buffer).  :session names the ECA session, :time orders the
+;; chats (larger is newer), :owner is non-nil for the chats of the
+;; session that owns the clone.  `pr-review-magit-eca-chats' collects
+;; them; the functions here never read ECA.
+
+(defun pr-review-chat-match-p (record key link)
+  "Return non-nil when the chat RECORD belongs to the pull request.
+That is when its title contains the Jira KEY of the source branch and
+its text contains the pull request LINK.  A nil KEY never matches."
+  (and key link
+       (string-search key (plist-get record :title))
+       (string-search link (plist-get record :text))
+       t))
+
+(defun pr-review-chat-order (records target key link)
+  "Return the chat RECORDS in the order of the chat list.
+First the chat whose id is TARGET, then the chats that match KEY and
+LINK (see `pr-review-chat-match-p'), then the other chats of the
+session that owns the clone, then the rest.  The newest chat comes
+first within a group."
+  (let ((groups (make-vector 4 nil)))
+    (dolist (record records)
+      (let ((group (cond ((and target (equal (plist-get record :id) target)) 0)
+                         ((pr-review-chat-match-p record key link) 1)
+                         ((plist-get record :owner) 2)
+                         (t 3))))
+        (push record (aref groups group))))
+    (seq-mapcat (lambda (group)
+                  (sort (nreverse group)
+                        (lambda (a b) (> (plist-get a :time) (plist-get b :time)))))
+                groups)))
+
+(defconst pr-review-chat-copy-entry "Copy as Markdown"
+  "The entry of the chat list that copies the batch instead.")
+
+(defun pr-review-chat-choices (records target key link copy)
+  "Return the chat list as an alist of (TEXT . RECORD).
+RECORDS are ordered by `pr-review-chat-order' with TARGET, KEY and
+LINK.  TEXT reads `title · session · status'; a text that repeats gets
+` · <chat id>'.  When COPY is non-nil, the last entry is
+\(\"Copy as Markdown\" . copy)."
+  (let (seen choices)
+    (dolist (record (pr-review-chat-order records target key link))
+      (let ((text (format "%s · %s · %s" (plist-get record :title)
+                          (plist-get record :session) (plist-get record :status))))
+        (when (member text seen)
+          (setq text (format "%s · %s" text (plist-get record :id))))
+        (push text seen)
+        (push (cons text record) choices)))
+    (nreverse (if copy (cons (cons pr-review-chat-copy-entry 'copy) choices) choices))))
+
+(defun pr-review--chat-state (review)
+  "Return `pr-review.eld' of REVIEW, a plist of `pr-review--current-review'."
+  (pr-review-git-read-state
+   (expand-file-name pr-review-git-state-file-name (plist-get review :git-dir))))
+
+(defun pr-review--chat-records (review)
+  "Return the records of the open ECA chats for REVIEW.
+See `pr-review-magit-eca-chats'; the session that owns the review's
+clone is marked."
+  (pr-review-magit-eca-chats (plist-get (pr-review--chat-state review) :clone)))
+
+(defun pr-review--choose-chat (review records copy)
+  "Ask for the target chat of REVIEW among the chat RECORDS.
+The list is ordered by `pr-review-chat-order', its first entry is the
+default.  With COPY the last entry is `Copy as Markdown'.  Return the
+chosen record, or `copy'."
+  (let* ((state (pr-review--chat-state review))
+         (source (plist-get state :source))
+         (choices (pr-review-chat-choices records (plist-get state :target-chat)
+                                          (and source (pr-review-git-jira-key source))
+                                          (plist-get state :link) copy))
+         (default (caar choices))
+         (table (lambda (string predicate action)
+                  (if (eq action 'metadata)
+                      '(metadata (display-sort-function . identity)
+                                 (cycle-sort-function . identity))
+                    (complete-with-action action choices string predicate))))
+         (answer (completing-read
+                  (format-prompt (if copy "Send the notes of #%s to" "Attach #%s to the chat")
+                                 default (plist-get state :id))
+                  table nil t nil nil default)))
+    (cdr (assoc answer choices))))
+
+(defun pr-review--attach (review record)
+  "Make the chat of RECORD the target chat of REVIEW.
+Write its id and title as :target-chat and :target-chat-title in
+`pr-review.eld'."
+  (let ((file (expand-file-name pr-review-git-state-file-name (plist-get review :git-dir))))
+    (pr-review-git-write-state
+     file (thread-first (copy-sequence (pr-review-git-read-state file))
+                        (plist-put :target-chat (plist-get record :id))
+                        (plist-put :target-chat-title (plist-get record :title))))))
+
+(defun pr-review--send-to-chat (review batch record)
+  "Open ECA's compose buffer of the chat of RECORD with BATCH of REVIEW.
+When the compose buffer sends, exactly the notes of BATCH, by id, are
+marked sent with the chat as target.  A cancel marks nothing, and edits
+in the compose buffer never change the stored notes."
+  (let ((git-dir (plist-get review :git-dir))
+        (worktree (plist-get review :worktree))
+        (ids (plist-get batch :ids)))
+    (pr-review-magit-eca-compose
+     (plist-get record :buffer) (plist-get batch :text)
+     (lambda (id title)
+       (let ((number (pr-review-notes-mark-sent git-dir ids id title)))
+         (pr-review-magit-refresh-status worktree)
+         (message "Batch %d sent to %s: %d %s" number title (length ids)
+                  (if (cdr ids) "notes" "note")))))))
+
+;;;###autoload
+(defun pr-review-attach-chat ()
+  "Attach this review to an ECA chat, which becomes its target chat.
+Choose the chat from the same list as `pr-review-submit'.  Nothing is
+sent; the next submit goes to that chat while it is open."
+  (interactive)
+  (let ((review (pr-review--current-review)))
+    (pr-review-check-interrupted (plist-get review :worktree))
+    (let ((records (pr-review--chat-records review)))
+      (unless records
+        (user-error "No ECA chat is open"))
+      (let ((record (pr-review--choose-chat review records nil)))
+        (pr-review--attach review record)
+        (message "#%s is attached to the chat %s"
+                 (plist-get (pr-review--chat-state review) :id)
+                 (plist-get record :title))))))
 
 ;;;; Menu
 
@@ -877,6 +1022,8 @@ suffix to the Notes or the Review group."
     ("u" "Undo the last refresh" pr-review-undo-refresh)]])
 
 (transient-append-suffix 'pr-review-menu "g" '("s" "Submit notes" pr-review-submit))
+
+(transient-insert-suffix 'pr-review-menu "s" '("a" "Attach to a chat" pr-review-attach-chat))
 
 (transient-append-suffix 'pr-review-menu "v" '("r" "Reopen sent note" pr-review-note-reopen))
 
