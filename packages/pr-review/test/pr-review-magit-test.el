@@ -859,7 +859,28 @@ Return its chunk sections."
     (dolist (entry '(("n" . pr-review-note-new) ("e" . pr-review-note-edit)
                      ("k" . pr-review-note-delete) ("v" . pr-review-note-visit)))
       (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu (car entry))) :command)
-              :to-be (cdr entry)))))
+              :to-be (cdr entry))))
+
+  (it "has the groups and keys of the spec, in its order"
+    (require 'pr-review)
+    (expect (pr-review-magit-test-menu-layout)
+            :to-equal '("Notes" "n" "e" "k" "v" "r" "Review" "g" "u" "i" "a" "s" "o" "f"))))
+
+(defun pr-review-magit-test-menu-layout ()
+  "Return the group names and keys of `pr-review-menu', in menu order."
+  (let (found)
+    (named-let walk ((tree (get 'pr-review-menu 'transient--layout)))
+      (cond
+       ((vectorp tree) (walk (append tree nil)))
+       ((consp tree)
+        (while (consp tree)
+          (if (and (memq (car tree) '(:key :description)) (stringp (car-safe (cdr tree))))
+              (progn (push (cadr tree) found)
+                     (setq tree (cddr tree)))
+            (walk (car tree))
+            (setq tree (cdr tree)))))))
+    (seq-filter (lambda (text) (or (member text '("Notes" "Review")) (= (length text) 1)))
+                (nreverse found))))
 
 (describe "The list of internals"
   (it "has every internal bound with the expected arity"

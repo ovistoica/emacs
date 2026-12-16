@@ -1017,11 +1017,12 @@ suffix to the Notes or the Review group."
     ("k" "Delete note" pr-review-note-delete)
     ("v" "Visit note's code" pr-review-note-visit)]
    ["Review"
-    ("o" "Open a review" pr-review-open)
     ("g" "Refresh" pr-review-refresh)
-    ("u" "Undo the last refresh" pr-review-undo-refresh)]])
+    ("u" "Undo the last refresh" pr-review-undo-refresh)
+    ("o" "Open a review" pr-review-open)]])
 
-(transient-append-suffix 'pr-review-menu "g" '("s" "Submit notes" pr-review-submit))
+;; The Review group ends as g u i a s o f, the order of the spec.
+(transient-append-suffix 'pr-review-menu "u" '("s" "Submit notes" pr-review-submit))
 
 (transient-insert-suffix 'pr-review-menu "s" '("a" "Attach to a chat" pr-review-attach-chat))
 
@@ -1092,7 +1093,7 @@ there maps to the nearest line.  It only visits."
         (goto-char (point-min))
         (forward-line (1- line))))))
 
-(transient-append-suffix 'pr-review-menu "g"
+(transient-insert-suffix 'pr-review-menu "a"
   '("i" "Visit in the implementing worktree" pr-review-visit-implementing-file))
 
 (defun pr-review-implementing-text (ahead dirty)
@@ -1299,7 +1300,7 @@ copy or discard them first.  See `pr-review-finish-review'."
     (pr-review-check-interrupted (plist-get review :worktree))
     (pr-review-finish-review review)))
 
-(transient-append-suffix 'pr-review-menu "u" '("f" "Finish the review" pr-review-finish))
+(transient-append-suffix 'pr-review-menu "o" '("f" "Finish the review" pr-review-finish))
 
 ;;;; Notes from source files and under the code
 
