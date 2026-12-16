@@ -644,5 +644,49 @@ first.  Return N."
                 (plist-get notes :notes)))))
     batch))
 
+;;;; Sent notes and reopen
+
+(defun pr-review-notes-sent-batches (notes)
+  "Return the sent notes of NOTES grouped by batch, newest batch first.
+NOTES is the plist of `pr-review-notes-read'.  Each batch is a plist
+\(:batch N :time ISO :target TARGET :target-title TITLE :notes NOTES),
+the fields of the :sent mark of its notes, and NOTES in batch order (by
+their :number).  Return nil when no note was sent."
+  (let (batches)
+    (dolist (note (plist-get notes :notes))
+      (when-let* ((sent (plist-get note :sent)))
+        (let* ((number (plist-get sent :batch))
+               (batch (assq number batches)))
+          (if batch
+              (push note (cdr batch))
+            (push (list number note) batches)))))
+    (mapcar (lambda (batch)
+              (let ((sent (plist-get (cadr batch) :sent)))
+                (list :batch (car batch)
+                      :time (plist-get sent :time)
+                      :target (plist-get sent :target)
+                      :target-title (plist-get sent :target-title)
+                      :notes (sort (cdr batch)
+                                   (lambda (a b)
+                                     (< (or (plist-get (plist-get a :sent) :number) 0)
+                                        (or (plist-get (plist-get b :sent) :number) 0)))))))
+            (sort batches (lambda (a b) (> (car a) (car b)))))))
+
+(defun pr-review-notes-reopened (note)
+  "Return a copy of NOTE without its :sent mark.  Its :commit stays."
+  (let (copy)
+    (while note
+      (unless (eq (car note) :sent)
+        (setq copy (cons (cadr note) (cons (car note) copy))))
+      (setq note (cddr note)))
+    (nreverse copy)))
+
+(defun pr-review-notes-reopen (git-dir id)
+  "Reopen the sent note with ID among the notes of GIT-DIR.
+The note loses its :sent mark, so the next batch holds it again, and
+keeps its :commit."
+  (when-let* ((note (pr-review-notes-get git-dir id)))
+    (pr-review-notes-replace git-dir (pr-review-notes-reopened note))))
+
 (provide 'pr-review-notes)
 ;;; pr-review-notes.el ends here

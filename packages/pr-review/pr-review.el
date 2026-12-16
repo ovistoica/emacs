@@ -523,7 +523,9 @@ compose buffer that opens."
          (message "Note %d on %s saved" (plist-get note :id) (pr-review-notes-place note)))))))
 
 (defun pr-review-note-edit ()
-  "Edit the instruction of the review note at point, or of a chosen note."
+  "Edit the instruction of the review note at point, or of a chosen note.
+Saving the edit of a sent note reopens it: the next batch holds it
+again.  Cancelling leaves it sent."
   (interactive)
   (let* ((review (pr-review--current-review))
          (_ (pr-review-check-interrupted (plist-get review :worktree)))
@@ -535,9 +537,11 @@ compose buffer that opens."
        (let ((stored (or (pr-review-notes-get (plist-get review :git-dir) id)
                          (user-error "Note %d was deleted meanwhile" id))))
          (pr-review-notes-replace (plist-get review :git-dir)
-                                  (plist-put (copy-sequence stored) :instruction instruction))
+                                  (pr-review-notes-reopened
+                                   (plist-put (copy-sequence stored) :instruction instruction)))
          (pr-review-magit-refresh-status (plist-get review :worktree))
-         (message "Note %d edited" id))))))
+         (message (if (plist-get stored :sent) "Note %d edited and reopened" "Note %d edited")
+                  id))))))
 
 (defun pr-review-note-delete ()
   "Delete the review note at point, or a chosen note, after confirmation."
@@ -567,6 +571,41 @@ on the old side visits the file in `HEAD', the merge-base, read-only."
     (when lines
       (goto-char (point-min))
       (forward-line (1- (car lines))))))
+
+;;;; Reopening sent notes
+
+(defun pr-review--choose-sent-note (review)
+  "Return the sent note at point in REVIEW, or ask for one among the sent notes.
+REVIEW is a plist of `pr-review--current-review'.  Signal a `user-error'
+when the note at point is not sent, or when no note was sent."
+  (let* ((git-dir (plist-get review :git-dir))
+         (id (and (derived-mode-p 'magit-mode) (pr-review-magit-note-at-point)))
+         (note (and id (pr-review-notes-get git-dir id))))
+    (cond
+     ((and note (plist-get note :sent)) note)
+     (note (user-error "Note %d is not sent" id))
+     (t (let ((choices (mapcan (lambda (batch)
+                                 (mapcar (lambda (note)
+                                           (cons (pr-review--note-label note) note))
+                                         (plist-get batch :notes)))
+                               (pr-review-notes-sent-batches
+                                (pr-review-notes-read git-dir)))))
+          (unless choices
+            (user-error "This review has no sent notes"))
+          (cdr (assoc (completing-read "Reopen note: " choices nil t) choices)))))))
+
+(defun pr-review-note-reopen ()
+  "Reopen the sent review note at point, or a chosen sent note, unedited.
+The note loses its sent mark and keeps its commit, so the next batch
+holds it again."
+  (interactive)
+  (let* ((review (pr-review--current-review))
+         (_ (pr-review-check-interrupted (plist-get review :worktree)))
+         (note (pr-review--choose-sent-note review))
+         (id (plist-get note :id)))
+    (pr-review-notes-reopen (plist-get review :git-dir) id)
+    (pr-review-magit-refresh-status (plist-get review :worktree))
+    (message "Note %d reopened" id)))
 
 ;;;; Undo, interrupted refresh and restart
 
@@ -833,6 +872,8 @@ suffix to the Notes or the Review group."
     ("u" "Undo the last refresh" pr-review-undo-refresh)]])
 
 (transient-append-suffix 'pr-review-menu "g" '("s" "Submit notes" pr-review-submit))
+
+(transient-append-suffix 'pr-review-menu "v" '("r" "Reopen sent note" pr-review-note-reopen))
 
 ;;;; Source buffers and the implementing worktree
 
