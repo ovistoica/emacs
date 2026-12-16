@@ -284,5 +284,163 @@
           (expect (pr-review-find-clone "fixture" "repo") :to-equal new)
           (expect (mapcar #'expand-file-name offered) :to-equal (list new old never)))))))
 
+(describe "pr-review-refresh"
+  :var (fixture clone worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (plist-get fixture :clone))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-fixture-open-reviewed fixture)))
+    (spy-on 'message))
+  (after-each
+    (dolist (buffer (buffer-list))
+      (when (and (buffer-file-name buffer)
+                 (string-prefix-p (plist-get fixture :root) (buffer-file-name buffer)))
+        (with-current-buffer buffer (set-buffer-modified-p nil))
+        (kill-buffer buffer)))
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "refreshes the review of the current worktree and reports in one message"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'commit-on-top)
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let ((default-directory worktree))
+        (pr-review-refresh))
+      (expect 'pr-review-bitbucket--api
+              :to-have-been-called-with "/repositories/fixture/repo/pullrequests/1")
+      (expect 'message :to-have-been-called-with
+              "%s" "#1 refreshed: 1 new commit; 3 files changed")
+      (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                         :description)
+              :to-equal "Changes for the fixture.\n\nSecond paragraph.")
+      (expect (pr-review-fixture-git worktree "diff" "--name-only")
+              :to-match "added-later.txt")))
+
+  (it "reverts unmodified buffers of changed files and kills those of removed files"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'reviewed-file-deleted)
+      (pr-review-fixture-change-line (expand-file-name "other.txt" (plist-get fixture :agent))
+                                     "other" 1 "ALSO IN V2")
+      (pr-review-fixture-git (plist-get fixture :agent) "commit" "-q" "-am" "v2 other")
+      (pr-review-fixture-git (plist-get fixture :agent) "push" "-q" "origin"
+                             pr-review-fixture-source)
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let ((edited (find-file-noselect (expand-file-name "edited.txt" worktree)))
+            (other (find-file-noselect (expand-file-name "other.txt" worktree)))
+            (default-directory worktree))
+        (pr-review-refresh)
+        (expect (buffer-live-p edited) :not :to-be-truthy)
+        (expect (with-current-buffer other (buffer-string)) :to-match "ALSO IN V2"))))
+
+  (it "refuses while a buffer of the review worktree has unsaved changes, naming it"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api)
+      (with-current-buffer (find-file-noselect (expand-file-name "other.txt" worktree))
+        (insert "typed")
+        (let ((default-directory worktree))
+          (expect (pr-review-refresh)
+                  :to-throw 'user-error
+                  '("#1: other.txt has unsaved changes. Save or revert it before a refresh."))))
+      (expect 'pr-review-bitbucket--api :not :to-have-been-called)))
+
+  (it "asks to discard local edits, and refuses naming them on no"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'local-edit)
+      (pr-review-fixture-change-line (expand-file-name "other.txt" worktree) "other" 1 "TYPED")
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (spy-on 'yes-or-no-p :and-return-value nil)
+      (let ((default-directory worktree))
+        (expect (pr-review-refresh)
+                :to-throw 'user-error
+                '("#1: refresh refused: local edits in other.txt")))
+      (expect (spy-calls-args-for 'yes-or-no-p 0)
+              :to-equal '("#1: local edits in other.txt. Discard them and refresh? "))
+      (expect (pr-review-fixture-git worktree "diff" "--name-only") :not :to-match "added")))
+
+  (it "discards local edits on yes, then refreshes"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'local-edit)
+      (pr-review-fixture-change-line (expand-file-name "other.txt" worktree) "other" 1 "TYPED")
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (spy-on 'yes-or-no-p :and-return-value t)
+      (let ((default-directory worktree))
+        (pr-review-refresh))
+      (expect 'message :to-have-been-called-with
+              "%s" "#1 refreshed: 1 new commit; 3 files changed")
+      (expect (pr-review-fixture-git worktree "diff" "--" "other.txt") :not :to-match "TYPED")))
+
+  (it "stops on a pull request from a fork, before any fetch"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request
+                                 fixture :full-name "someone/repo"))
+      (spy-on 'pr-review-git-fetch)
+      (let ((default-directory worktree))
+        (expect (pr-review-refresh)
+                :to-throw 'user-error
+                (list (concat "#1 comes from the fork someone/repo. "
+                              "pr-review reviews only branches of fixture/repo."))))
+      (expect 'pr-review-git-fetch :not :to-have-been-called)))
+
+  (it "stops when the pull request is missing"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-call-fake (lambda (&rest _)
+                               (signal 'pr-review-bitbucket-error
+                                       '(:kind not-found :err "404 Not Found\n" :path "/x"))))
+      (let ((default-directory worktree))
+        (expect (pr-review-refresh)
+                :to-throw 'user-error
+                '("#1: pull request not found on Bitbucket: 404 Not Found")))))
+
+  (it "turns a failed fetch into an error that names its kind"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture :source "gone"))
+      (let ((default-directory worktree))
+        (expect (pr-review-refresh)
+                :to-throw 'user-error
+                '("#1: source branch gone is gone from Bitbucket")))))
+
+  (it "ends with an error that points to the log when the final check fails"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'commit-on-top)
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (spy-on 'pr-review-git-refresh-check :and-return-value '("other.txt"))
+      (let ((default-directory worktree))
+        (expect (pr-review-refresh)
+                :to-throw 'user-error
+                (list (concat "#1: after the refresh the files differ from the new tip "
+                              "(other.txt). This is a bug; see *pr-review-log*."))))))
+
+  (it "runs the after-refresh hook with the worktree and the result"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let* ((calls nil)
+             (pr-review-after-refresh-functions
+              (list (lambda (dir result) (push (list dir (plist-get result :report)) calls))))
+             (default-directory worktree))
+        (pr-review-refresh)
+        (expect calls :to-equal (list (list worktree "#1 is up to date"))))))
+
+  (it "refuses outside a review worktree"
+    (let ((default-directory clone))
+      (expect (pr-review-refresh) :to-throw 'user-error '("Not in a review worktree")))))
+
+(describe "The refresh keys"
+  (it "is R in the review status buffer and g in the menu"
+    (with-temp-buffer
+      (pr-review-status-mode 1)
+      (expect (key-binding (kbd "R")) :to-be 'pr-review-refresh))
+    (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu "g")) :command)
+            :to-be 'pr-review-refresh)))
+
 (provide 'pr-review-test)
 ;;; pr-review-test.el ends here

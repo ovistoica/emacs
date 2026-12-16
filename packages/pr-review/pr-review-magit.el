@@ -20,6 +20,7 @@
 (require 'pr-review-git)
 
 (declare-function pr-review-menu "pr-review" ())
+(declare-function pr-review-refresh "pr-review" ())
 
 ;;;; Internals
 
@@ -366,6 +367,9 @@ section keymaps remap to `magit-stage', and a remap does not chain."
   "s" #'pr-review-magit-stage
   "<remap> <magit-stage>" #'pr-review-magit-stage
   "<remap> <magit-diff-visit-worktree-file>" #'pr-review-magit-visit-worktree-file
+  "R" #'pr-review-refresh
+  ;; On a file section `R' is `magit-file-rename'; a review has no use for it.
+  "<remap> <magit-file-rename>" #'pr-review-refresh
   "C-c r" #'pr-review-menu)
 
 (define-minor-mode pr-review-status-mode
