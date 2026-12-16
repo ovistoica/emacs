@@ -384,6 +384,24 @@ target chat and the text, then kills the buffer."
       (expect 'pr-review-check-interrupted :to-have-been-called-with
               (file-name-as-directory worktree))))
 
+  (it "leaves the review in place after finish's Submit first, the notes sent on send"
+    (pr-review-fixture-with-environment
+      (spy-on 'yes-or-no-p :and-return-value t)
+      (pr-review-status-fixture-show worktree)
+      (pr-review-chat-test--add-note worktree "First.")
+      ;; completing-read takes the defaults: Submit first, then the
+      ;; implementing chat.
+      (expect (call-interactively #'pr-review-finish) :to-be nil)
+      (expect (pr-review-chat-test--compose-buffer) :to-be-truthy)
+      (expect (pr-review-chat-test--notes worktree) :to-equal '((1 "First." nil nil)))
+      (expect (file-directory-p worktree) :to-be-truthy)
+      (pr-review-chat-test--send)
+      (expect (pr-review-chat-test--notes worktree)
+              :to-equal '((1 "First." "c-impl" "CHM-513 build it")))
+      (expect (file-directory-p worktree) :to-be-truthy)
+      (expect (let ((default-directory worktree)) (magit-get-mode-buffer 'magit-status-mode))
+              :to-be-truthy)))
+
   (it "is a in the Review group of the menu"
     (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu "a")) :command)
             :to-be 'pr-review-attach-chat)))
