@@ -965,5 +965,45 @@ A failing `post-checkout' hook of the clone stops `git restore'."
                           "A\tnew-unreviewed.txt" "M\tother.txt" "A\trenamed-new.txt"
                           "D\trenamed-old.txt")))))
 
+;;;; Finish
+
+(describe "pr-review-git-finish"
+  :var (fixture clone worktree git-dir)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (plist-get fixture :clone))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-fixture-open-reviewed fixture)
+            git-dir (pr-review-git-dir worktree))
+      ;; A ref of the review that the open step does not make, as a refresh
+      ;; leaves `reviewed', and a ref of another review.
+      (pr-review-fixture-git clone "update-ref" "refs/pr-review/1/reviewed" "HEAD")
+      (pr-review-fixture-git clone "update-ref" "refs/pr-review/12/tip" "HEAD")))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "removes the worktree, its admin directory and every ref of the review"
+    (pr-review-fixture-with-environment
+      (expect (pr-review-git-finish git-dir) :to-equal (file-name-as-directory worktree))
+      (expect (file-exists-p worktree) :not :to-be-truthy)
+      (expect (file-exists-p git-dir) :not :to-be-truthy)
+      (expect (pr-review-git-test--refs clone "refs/pr-review")
+              :to-equal (pr-review-git-test--refs clone "refs/pr-review/12"))
+      (expect (length (pr-review-git-test--refs clone "refs/pr-review/12")) :to-equal 1)
+      (expect (pr-review-git-reviews clone) :to-equal nil)
+      (expect (seq-filter (lambda (line) (string-prefix-p "worktree " line))
+                          (pr-review-git-test--lines
+                           (pr-review-fixture-git clone "worktree" "list" "--porcelain")))
+              :to-equal (list (concat "worktree " (directory-file-name clone))))))
+
+  (it "finishes a review whose worktree directory is gone"
+    (pr-review-fixture-with-environment
+      (delete-directory worktree t)
+      (expect (pr-review-git-finish git-dir) :to-equal (file-name-as-directory worktree))
+      (expect (file-exists-p git-dir) :not :to-be-truthy)
+      (expect (pr-review-git-test--refs clone "refs/pr-review/1") :to-equal nil)
+      (expect (pr-review-git-reviews clone) :to-equal nil))))
+
 (provide 'pr-review-git-test)
 ;;; pr-review-git-test.el ends here

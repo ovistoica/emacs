@@ -916,5 +916,123 @@ which would otherwise insert an `ns' form into an empty new `.clj' file."
 
 (add-hook 'find-file-hook #'pr-review-source-maybe-enable -50)
 
+;;;; Finish
+
+(defvar pr-review-finish-functions nil
+  "Functions called when a review is finished, to clean up editor sessions.
+Each is called with the review worktree directory, after git removed it
+and before the buffers of it are killed.  The removal of the folder from
+the LSP session and from an ECA session belongs here.  An error in one
+of them is shown as a message and does not stop the finish.")
+
+(defconst pr-review--finish-choices
+  '("Submit first" "Copy as Markdown, then finish" "Discard and finish" "Cancel")
+  "What the finish offers when unsent review notes remain.")
+
+(defun pr-review--worktree-buffers (worktree)
+  "Return the buffers that visit a file of WORKTREE or have it as directory.
+Magit buffers of WORKTREE are among them.  WORKTREE may be gone already,
+so names are compared, not files (`file-in-directory-p' needs both)."
+  (let ((prefix (file-name-as-directory (file-truename worktree))))
+    (seq-filter (lambda (buffer)
+                  (with-current-buffer buffer
+                    (seq-some (lambda (file)
+                                (and file (string-prefix-p prefix (file-truename file))))
+                              (list buffer-file-name
+                                    (file-name-as-directory default-directory)))))
+                (buffer-list))))
+
+(defun pr-review--kill-worktree-buffers (worktree)
+  "Kill every buffer of WORKTREE, without a question.
+Its files are gone, so unsaved changes and processes go with them."
+  (let ((kill-buffer-query-functions nil))
+    (dolist (buffer (pr-review--worktree-buffers worktree))
+      (with-current-buffer buffer
+        (set-buffer-modified-p nil))
+      (kill-buffer buffer))))
+
+(defun pr-review--run-finish-function (function worktree)
+  "Call FUNCTION of `pr-review-finish-functions' with WORKTREE.
+An error is shown as a message, so the next functions still run.
+Return nil, so that `run-hook-wrapped' goes on."
+  (condition-case err
+      (funcall function worktree)
+    (error (message "pr-review-finish-functions: %s" (error-message-string err))))
+  nil)
+
+(defun pr-review--finish-unsent-choice (id count missing)
+  "Ask what to do with the COUNT unsent notes of review ID before a finish.
+MISSING is non-nil when the worktree directory is gone: submit then
+needs the worktree, so it is not offered, and the default is Cancel.
+Return one of `pr-review--finish-choices'."
+  (let* ((choices (if missing (cdr pr-review--finish-choices) pr-review--finish-choices))
+         (default (if missing "Cancel" (car choices))))
+    (completing-read (concat (format "#%s has %d unsent review %s. " id count
+                                     (if (= count 1) "note" "notes"))
+                             (format-prompt "What first" default))
+                     choices nil t nil nil default)))
+
+(defun pr-review-finish-review (review)
+  "Finish REVIEW: remove its worktree, its private refs and its buffers.
+REVIEW is a plist with :git-dir, the admin directory of the review
+worktree, and :worktree, as `pr-review--current-review' or a review
+candidate of `pr-review-list-reviews' gives.  The worktree directory may
+be gone.  Ask first.  When unsent notes remain, offer to submit them
+first (which cancels the finish), copy them as Markdown and finish,
+discard them and finish, or cancel.  Sent notes go without a question.
+Then call `pr-review-finish-functions' and kill the buffers.  Nothing
+happens on Bitbucket.  Return the removed worktree, or nil when the
+finish did not happen."
+  (let* ((git-dir (file-name-as-directory (plist-get review :git-dir)))
+         (worktree (file-name-as-directory (plist-get review :worktree)))
+         (state (pr-review-git-read-state
+                 (expand-file-name pr-review-git-state-file-name git-dir)))
+         (id (plist-get state :id))
+         (missing (not (file-directory-p worktree)))
+         (unsent (pr-review-notes-unsent-count git-dir)))
+    (when (yes-or-no-p (format "Finish review #%s and remove its worktree? " id))
+      (pcase (if (zerop unsent)
+                 "Discard and finish"
+               (pr-review--finish-unsent-choice id unsent missing))
+        ("Submit first"
+         (let ((default-directory worktree))
+           (call-interactively #'pr-review-submit))
+         nil)
+        ("Cancel"
+         (message "#%s: the review is not finished" id)
+         nil)
+        (choice
+         (when (equal choice "Copy as Markdown, then finish")
+           ;; The refs are shared, so the clone reads them when the
+           ;; worktree is gone.
+           (let ((review (list :git-dir git-dir
+                               :worktree (if missing (plist-get state :clone) worktree))))
+             (pr-review--copy-batch review (pr-review--batch review))))
+         (condition-case err
+             (pr-review-git-finish git-dir)
+           (pr-review-git-error
+            (user-error "#%s: cannot finish the review: git %s: %s"
+                        id (string-join (plist-get (cdr err) :args) " ")
+                        (string-trim (plist-get (cdr err) :err)))))
+         (run-hook-wrapped 'pr-review-finish-functions
+                           #'pr-review--run-finish-function worktree)
+         (pr-review--kill-worktree-buffers worktree)
+         (message "#%s: the review is finished and its worktree %s is removed"
+                  id (directory-file-name worktree))
+         worktree)))))
+
+;;;###autoload
+(defun pr-review-finish ()
+  "Finish the review of the current review worktree.
+Remove the review worktree, its private refs and its buffers, so nothing
+is left behind.  Unsent review notes are never lost by accident: submit,
+copy or discard them first.  See `pr-review-finish-review'."
+  (interactive)
+  (let ((review (pr-review--current-review)))
+    (pr-review-check-interrupted (plist-get review :worktree))
+    (pr-review-finish-review review)))
+
+(transient-append-suffix 'pr-review-menu "u" '("f" "Finish the review" pr-review-finish))
+
 (provide 'pr-review)
 ;;; pr-review.el ends here

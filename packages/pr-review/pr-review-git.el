@@ -902,5 +902,38 @@ not count.  Nothing is fetched and `@{u}' is not used."
                                            "--untracked-files=no"
                                            "--ignore-submodules=untracked")))))
 
+;;;; Finish
+
+(defun pr-review-git-finish (git-dir)
+  "Remove the review whose git directory is GIT-DIR, and return its worktree.
+GIT-DIR is the admin directory `<clone>/.git/worktrees/<name>/', which
+holds `pr-review.eld'.  The worktree is removed with `git worktree remove
+-f -f' (its index is dirty by design and it is locked), which also
+removes GIT-DIR, its notes included; then every `refs/pr-review/<id>/*'
+is deleted.  This works also when the worktree directory is gone.
+Nothing happens on Bitbucket.  A failing git call signals
+`pr-review-git-error'."
+  (let* ((git-dir (file-name-as-directory git-dir))
+         (state (pr-review-git-read-state
+                 (expand-file-name pr-review-git-state-file-name git-dir)))
+         (clone (plist-get state :clone))
+         (id (plist-get state :id))
+         (worktree (pr-review-git--admin-worktree git-dir)))
+    (when worktree
+      ;; Git finds a missing worktree only by its name without a final slash.
+      (pr-review-git-string clone "worktree" "remove" "-f" "-f"
+                            (directory-file-name worktree)))
+    ;; Without a `gitdir' file git does not know the worktree; its admin
+    ;; directory would stay, so remove it here.
+    (when (file-exists-p git-dir)
+      (delete-directory git-dir t)
+      (pr-review-git-run clone "worktree" "prune"))
+    (dolist (ref (split-string
+                  (pr-review-git-string clone "for-each-ref" "--format=%(refname)"
+                                        (format "refs/pr-review/%s/" id))
+                  "\n" t))
+      (pr-review-git-string clone "update-ref" "-d" ref))
+    worktree))
+
 (provide 'pr-review-git)
 ;;; pr-review-git.el ends here
