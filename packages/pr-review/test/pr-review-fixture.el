@@ -24,6 +24,12 @@
 
 (require 'subr-x)
 
+(defvar pr-review-background-check)
+
+;; Tests never ask Bitbucket: a new review status buffer would start
+;; `bkt' in the background.  The tests of that check turn it on.
+(setq pr-review-background-check nil)
+
 (defconst pr-review-fixture-environment
   '("GIT_CONFIG_GLOBAL=/dev/null"
     "GIT_CONFIG_NOSYSTEM=1"
