@@ -218,6 +218,41 @@ them, without properties.  Sorted by id."
               :to-equal '(2 3 4 5))
       (expect (mapcar #'car (pr-review-source-notes-test--highlights)) :to-equal '(2 5))))
 
+  (it "shows no sent note, and shows it again once reopened or edited"
+    (pr-review-fixture-with-environment
+      (customize-set-variable 'pr-review-show-notes-under-code t)
+      (let ((source (progn (pr-review-source-notes-test--visit worktree "edited.txt")
+                           (current-buffer))))
+        ;; Note 2 is sent.
+        (expect (mapcar #'car (pr-review-source-notes-test--highlights)) :to-equal '(1))
+        ;; C-c r r from the source file, choosing the sent note.
+        (spy-on 'completing-read :and-call-fake
+                (lambda (_prompt choices &rest _)
+                  (seq-find (lambda (choice) (string-prefix-p "2 " choice))
+                            (mapcar #'car choices))))
+        (call-interactively #'pr-review-note-reopen)
+        (expect (plist-get (pr-review-notes-get git-dir 2) :sent) :not :to-be-truthy)
+        (with-current-buffer source
+          (expect (mapcar #'car (pr-review-source-notes-test--highlights)) :to-equal '(1 2)))
+        ;; Sent again: its highlight goes.
+        (pr-review-notes-mark-sent git-dir '(2) 'copied "copied")
+        (with-current-buffer source
+          (expect (mapcar #'car (pr-review-source-notes-test--highlights)) :to-equal '(1)))
+        ;; e on the sent note in the status buffer reopens it with the new text.
+        (with-current-buffer (pr-review-status-fixture-show worktree)
+          (pr-review-status-fixture-goto
+           (car (oref (car (oref (pr-review-status-fixture-section 'pr-review-sent-notes)
+                                 children))
+                      children)))
+          (pr-review-status-fixture-press "e"))
+        (with-current-buffer pr-review-notes-compose-buffer-name
+          (delete-region pr-review-notes--compose-start (point-max)))
+        (pr-review-source-notes-test--compose "Still not fixed.")
+        (with-current-buffer source
+          (expect (cadr (pr-review-source-notes-test--highlights))
+                  :to-equal '(2 "edited line 10" "edited line 10"
+                                "\n  ✎ Still not fixed."))))))
+
   (it "asks which note when several are under point"
     (pr-review-fixture-with-environment
       (customize-set-variable 'pr-review-show-notes-under-code t)
