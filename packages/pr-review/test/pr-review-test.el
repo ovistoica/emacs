@@ -203,7 +203,41 @@
         (expect 'pr-review-magit-show :to-have-been-called-with
                 (file-name-as-directory worktree)))))
 
-  (it "refuses a review whose worktree is missing"
+  (it "offers Restore by default for a review whose worktree is missing, and restores it"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let ((pr-review-clone-directories `(("fixture/repo" . ,clone)))
+            (kill-ring nil)
+            offered)
+        (pr-review-open link)
+        (pr-review-fixture-git worktree "add" "new-file.txt")
+        (let ((reviewed (pr-review-fixture-git worktree "diff" "--cached")))
+          (delete-directory worktree t)
+          (spy-calls-reset 'pr-review-magit-show)
+          (spy-calls-reset 'pr-review-bitbucket--api)
+          (spy-on 'completing-read
+                  :and-call-fake
+                  (lambda (prompt collection _predicate _require-match _initial _history
+                                  default &rest _)
+                    (push (list prompt (all-completions "" collection) default) offered)
+                    (if (cdr offered) default (car (all-completions "" collection)))))
+          (with-temp-buffer
+            (call-interactively #'pr-review-open))
+          (expect (nth 1 (nth 1 offered))
+                  :to-equal '("#1 · The fixture pull request · repo · 0 notes · worktree missing"))
+          (expect (car offered)
+                  :to-equal
+                  (list (format "#1: the review worktree %s is missing. %s"
+                                (abbreviate-file-name (file-name-as-directory worktree))
+                                "Restore it or finish the review (default Restore): ")
+                        '("Restore" "Finish") "Restore"))
+          (expect 'pr-review-magit-show :to-have-been-called-with
+                  (file-name-as-directory worktree))
+          (expect (pr-review-fixture-git worktree "diff" "--cached") :to-equal reviewed)
+          (expect 'pr-review-bitbucket--api :not :to-have-been-called)))))
+
+  (it "finishes a review whose worktree is missing on Finish"
     (pr-review-fixture-with-environment
       (spy-on 'pr-review-bitbucket--api
               :and-return-value (pr-review-fixture-pull-request fixture))
@@ -211,11 +245,45 @@
         (pr-review-open link)
         (delete-directory worktree t)
         (spy-calls-reset 'pr-review-magit-show)
+        (spy-on 'completing-read :and-return-value "Finish")
+        (spy-on 'pr-review-finish-review :and-call-through)
+        (spy-on 'yes-or-no-p :and-return-value t)
+        (pr-review-open link)
+        (expect (plist-get (car (spy-calls-args-for 'pr-review-finish-review 0)) :missing)
+                :to-be-truthy)
+        (expect 'yes-or-no-p :to-have-been-called-with
+                "Finish review #1 and remove its worktree? ")
+        (expect (pr-review-git-reviews clone) :to-equal nil)
+        (expect 'pr-review-magit-show :not :to-have-been-called))))
+
+  (it "turns a failed restore into an error that names it"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
+        (pr-review-open link)
+        (delete-directory worktree t)
+        (pr-review-fixture-git clone "update-ref" "-d" "refs/pr-review/1/tip")
+        (spy-calls-reset 'pr-review-magit-show)
+        (spy-on 'completing-read :and-return-value "Restore")
         (expect (pr-review-open link)
                 :to-throw 'user-error
-                (list (format "#1: the review worktree %s is missing"
-                              (abbreviate-file-name (file-name-as-directory worktree)))))
-        (expect 'pr-review-magit-show :not :to-have-been-called)))))
+                '("#1: cannot restore the review worktree: its reviewed commit is gone"))
+        (expect 'pr-review-magit-show :not :to-have-been-called))))
+
+  (it "shows a moved review worktree at its new place"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let ((pr-review-clone-directories `(("fixture/repo" . ,clone)))
+            (moved (expand-file-name "repo-worktrees/moved/" (plist-get fixture :root))))
+        (pr-review-open link)
+        (rename-file worktree (directory-file-name moved))
+        (spy-calls-reset 'pr-review-magit-show)
+        (spy-on 'completing-read)
+        (pr-review-open link)
+        (expect 'completing-read :not :to-have-been-called)
+        (expect 'pr-review-magit-show :to-have-been-called-with moved)))))
 
 (describe "The default of the pr-review-open prompt"
   :var (default)

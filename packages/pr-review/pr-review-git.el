@@ -162,8 +162,10 @@ file.  Return nil when that file is missing."
 A review is a worktree of CLONE whose git directory
 `<CLONE>/.git/worktrees/<name>/' holds `pr-review.eld'.  Each plist has
 :state (the plist of `pr-review.eld'), :git-dir, :worktree and :missing,
-non-nil when the worktree directory is gone.  The list is sorted by the
-name of the git directory."
+non-nil when the worktree directory is gone.  A worktree that was moved
+where `pr-review-git-repair-moved' finds it is repaired first, so it is
+listed at its new place.  The list is sorted by the name of the git
+directory."
   (let ((admin (expand-file-name ".git/worktrees" clone)))
     (when (file-directory-p admin)
       (delq nil
@@ -172,6 +174,8 @@ name of the git directory."
                (let ((git-dir (file-name-as-directory git-dir)))
                  (when (file-exists-p (expand-file-name pr-review-git-state-file-name git-dir))
                    (let ((worktree (pr-review-git--admin-worktree git-dir)))
+                     (unless (and worktree (file-directory-p worktree))
+                       (setq worktree (or (pr-review-git-repair-moved clone git-dir) worktree)))
                      (list :state (pr-review-git-read-state
                                    (expand-file-name pr-review-git-state-file-name git-dir))
                            :git-dir git-dir
@@ -962,6 +966,110 @@ file that the pull request does not change counts as `modified'."
             (setq found (cons (pcase (aref status 0) (?A 'new) (?D 'deleted) (_ 'modified))
                               nil))))))
     (or found (cons 'modified nil))))
+
+;;;; Worktree gone or moved
+
+;; After `rm -rf' of a review worktree, its admin directory
+;; `<clone>/.git/worktrees/<name>/' survives with the index (the reviewed
+;; hunks), `pr-review.eld' and the notes: the lock of the open step keeps
+;; `prune' and `gc' from deleting it.  `pr-review-git-restore' brings the
+;; directory back from it.  A worktree that was moved is found by
+;; `pr-review-git-find-moved-worktree' and repaired.
+;;
+;; Open check 9 of the spec, where to look for a moved worktree: in
+;; `<parent>/<clone name>-worktrees/' (where the open step puts every
+;; review worktree) and in `<parent>/' (its siblings), one level deep, for
+;; a directory whose `.git' file points at the admin directory.  A deeper
+;; search could walk a whole workspace; a worktree moved farther is
+;; treated as gone, and Restore or Finish is offered for it.
+
+(defun pr-review-git--points-at-p (directory git-dir)
+  "Return non-nil when the `.git' file of DIRECTORY points at GIT-DIR.
+GIT-DIR is the admin directory of a worktree.  A relative path in the
+`.git' file is taken from DIRECTORY, as git does."
+  (let ((file (expand-file-name ".git" directory)))
+    (when (and (file-regular-p file) (file-readable-p file))
+      (let ((text (with-temp-buffer
+                    (insert-file-contents file nil 0 4096)
+                    (buffer-string))))
+        (when (string-match "\\`gitdir: \\([^\n]+\\)" text)
+          (equal (file-truename (file-name-as-directory
+                                 (expand-file-name (string-trim (match-string 1 text))
+                                                   directory)))
+                 (file-truename (file-name-as-directory git-dir))))))))
+
+(defun pr-review-git--subdirectories (directory)
+  "Return the directories inside DIRECTORY, or nil when it cannot be read."
+  (when (file-accessible-directory-p directory)
+    (seq-filter #'file-directory-p
+                (directory-files directory t directory-files-no-dot-files-regexp))))
+
+(defun pr-review-git-find-moved-worktree (clone git-dir)
+  "Return the directory where the worktree of GIT-DIR was moved, or nil.
+CLONE is the main clone and GIT-DIR the admin directory of the review
+worktree.  The directories inside `<parent>/<clone name>-worktrees/'
+and inside `<parent>/' are looked at, for one whose `.git' file points
+at GIT-DIR."
+  (let* ((clone (directory-file-name (expand-file-name clone)))
+         (parent (file-name-directory clone))
+         (worktrees (expand-file-name (concat (file-name-nondirectory clone) "-worktrees")
+                                      parent)))
+    (when-let* ((found (seq-find (lambda (directory)
+                                   (pr-review-git--points-at-p directory git-dir))
+                                 (append (pr-review-git--subdirectories worktrees)
+                                         (pr-review-git--subdirectories parent)))))
+      (file-name-as-directory found))))
+
+(defun pr-review-git-repair-moved (clone git-dir)
+  "Repair the worktree of GIT-DIR in CLONE when it was moved, and return it.
+The new place is found by `pr-review-git-find-moved-worktree'; then
+`git worktree repair <new path>' points the admin directory at it.
+Return nil when no new place is found or the repair fails (the failure
+is in `*pr-review-log*'): the review is then treated as gone."
+  (when-let* ((moved (pr-review-git-find-moved-worktree clone git-dir)))
+    (when (pr-review-git-success-p clone "worktree" "repair" (directory-file-name moved))
+      moved)))
+
+(defun pr-review-git-restore (git-dir)
+  "Restore the deleted worktree of the review whose admin directory is GIT-DIR.
+Recreate the worktree directory and its `.git' file pointing at GIT-DIR,
+then write the files of the reviewed commit, `refs/pr-review/<id>/tip',
+to the working tree only.  The index, so the reviewed hunks, HEAD, the
+lock, `pr-review.eld' and the notes are kept.  Return the worktree.
+
+The worktree goes where the admin directory says it was, or, when git
+lost that, where the open step puts it.  A gone reviewed commit is a
+`user-error', and nothing is created.  A failing git call signals
+`pr-review-git-error' and removes the directory again."
+  (let* ((git-dir (file-name-as-directory git-dir))
+         (state (pr-review-git-read-state
+                 (expand-file-name pr-review-git-state-file-name git-dir)))
+         (clone (plist-get state :clone))
+         (id (plist-get state :id))
+         (worktree (file-name-as-directory
+                    (or (pr-review-git--admin-worktree git-dir)
+                        (pr-review-git-worktree-directory clone id))))
+         (tip (pr-review-git-ref id "tip"))
+         done)
+    (unless (pr-review-git-success-p clone "rev-parse" "--verify" "--quiet"
+                                     (concat tip "^{commit}"))
+      (user-error "#%s: cannot restore the review worktree: its reviewed commit is gone" id))
+    (when (file-exists-p worktree)
+      (user-error "#%s: cannot restore the review worktree: %s exists" id worktree))
+    (unwind-protect
+        (progn
+          (make-directory worktree t)
+          (let ((coding-system-for-write 'utf-8-unix))
+            (with-temp-file (expand-file-name ".git" worktree)
+              (insert "gitdir: " (directory-file-name git-dir) "\n")))
+          ;; Writes the admin directory's `gitdir' file when git lost it.
+          (pr-review-git-string clone "worktree" "repair" (directory-file-name worktree))
+          (pr-review-git-string worktree "restore" (concat "--source=" tip) "--worktree"
+                                "--" ".")
+          (setq done t)
+          worktree)
+      (unless done
+        (delete-directory worktree t)))))
 
 (provide 'pr-review-git)
 ;;; pr-review-git.el ends here
