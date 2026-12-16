@@ -243,7 +243,7 @@ and no remote-tracking ref moves.  A failure signals
                      (pr-review-git-string worktree "ls-tree" "-r" tip "--" added)
                      "\n" t))))))
 
-(defun pr-review-git-open (state)
+(defun pr-review-git-open (state &optional fetch-source fetch-destination)
   "Open the review worktree of the pull request that STATE describes.
 STATE is the plist written to `pr-review.eld'.  The step reads its :clone,
 :id, :source and :destination (branch names on `origin').  It fetches the
@@ -251,6 +251,10 @@ two branches into private refs, without moving a branch or a remote-tracking
 ref, adds a locked worktree detached at the merge-base, with the files of
 the tip and every change unstaged, and writes STATE.  Return the worktree
 directory.
+
+FETCH-SOURCE and FETCH-DESTINATION, full SHAs, replace the branches in
+the fetch when given: a merged or declined pull request is fetched by
+SHA, since its source branch may be gone or may have moved on.
 
 A failing git call signals `pr-review-git-error'.  Before `worktree add' no
 ref of the review moved; after it, the worktree and its refs are removed."
@@ -265,7 +269,8 @@ ref of the review moved; after it, the worktree and its refs are removed."
       (user-error "#%s: the review worktree %s already exists" id worktree))
     (unwind-protect
         (progn
-          (pr-review-git-fetch clone id (plist-get state :source) destination)
+          (pr-review-git-fetch clone id (or fetch-source (plist-get state :source))
+                               (or fetch-destination destination))
           (setq tip (pr-review-git-string clone "rev-parse" "--verify"
                                           (concat new-tip "^{commit}")))
           (let ((merge-base (pr-review-git-run clone "merge-base" new-dest tip)))

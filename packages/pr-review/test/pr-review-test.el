@@ -98,14 +98,17 @@
         (expect (file-exists-p (pr-review-git-worktree-directory clone 1))
                 :not :to-be-truthy))))
 
-  (it "refuses a pull request that is not open, naming its state"
+  (it "refuses a pull request that is not open, merged or declined, naming its state"
     (pr-review-fixture-with-environment
       (spy-on 'pr-review-bitbucket--api
-              :and-return-value (pr-review-fixture-pull-request fixture :state "MERGED"))
+              :and-return-value (pr-review-fixture-pull-request fixture :state "SUPERSEDED"))
       (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
         (expect (pr-review-open (pr-review-fixture-link fixture))
                 :to-throw 'user-error
-                '("#1 is MERGED. pr-review reviews only open pull requests.")))))
+                (list (concat "#1 is SUPERSEDED. pr-review knows only open, merged "
+                              "and declined pull requests.")))
+        (expect (file-exists-p (pr-review-git-worktree-directory clone 1))
+                :not :to-be-truthy))))
 
   (it "turns a failed fetch into an error that names its kind"
     (pr-review-fixture-with-environment
@@ -441,6 +444,181 @@
       (expect (key-binding (kbd "R")) :to-be 'pr-review-refresh))
     (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu "g")) :command)
             :to-be 'pr-review-refresh)))
+
+;;;; Merged and declined pull requests
+
+(defun pr-review-test--merge-and-delete (fixture)
+  "Merge FIXTURE's pull request into `main' on origin and delete its branch.
+Return (TIP DEST): the merged tip and `main' before the merge, the two
+commits that Bitbucket keeps in a merged pull request."
+  (let* ((agent (plist-get fixture :agent))
+         (source (plist-get fixture :source))
+         (tip (pr-review-fixture-git agent "rev-parse" source))
+         (dest (pr-review-fixture-git agent "rev-parse" "main")))
+    (pr-review-fixture-git agent "checkout" "-q" "main")
+    (pr-review-fixture-git agent "merge" "-q" "--no-ff" "-m" "Merge the pull request" source)
+    (pr-review-fixture-git agent "push" "-q" "origin" "main")
+    (pr-review-fixture-git agent "push" "-q" "origin" "--delete" source)
+    (list tip dest)))
+
+(defun pr-review-test--closed-pull-request (fixture state tip dest)
+  "Return FIXTURE's API object in STATE, with the hashes of TIP and DEST.
+Like Bitbucket, the hashes are cut to 12 characters."
+  (let ((object (pr-review-fixture-pull-request fixture :state state)))
+    (setf (alist-get 'hash (alist-get 'commit (alist-get 'source object)))
+          (substring tip 0 12))
+    (setf (alist-get 'hash (alist-get 'commit (alist-get 'destination object)))
+          (substring dest 0 12))
+    object))
+
+(defun pr-review-test--fake-bitbucket (fixture pull-request)
+  "Return a fake of `pr-review-bitbucket--api' for FIXTURE.
+It answers the pull request path with PULL-REQUEST and a commit path with
+the full SHA of the commit in FIXTURE's origin."
+  (lambda (path &rest _)
+    (if (string-match "/commit/\\([0-9a-f]+\\)\\'" path)
+        `((hash . ,(pr-review-fixture-git (plist-get fixture :origin) "rev-parse"
+                                          (concat (match-string 1 path) "^{commit}")))
+          (type . "commit"))
+      pull-request)))
+
+(describe "Opening a merged or declined pull request"
+  :var (fixture clone worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (file-name-as-directory (plist-get fixture :clone))
+          worktree (pr-review-git-worktree-directory clone 1))
+    (spy-on 'pr-review-magit-show))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "opens a merged pull request whose branch is gone, by full SHA"
+    (pr-review-fixture-with-environment
+      (pcase-let* ((`(,tip ,dest) (pr-review-test--merge-and-delete fixture))
+                   (base (pr-review-fixture-git clone "merge-base" tip dest)))
+        (expect (pr-review-fixture-git (plist-get fixture :origin) "branch" "--list"
+                                       (plist-get fixture :source))
+                :to-equal "")
+        (spy-on 'pr-review-bitbucket--api
+                :and-call-fake (pr-review-test--fake-bitbucket
+                                fixture (pr-review-test--closed-pull-request
+                                         fixture "MERGED" tip dest)))
+        (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
+          (pr-review-open (pr-review-fixture-link fixture)))
+        (expect 'pr-review-bitbucket--api :to-have-been-called-with
+                (concat "/repositories/fixture/repo/commit/" (substring tip 0 12)))
+        (expect 'pr-review-bitbucket--api :to-have-been-called-with
+                (concat "/repositories/fixture/repo/commit/" (substring dest 0 12)))
+        (expect 'pr-review-magit-show :to-have-been-called-with worktree)
+        (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                           :state)
+                :to-equal "MERGED")
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+                :to-equal tip)
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/base")
+                :to-equal base)
+        ;; The changes of the pull request as Bitbucket shows them, all unstaged.
+        (expect (pr-review-fixture-git worktree "diff" "--no-renames")
+                :to-equal (pr-review-fixture-git clone "diff" "--no-renames" base tip))
+        (expect (pr-review-fixture-git worktree "diff" "--cached" "--name-only")
+                :to-equal ""))))
+
+  (it "opens a declined pull request at its last commit, though its branch moved on"
+    (pr-review-fixture-with-environment
+      (let* ((agent (plist-get fixture :agent))
+             (tip (pr-review-fixture-git agent "rev-parse" (plist-get fixture :source)))
+             (dest (pr-review-fixture-git agent "rev-parse" "main")))
+        (pr-review-fixture-agent-push fixture 'commit-on-top)
+        (spy-on 'pr-review-bitbucket--api
+                :and-call-fake (pr-review-test--fake-bitbucket
+                                fixture (pr-review-test--closed-pull-request
+                                         fixture "DECLINED" tip dest)))
+        (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
+          (pr-review-open (pr-review-fixture-link fixture)))
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+                :to-equal tip)
+        (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                           :state)
+                :to-equal "DECLINED"))))
+
+  (it "opens nothing when a hash cannot be expanded"
+    (pr-review-fixture-with-environment
+      (pcase-let ((`(,tip ,dest) (pr-review-test--merge-and-delete fixture)))
+        (spy-on 'pr-review-bitbucket--api
+                :and-call-fake
+                (lambda (path &rest _)
+                  (if (string-match-p "/commit/" path)
+                      (signal 'pr-review-bitbucket-error
+                              (list :kind 'not-found :err "Error: 404 Not Found\n" :path path))
+                    (pr-review-test--closed-pull-request fixture "MERGED" tip dest))))
+        (spy-on 'pr-review-git-fetch)
+        (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
+          (expect (pr-review-open (pr-review-fixture-link fixture))
+                  :to-throw 'user-error
+                  (list (format "#1: cannot expand commit %s to a full SHA: Error: 404 Not Found"
+                                (substring tip 0 12)))))
+        (expect 'pr-review-git-fetch :not :to-have-been-called)
+        (expect (file-exists-p worktree) :not :to-be-truthy)))))
+
+(describe "Refreshing a review whose pull request closed"
+  :var (fixture clone worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (plist-get fixture :clone))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-fixture-open-reviewed fixture)))
+    (spy-on 'message))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "reports a merged pull request with nothing new as merged and up to date"
+    (pr-review-fixture-with-environment
+      (pcase-let ((`(,tip ,dest) (pr-review-test--merge-and-delete fixture)))
+        (spy-on 'pr-review-bitbucket--api
+                :and-call-fake (pr-review-test--fake-bitbucket
+                                fixture (pr-review-test--closed-pull-request
+                                         fixture "MERGED" tip dest)))
+        (let ((default-directory worktree))
+          (pr-review-refresh))
+        (expect 'message :to-have-been-called-with "%s" "#1 is merged and up to date")
+        (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                           :state)
+                :to-equal "MERGED"))))
+
+  (it "reports a declined pull request with nothing new as declined and up to date"
+    (pr-review-fixture-with-environment
+      (let* ((agent (plist-get fixture :agent))
+             (tip (pr-review-fixture-git agent "rev-parse" (plist-get fixture :source)))
+             (dest (pr-review-fixture-git agent "rev-parse" "main")))
+        (spy-on 'pr-review-bitbucket--api
+                :and-call-fake (pr-review-test--fake-bitbucket
+                                fixture (pr-review-test--closed-pull-request
+                                         fixture "DECLINED" tip dest)))
+        (let ((default-directory worktree))
+          (pr-review-refresh))
+        (expect 'message :to-have-been-called-with "%s" "#1 is declined and up to date"))))
+
+  (it "moves to the final version of a pull request merged since the last refresh"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'commit-on-top)
+      (pcase-let ((`(,tip ,dest) (pr-review-test--merge-and-delete fixture)))
+        (spy-on 'pr-review-bitbucket--api
+                :and-call-fake (pr-review-test--fake-bitbucket
+                                fixture (pr-review-test--closed-pull-request
+                                         fixture "MERGED" tip dest)))
+        (let ((default-directory worktree))
+          (pr-review-refresh))
+        (expect 'message :to-have-been-called-with
+                "%s" "#1 refreshed: 1 new commit; 3 files changed")
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+                :to-equal tip)
+        (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                           :state)
+                :to-equal "MERGED")
+        (expect (pr-review-fixture-git worktree "diff" "--name-only")
+                :to-match "added-later.txt")))))
 
 (provide 'pr-review-test)
 ;;; pr-review-test.el ends here
