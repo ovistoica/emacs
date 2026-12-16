@@ -734,6 +734,7 @@ paste into any chat, and its notes become sent notes.  The next batch
 holds only notes written or reopened after it."
   (interactive)
   (let ((review (pr-review--current-review)))
+    (pr-review-check-interrupted (plist-get review :worktree))
     ;; Ticket 31 chooses a target chat here and copies only for the
     ;; Copy as Markdown entry.
     (pr-review--copy-batch review (pr-review--batch review))))

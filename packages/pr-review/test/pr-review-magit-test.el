@@ -632,6 +632,15 @@
                          :batch)
               :to-equal 2)))
 
+  (it "first offers to complete or undo an interrupted refresh"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (spy-on 'pr-review-check-interrupted)
+      (expect (call-interactively #'pr-review-submit)
+              :to-throw 'user-error '("No unsent review notes"))
+      (expect 'pr-review-check-interrupted :to-have-been-called-with
+              (file-name-as-directory worktree))))
+
   (it "is s in the Review group of the menu"
     (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu "s")) :command)
             :to-be 'pr-review-submit)))
