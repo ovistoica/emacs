@@ -52,7 +52,12 @@
     (magit-difftastic magit-difftastic--first-chunk (1 . 1))
     (magit-difftastic magit-difftastic--region-active-p (1 . 1))
     (magit-difftastic magit-difftastic--region-selected-lines (1 . 1))
-    (magit-difftastic magit-difftastic--chunk-displayed-lines (1 . 1)))
+    (magit-difftastic magit-difftastic--chunk-displayed-lines (1 . 1))
+    (eca eca-chat-compose-sent-functions variable)
+    (eca eca--sessions variable)
+    (eca eca-chat--id variable)
+    (eca eca--session-workspace-folders (1 . 1))
+    (eca eca--session-remove-workspace-folder (2 . 2)))
   "Internals of other packages that pr-review calls, with what they must be.
 Each entry is (OWNER SYMBOL EXPECTED).  OWNER is `magit',
 `magit-difftastic' or `eca'.  EXPECTED is the `func-arity' that the
@@ -806,6 +811,103 @@ after the removed block; at the end of the file that is the last line."
                   (insert-file-contents (expand-file-name file))
                   (count-lines (point-min) (point-max)))))
     (max 1 (min mapped count))))
+
+;;;; ECA chats
+
+;; ECA is optional: these names exist only once it is loaded, and
+;; `pr-review-magit-eca-available-p' checks the internals among them.
+(defvar eca--sessions)
+(defvar eca-chat--id)
+(declare-function eca-vals "eca-util" (map))
+(declare-function eca-session-for-root "eca-util" (root))
+(declare-function eca--session-workspace-folders "eca-util" (session))
+(declare-function eca-chat-buffers "eca-chat" (session))
+(declare-function eca-chat-status "eca-chat" (buffer))
+(declare-function eca-chat-title "eca-chat" ())
+(declare-function eca-chat-compose "eca-chat-compose" ())
+
+(defun pr-review-magit-eca-available-p (&optional delivery)
+  "Return non-nil when ECA is loaded and its chats can be listed.
+That is when each ECA row of `pr-review-magit-internals' is as
+expected, except `eca-chat-compose-sent-functions'.  With DELIVERY,
+that row must hold too, and `eca-chat-compose' must exist: then a batch
+can go through ECA's compose buffer and be marked sent when it goes
+out."
+  (and (featurep 'eca-chat)
+       (null (seq-remove (lambda (entry)
+                           (and (not delivery)
+                                (eq (nth 1 entry) 'eca-chat-compose-sent-functions)))
+                         (pr-review-magit-failed-internals 'eca)))
+       (or (not delivery) (fboundp 'eca-chat-compose))))
+
+(defun pr-review-magit--eca-session-name (session)
+  "Return the name of the ECA SESSION: the name of its first folder."
+  (if-let* ((folder (car (eca--session-workspace-folders session))))
+      (file-name-nondirectory (directory-file-name folder))
+    "unknown"))
+
+(defun pr-review-magit-eca-chats (clone)
+  "Return a chat record for each open chat of each ECA session.
+A record is (:id :title :text :status :session :time :owner :buffer):
+the chat id, its title, the text of its buffer, its `eca-chat-status',
+the session name, a number that is larger for a newer chat of the same
+session, non-nil :owner for a chat of the session that owns the
+directory CLONE (`eca-session-for-root'), and the chat buffer.  ECA
+keeps no time for a chat, so :time is the chat's place in its session.
+Return nil when ECA is not available (`pr-review-magit-eca-available-p')."
+  (when (pr-review-magit-eca-available-p)
+    (let ((owner (and clone (eca-session-for-root clone)))
+          records)
+      (dolist (session (eca-vals eca--sessions))
+        (let ((name (pr-review-magit--eca-session-name session))
+              (time 0))
+          ;; `eca-chat-buffers' lists the live chats, oldest first.
+          (dolist (buffer (eca-chat-buffers session))
+            (when-let* ((id (buffer-local-value 'eca-chat--id buffer)))
+              (push (with-current-buffer buffer
+                      (list :id id
+                            :title (substring-no-properties (eca-chat-title))
+                            :text (save-restriction
+                                    (widen)
+                                    (buffer-substring-no-properties (point-min) (point-max)))
+                            :status (eca-chat-status buffer)
+                            :session name
+                            :time (cl-incf time)
+                            :owner (eq session owner)
+                            :buffer buffer))
+                    records)))))
+      (nreverse records))))
+
+(defun pr-review-magit-eca-compose (chat text on-sent)
+  "Open ECA's compose buffer for the chat buffer CHAT, with TEXT after its draft.
+`eca-chat-compose' moves the draft of CHAT into a new compose buffer;
+TEXT goes after it.  ON-SENT is called with the chat id and the chat
+title once the compose buffer sent its text, through a buffer-local
+`eca-chat-compose-sent-functions'.  A cancel calls nothing.  Return the
+compose buffer."
+  (let* ((before (buffer-list))
+         (compose (progn (with-current-buffer chat
+                           (eca-chat-compose))
+                         (seq-find (lambda (buffer)
+                                     (with-current-buffer buffer
+                                       (derived-mode-p 'eca-chat-compose-mode)))
+                                   (seq-difference (buffer-list) before)))))
+    (unless compose
+      (error "ECA opened no compose buffer"))
+    (with-current-buffer compose
+      (save-excursion
+        (goto-char (point-max))
+        (unless (bobp)
+          (insert "\n\n"))
+        (insert text))
+      (add-hook 'eca-chat-compose-sent-functions
+                (lambda (target _text)
+                  (funcall on-sent
+                           (buffer-local-value 'eca-chat--id target)
+                           (with-current-buffer target
+                             (substring-no-properties (eca-chat-title)))))
+                nil t))
+    compose))
 
 (provide 'pr-review-magit)
 ;;; pr-review-magit.el ends here
