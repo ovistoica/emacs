@@ -381,6 +381,15 @@ and the state file of FIXTURE's review WORKTREE."
                 :to-equal "#1 refreshed: 1 new commit; 3 files changed")
         (expect (plist-get (plist-get state :last-refresh) :time) :to-be-truthy))))
 
+  (it "logs its git calls, the patch ids of the counts included"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'commit-on-top)
+      (when (get-buffer pr-review-git-log-buffer)
+        (kill-buffer pr-review-git-log-buffer))
+      (pr-review-git-refresh worktree (pr-review-git-test--facts fixture))
+      (expect (with-current-buffer pr-review-git-log-buffer (buffer-string))
+              :to-match "^\\$ git patch-id --stable\n\\[exit 0\\]")))
+
   (it "gives the same result after a squash, an amend and a force-push"
     (pr-review-fixture-with-environment
       (pr-review-fixture-agent-push fixture 'squash-amend)

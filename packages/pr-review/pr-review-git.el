@@ -46,23 +46,40 @@ output."
 
 ;;;; Running git
 
-(defun pr-review-git-run (directory &rest args)
-  "Run git with ARGS in DIRECTORY and return (:exit N :out STRING :err STRING).
-ARGS are flattened, so lists of arguments may be passed.  The command line
-and the error output go to the log."
+(defun pr-review-git--call (directory in-file args)
+  "Run git with ARGS in DIRECTORY, reading IN-FILE (or nothing) as its input.
+Return (:exit N :out STRING :err STRING) and log the call."
   (let* ((args (flatten-tree args))
          (default-directory (file-name-as-directory directory))
          (err-file (make-temp-file "pr-review-git-err-"))
          (process-environment (cons "GIT_TERMINAL_PROMPT=0" process-environment)))
     (unwind-protect
         (with-temp-buffer
-          (let* ((exit (apply #'process-file "git" nil (list t err-file) nil args))
+          (let* ((exit (apply #'process-file "git" in-file (list t err-file) nil args))
                  (err (with-temp-buffer
                         (insert-file-contents err-file)
                         (buffer-string))))
             (pr-review-git-log directory (cons "git" args) exit err)
             (list :exit exit :out (buffer-string) :err err)))
       (delete-file err-file))))
+
+(defun pr-review-git-run (directory &rest args)
+  "Run git with ARGS in DIRECTORY and return (:exit N :out STRING :err STRING).
+ARGS are flattened, so lists of arguments may be passed.  The command line
+and the error output go to the log."
+  (pr-review-git--call directory nil args))
+
+(defun pr-review-git-run-with-input (directory input &rest args)
+  "Run git with ARGS in DIRECTORY with the string INPUT as its standard input.
+Return and log as `pr-review-git-run' does.  INPUT is written as is, with
+no coding conversion."
+  (let ((in-file (make-temp-file "pr-review-git-in-")))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'no-conversion))
+            (write-region input nil in-file nil 'silent))
+          (pr-review-git--call directory in-file args))
+      (delete-file in-file))))
 
 (defun pr-review-git-string (directory &rest args)
   "Run git with ARGS in DIRECTORY and return its output, trimmed.
@@ -455,27 +472,24 @@ A type conflict makes the tree merge list a made-up `PATH~SIDE' too."
   "Return the patch ids of the commits of RANGE in DIRECTORY, one per commit.
 Merges are left out.  Renames are detected, so a rebased commit that
 renames a file the destination branch changed keeps its patch id."
-  (let ((patches (make-temp-file "pr-review-patches-")))
-    (unwind-protect
-        (let ((result (pr-review-git-run directory "log" "-p" "-M" "--no-merges"
-                                         "--no-color" "--format=commit %H" range)))
-          (unless (eql 0 (plist-get result :exit))
-            (signal 'pr-review-git-error (list :args (list "log" range)
-                                               :exit (plist-get result :exit)
-                                               :err (plist-get result :err))))
-          ;; `patch-id' hashes the similarity of a rename, which the
-          ;; destination branch changes when it changed the renamed file.
-          (let ((coding-system-for-write 'no-conversion))
-            (write-region (replace-regexp-in-string
-                           "^\\(?:dis\\)?similarity index [0-9]+%\n" ""
-                           (plist-get result :out) t t)
-                          nil patches nil 'silent))
-          (with-temp-buffer
-            (let ((default-directory (file-name-as-directory directory)))
-              (process-file "git" patches t nil "patch-id" "--stable"))
-            (mapcar (lambda (line) (car (split-string line " ")))
-                    (split-string (buffer-string) "\n" t))))
-      (delete-file patches))))
+  (let ((check (lambda (result args)
+                 (unless (eql 0 (plist-get result :exit))
+                   (signal 'pr-review-git-error (list :args args
+                                                      :exit (plist-get result :exit)
+                                                      :err (plist-get result :err))))
+                 (plist-get result :out))))
+    (let* ((log (funcall check (pr-review-git-run directory "log" "-p" "-M" "--no-merges"
+                                                  "--no-color" "--format=commit %H" range)
+                         (list "log" range)))
+           ;; `patch-id' hashes the similarity of a rename, which the
+           ;; destination branch changes when it changed the renamed file.
+           (patches (replace-regexp-in-string "^\\(?:dis\\)?similarity index [0-9]+%\n" ""
+                                              log t t))
+           (ids (funcall check (pr-review-git-run-with-input directory patches
+                                                             "patch-id" "--stable")
+                         '("patch-id" "--stable"))))
+      (mapcar (lambda (line) (car (split-string line " ")))
+              (split-string ids "\n" t)))))
 
 (defun pr-review-git--counts (directory t1 b1 t2 b2)
   "Return (:commits N :files M) of a refresh from T1, B1 to T2, B2, in DIRECTORY.
