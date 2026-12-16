@@ -321,7 +321,9 @@ remote-tracking ref of the clone moves."
                                  id (pr-review--git-step-name (plist-get (cdr err) :args))
                                  (plist-get (cdr err) :err)))))))
       (pr-review-magit-show worktree)
-      (message "#%s: review opened in %s" id (abbreviate-file-name worktree)))))
+      (message "#%s: review opened in %s" id (abbreviate-file-name worktree))
+      ;; After the message above, so that its text stays in the echo area.
+      (pr-review-check-implementing-worktree worktree))))
 
 ;;;; Refresh
 
@@ -757,6 +759,161 @@ suffix to the Notes or the Review group."
     ("u" "Undo the last refresh" pr-review-undo-refresh)]])
 
 (transient-append-suffix 'pr-review-menu "g" '("s" "Submit notes" pr-review-submit))
+
+;;;; Source buffers and the implementing worktree
+
+(defun pr-review--implementing-candidates (worktree)
+  "Return the implementing worktrees of the review WORKTREE, as directories.
+See `pr-review-git-implementing-worktrees'."
+  (pr-review-git-implementing-worktrees
+   (pr-review-git-string worktree "worktree" "list" "--porcelain")
+   (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree)) :source)))
+
+(defun pr-review--implementing-worktree (worktree)
+  "Return the implementing worktree of the review WORKTREE, as a directory.
+When several worktrees match by Jira key, ask which.  Signal a
+`user-error' when there is none."
+  (let ((candidates (pr-review--implementing-candidates worktree)))
+    (file-name-as-directory
+     (pcase candidates
+       ('() (user-error "No implementing worktree for %s"
+                        (plist-get (pr-review-git-read-state
+                                    (pr-review-git-state-file worktree))
+                                   :source)))
+       (`(,only) only)
+       (_ (completing-read "Implementing worktree: "
+                           (mapcar #'abbreviate-file-name candidates) nil t))))))
+
+(defun pr-review--implementing-place (worktree)
+  "Return (FILE . LINE) at point in the review WORKTREE.
+In a source buffer FILE is its path in WORKTREE and LINE the line at
+point; in the status buffer see `pr-review-magit-file-at-point'.  Signal
+a `user-error' elsewhere."
+  (cond
+   ((derived-mode-p 'magit-mode)
+    (or (pr-review-magit-file-at-point)
+        (user-error "Put point on a file or a hunk")))
+   (buffer-file-name
+    (cons (file-relative-name buffer-file-name worktree) (line-number-at-pos)))
+   (t (user-error "Visit a file of the review worktree, or a hunk of its status buffer"))))
+
+(defun pr-review-visit-implementing-file ()
+  "Visit the same code in the implementing worktree.
+From a source buffer of the review worktree, a hunk or a file section of
+the review status buffer, visit the same file in the worktree that has
+the source branch checked out, at the line that matches after the
+agent's commits and uncommitted edits there.  A line that was removed
+there maps to the nearest line.  It only visits."
+  (interactive)
+  (let* ((worktree (file-name-as-directory (pr-review--current-worktree)))
+         (place (pr-review--implementing-place worktree))
+         (file (car place))
+         (implementing (pr-review--implementing-worktree worktree))
+         (target (expand-file-name file implementing)))
+    (unless (file-exists-p target)
+      (user-error "%s is not in the implementing worktree %s"
+                  file (abbreviate-file-name implementing)))
+    (let ((line (and (cdr place)
+                     (pr-review-magit-implementing-line
+                      implementing file (cdr place)
+                      (or (pr-review--reviewed-commit
+                           (list :worktree worktree :git-dir (pr-review-git-dir worktree)))
+                          (user-error "The reviewed commit of this review is missing"))))))
+      (find-file target)
+      (when line
+        (goto-char (point-min))
+        (forward-line (1- line))))))
+
+(transient-append-suffix 'pr-review-menu "g"
+  '("i" "Visit in the implementing worktree" pr-review-visit-implementing-file))
+
+(defun pr-review-implementing-text (ahead dirty)
+  "Return what to tell about the implementing worktree, or nil.
+AHEAD is the number of its commits after the reviewed commit; DIRTY is
+non-nil when it has uncommitted changes to tracked files."
+  (let ((parts (delq nil
+                     (list (and (> ahead 0)
+                                (format (concat "The implementing worktree is %d %s ahead "
+                                                "of Bitbucket. This review shows Bitbucket.")
+                                        ahead (if (= ahead 1) "commit" "commits")))
+                           (and dirty "The implementing worktree has uncommitted changes.")))))
+    (and parts (string-join parts " "))))
+
+(defun pr-review-check-implementing-worktree (worktree &rest _)
+  "Tell when the implementing worktree of the review WORKTREE is ahead or dirty.
+Only for an open pull request, and only when exactly one implementing
+worktree matches: the check never asks.  Nothing is fetched.  The text
+of `pr-review-implementing-text' goes to the echo area; it is information
+only.  The rest of the arguments are ignored, so this function can be on
+`pr-review-after-refresh-functions'."
+  (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
+    (when (equal (plist-get state :state) "OPEN")
+      (pcase (pr-review--implementing-candidates worktree)
+        (`(,implementing)
+         (when-let* ((commit (pr-review--reviewed-commit
+                              (list :worktree worktree :git-dir (pr-review-git-dir worktree))))
+                     (found (pr-review-git-implementing-state implementing commit))
+                     (text (pr-review-implementing-text (plist-get found :ahead)
+                                                        (plist-get found :dirty))))
+           (message "%s" text)))))))
+
+(add-hook 'pr-review-after-refresh-functions #'pr-review-check-implementing-worktree)
+
+(defun pr-review-source-self-insert (n &optional char)
+  "Tell where to edit instead of inserting into a read-only review buffer.
+When the buffer is writable, insert CHAR N times as `self-insert-command'
+does.  Otherwise signal a `user-error' that points to `C-c r i', or to a
+review note when the pull request has no implementing worktree."
+  (interactive (list (prefix-numeric-value current-prefix-arg) last-command-event))
+  (if (not buffer-read-only)
+      (progn
+        (setq this-command #'self-insert-command)
+        (self-insert-command n char))
+    (user-error "%s" (if (pr-review--implementing-candidates (pr-review--current-worktree))
+                         "Read-only. Type C-c r i to visit the implementing worktree"
+                       "Read-only: review worktree. Write a review note instead."))))
+
+(defvar-keymap pr-review-source-mode-map
+  :doc "Keys of a source buffer of a review worktree."
+  "<remap> <self-insert-command>" #'pr-review-source-self-insert
+  "C-c r" #'pr-review-menu)
+
+(defun pr-review--source-read-only ()
+  "Make the current buffer read-only with `read-only-mode', never `view-mode'."
+  (let ((view-read-only nil))
+    (read-only-mode 1)))
+
+(define-minor-mode pr-review-source-mode
+  "Source buffer of a review worktree: read-only, so the review cannot change.
+Typing a character points to `C-c r i', which visits the same code in
+the implementing worktree.  Other edit commands keep the plain \"Buffer
+is read-only\".  A revert keeps the buffer read-only.
+
+Editor services of review buffers go on `pr-review-source-mode-hook'.
+
+\\{pr-review-source-mode-map}"
+  :lighter " Review"
+  (if pr-review-source-mode
+      (progn
+        (pr-review--source-read-only)
+        ;; A revert that keeps the modes, as a refresh and `auto-revert-mode'
+        ;; do, makes a writable file's buffer writable again.
+        (add-hook 'after-revert-hook #'pr-review--source-read-only nil t))
+    (remove-hook 'after-revert-hook #'pr-review--source-read-only t)
+    (let ((view-read-only nil))
+      (read-only-mode -1))))
+
+;;;###autoload
+(defun pr-review-source-maybe-enable ()
+  "Turn on `pr-review-source-mode' when this file is in a review worktree.
+This is on `find-file-hook' at depth -50, so it runs before entries at
+the default depth, such as clj-refactor's `cljr--add-ns-if-blank-clj-file',
+which would otherwise insert an `ns' form into an empty new `.clj' file."
+  (when (and buffer-file-name
+             (pr-review-git-review-worktree-root (file-name-directory buffer-file-name)))
+    (pr-review-source-mode 1)))
+
+(add-hook 'find-file-hook #'pr-review-source-maybe-enable -50)
 
 (provide 'pr-review)
 ;;; pr-review.el ends here

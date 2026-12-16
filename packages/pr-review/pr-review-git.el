@@ -834,5 +834,73 @@ no history with the pull request, a `user-error'.  Return (:report TEXT
             (append (list :report report) moved)))
       (pr-review-git--delete-refs clone id '("new-tip" "new-dest")))))
 
+;;;; Source buffers and the implementing worktree
+
+(defun pr-review-git-review-worktree-root (directory)
+  "Return the top directory of the review worktree that DIRECTORY is in, or nil.
+It reads files only and runs no git, so it is cheap enough for
+`find-file-hook': the `.git' file of a linked worktree names its git
+directory, and that directory holds `pr-review.eld' in a review
+worktree.  Remote directories give nil."
+  (unless (file-remote-p directory)
+    (when-let* ((root (locate-dominating-file directory ".git"))
+                (dot-git (expand-file-name ".git" root))
+                ((file-regular-p dot-git))
+                (text (with-temp-buffer
+                        (insert-file-contents dot-git)
+                        (buffer-string)))
+                (git-dir (and (string-match "\\`gitdir: *\\(.+\\)$" text)
+                              (expand-file-name (match-string 1 text) root)))
+                ((file-exists-p (expand-file-name pr-review-git-state-file-name git-dir))))
+      (file-name-as-directory (expand-file-name root)))))
+
+(defun pr-review-git-jira-key (branch)
+  "Return the Jira key that BRANCH starts with, such as `CHM-513', or nil."
+  (when (string-match "\\`\\([A-Z][A-Z0-9]*-[0-9]+\\)\\(?:[^0-9]\\|\\'\\)" branch)
+    (match-string 1 branch)))
+
+(defun pr-review-git-implementing-worktrees (porcelain branch)
+  "Return the implementing worktrees of the source BRANCH, as directories.
+PORCELAIN is the output of `git worktree list --porcelain'.  Return the
+worktrees whose branch is exactly BRANCH.  When there is none, return
+the worktrees whose branch starts with the Jira key of BRANCH (`CHM-513'
+of `CHM-513-change-report-part-currencies'), in the order git lists
+them.  Return nil when none matches."
+  (let ((entries
+         (mapcar (lambda (record)
+                   (let (worktree name)
+                     (dolist (line (split-string record "\n" t))
+                       (cond ((string-prefix-p "worktree " line)
+                              (setq worktree (substring line 9)))
+                             ((string-prefix-p "branch refs/heads/" line)
+                              (setq name (substring line 18)))))
+                     (cons worktree name)))
+                 (split-string porcelain "\n\n" t)))
+        (key (pr-review-git-jira-key branch)))
+    (mapcar #'car
+            (or (seq-filter (lambda (entry) (equal (cdr entry) branch)) entries)
+                (and key
+                     (seq-filter (lambda (entry)
+                                   (and (cdr entry)
+                                        (equal (pr-review-git-jira-key (cdr entry)) key)))
+                                 entries))))))
+
+(defun pr-review-git-implementing-state (implementing commit)
+  "Return how the worktree IMPLEMENTING differs from the reviewed COMMIT.
+The plist has :ahead, the number of commits of `HEAD' after COMMIT when
+`HEAD' contains COMMIT (else 0), and :dirty, non-nil when tracked files
+have uncommitted changes.  Untracked files, also inside submodules, do
+not count.  Nothing is fetched and `@{u}' is not used."
+  (list :ahead (if (pr-review-git-success-p implementing "merge-base" "--is-ancestor"
+                                            commit "HEAD")
+                   (string-to-number
+                    (pr-review-git-string implementing "rev-list" "--count"
+                                          (concat commit "..HEAD")))
+                 0)
+        :dirty (not (string-empty-p
+                     (pr-review-git-string implementing "status" "--porcelain"
+                                           "--untracked-files=no"
+                                           "--ignore-submodules=untracked")))))
+
 (provide 'pr-review-git)
 ;;; pr-review-git.el ends here
