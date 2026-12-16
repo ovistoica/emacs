@@ -10,6 +10,7 @@
 
 (require 'buttercup)
 (require 'pr-review-magit)
+(require 'magit-difftastic)
 (require 'pr-review-status-fixture
          (expand-file-name "pr-review-status-fixture"
                            (file-name-directory (or load-file-name buffer-file-name))))
@@ -534,6 +535,303 @@
                       (pr-review-magit-test-note-sections))
               :to-equal '(2)))))
 
+(defun pr-review-magit-test-chunks (type file)
+  "Return the difftastic chunk sections of FILE in the section of TYPE."
+  (seq-filter (lambda (child) (eq (oref child type) 'magit-difftastic-hunk))
+              (oref (pr-review-status-fixture-file-section type file) children)))
+
+(defun pr-review-magit-test-difftastic (type file)
+  "Switch FILE in the section of TYPE to difftastic with C-c C-d.
+Return its chunk sections."
+  (pr-review-status-fixture-goto (pr-review-status-fixture-file-section type file))
+  (pr-review-status-fixture-press "C-c C-d")
+  (pr-review-magit-test-chunks type file))
+
+(defun pr-review-magit-test-select-row (section regexp)
+  "Select the row of SECTION that matches REGEXP, from its start to its end."
+  (transient-mark-mode 1)
+  (goto-char (oref section content))
+  (re-search-forward regexp (oref section end))
+  (set-mark (line-beginning-position))
+  (goto-char (line-end-position))
+  (activate-mark)
+  (magit-section-update-highlight))
+
+(defun pr-review-magit-test-chunk-matching (file regexp)
+  "Return the difftastic chunk of FILE in \"To review\" whose text matches REGEXP."
+  (seq-find (lambda (chunk)
+              (string-match-p regexp (buffer-substring-no-properties (oref chunk start)
+                                                                     (oref chunk end))))
+            (pr-review-magit-test-chunks 'unstaged file)))
+
+(defun pr-review-magit-test-log-lines ()
+  "Return the lines of `*pr-review-log*', or nil when it does not exist."
+  (when-let* ((buffer (get-buffer pr-review-git-log-buffer)))
+    (with-current-buffer buffer
+      (split-string (buffer-string) "\n" t))))
+
+(describe "Difftastic in the review sections"
+  :var (fixture worktree rendering lazy)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (assume (executable-find "difft") "difft is not installed")
+    (require 'pr-review)
+    (setq rendering magit-difftastic-default-rendering
+          lazy magit-difftastic-lazy)
+    ;; The user's settings: stock by default.  Eager rendering, so that a
+    ;; test sees the chunks without waiting.
+    (set-default 'magit-difftastic-default-rendering 'stock)
+    (set-default 'magit-difftastic-lazy nil)
+    (magit-difftastic-mode 1)
+    (setq fixture (pr-review-fixture-create))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-status-fixture-open fixture))))
+  (after-each
+    (when (get-buffer pr-review-notes-compose-buffer-name)
+      (kill-buffer pr-review-notes-compose-buffer-name))
+    (pr-review-status-fixture-kill-buffers)
+    (magit-difftastic-mode -1)
+    (set-default 'magit-difftastic-default-rendering rendering)
+    (set-default 'magit-difftastic-lazy lazy)
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "renders a file switched with C-c C-d as difftastic, and the others stock"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (expect (pr-review-magit-test-chunks 'unstaged "edited.txt") :not :to-be-truthy)
+      (expect (length (pr-review-magit-test-difftastic 'unstaged "edited.txt")) :to-equal 3)
+      (expect (pr-review-status-fixture-heading 'unstaged) :to-equal "To review (6)")
+      (expect (pr-review-status-fixture-files 'unstaged)
+              :to-equal '("deleted.txt" "edited.txt" "new-file.txt" "new-unreviewed.txt"
+                          "other.txt" "renamed-old.txt -> renamed-new.txt"))
+      (expect (length (pr-review-status-fixture-hunks 'unstaged "other.txt")) :to-equal 2)
+      ;; Stock files keep the review's own diff: a new file shows once.
+      (expect (buffer-substring-no-properties (point-min) (point-max))
+              :to-match "^new file +new-file\\.txt$")))
+
+  (it "renders every file with difftastic after C-u C-c C-d"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (pr-review-status-fixture-file-section 'unstaged "other.txt"))
+      (let ((current-prefix-arg '(4)))
+        (pr-review-status-fixture-press "C-c C-d"))
+      (expect (pr-review-status-fixture-hunks 'unstaged "other.txt") :not :to-be-truthy)
+      (expect (length (pr-review-magit-test-chunks 'unstaged "other.txt")) :to-equal 2)
+      (expect (length (pr-review-magit-test-chunks 'unstaged "edited.txt")) :to-equal 3)))
+
+  (it "stages a difftastic chunk of a plain modified file with s"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (car (pr-review-magit-test-difftastic 'unstaged "edited.txt")))
+      (pr-review-status-fixture-press "s")
+      (expect (pr-review-fixture-git worktree "diff" "--cached" "--name-only")
+              :to-equal "edited.txt")
+      (expect (pr-review-fixture-git worktree "diff" "--cached" "-U0")
+              :to-match "^\\+edited line 5 CHANGED BY PR$")
+      (expect (length (pr-review-magit-test-chunks 'unstaged "edited.txt")) :to-equal 2)
+      (expect (length (pr-review-magit-test-chunks 'staged "edited.txt")) :to-equal 1)))
+
+  (it "stages only the selected rows of a difftastic chunk"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-change-line (expand-file-name "edited.txt" worktree)
+                                     "edited" 7 "ALSO CHANGED")
+      (pr-review-status-fixture-show worktree)
+      (pr-review-magit-test-select-row
+       (car (pr-review-magit-test-difftastic 'unstaged "edited.txt")) "ALSO CHANGED")
+      (pr-review-status-fixture-press "s")
+      (let ((staged (pr-review-fixture-git worktree "diff" "--cached" "-U0")))
+        (expect staged :to-match "^\\+edited line 7 ALSO CHANGED$")
+        (expect staged :not :to-match "line 5"))))
+
+  (it "stages a difftastic chunk of a renamed file, rename included"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (car (pr-review-magit-test-difftastic 'unstaged "renamed-new.txt")))
+      (pr-review-status-fixture-press "s")
+      (expect (pr-review-fixture-git worktree "diff" "--cached" "--name-status" "-M")
+              :to-match "^R[0-9]+\trenamed-old\\.txt\trenamed-new\\.txt$")
+      (expect (pr-review-fixture-git worktree "diff" "--name-status" "-M")
+              :not :to-match "renamed")))
+
+  (it "stages a renamed file with both of its paths from its difftastic heading"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-magit-test-difftastic 'unstaged "renamed-new.txt")
+      (pr-review-status-fixture-goto
+       (pr-review-status-fixture-file-section 'unstaged "renamed-new.txt"))
+      (pr-review-status-fixture-press "s")
+      (expect (pr-review-fixture-git worktree "diff" "--cached" "--name-status" "-M")
+              :to-match "^R[0-9]+\trenamed-old\\.txt\trenamed-new\\.txt$")
+      (expect (pr-review-fixture-git worktree "diff" "--name-status" "-M")
+              :not :to-match "renamed")))
+
+  (it "writes a difftastic-chunk note with . on a chunk"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (cadr (pr-review-magit-test-difftastic 'unstaged "edited.txt")))
+      (pr-review-status-fixture-press ".")
+      (expect (pr-review-magit-test-compose-header)
+              :to-match "\\`Note on edited\\.txt:27-33\n.*edited line 27\n")
+      (pr-review-magit-test-compose "Use a constant.")
+      (let ((note (car (pr-review-magit-test-notes worktree))))
+        (expect (seq-take note 14)
+                :to-equal '(:id 1 :origin difftastic-chunk :side new :file "edited.txt"
+                                :old-file nil :status modified :lines (27 . 33)))
+        (expect (plist-get note :diff) :to-be nil)
+        (expect (plist-get note :code) :to-match "\\`edited line 27\n"))))
+
+  (it "writes a difftastic-region note on the selected rows, old side for removed rows"
+    ;; Inline display: in a side-by-side display the parser of difftastic.el
+    ;; gives the empty right half of a removed row the number of the row
+    ;; above (see the pending test below).
+    (pr-review-fixture-with-environment
+      (let ((magit-difftastic-display "inline"))
+        (let ((file (expand-file-name "edited.txt" worktree)))
+          (with-temp-file file
+            (insert-file-contents file)
+            (search-forward "edited line 40\n")
+            (replace-match "")))
+        (let* ((status (pr-review-status-fixture-show worktree))
+               (chunks (pr-review-magit-test-difftastic 'unstaged "edited.txt")))
+          (pr-review-magit-test-select-row (cadr chunks) "CHANGED BY PR")
+          (pr-review-status-fixture-press ".")
+          (pr-review-magit-test-compose "New side.")
+          (set-buffer status)
+          (pr-review-magit-test-select-row
+           (pr-review-magit-test-chunk-matching "edited.txt" "^40 +edited line 40$")
+           "^40 +edited line 40$")
+          (pr-review-status-fixture-press ".")
+          (pr-review-magit-test-compose "Old side."))
+        (expect (mapcar (lambda (note) (seq-take note 14)) (pr-review-magit-test-notes worktree))
+                :to-equal
+                '((:id 1 :origin difftastic-region :side new :file "edited.txt"
+                       :old-file nil :status modified :lines (30 . 30))
+                  (:id 2 :origin difftastic-region :side old :file "edited.txt"
+                       :old-file nil :status modified :lines (40 . 40))))
+        (expect (plist-get (cadr (pr-review-magit-test-notes worktree)) :code)
+                :to-equal "edited line 40\n"))))
+
+  (it "writes a note on the whole file from a difftastic heading of a renamed file"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-magit-test-difftastic 'unstaged "renamed-new.txt")
+      (pr-review-status-fixture-goto
+       (pr-review-status-fixture-file-section 'unstaged "renamed-new.txt"))
+      (pr-review-status-fixture-press ".")
+      (pr-review-magit-test-compose "Why the new name?")
+      (expect (seq-subseq (car (pr-review-magit-test-notes worktree)) 2 16)
+              :to-equal '(:origin file :side new :file "renamed-new.txt"
+                                  :old-file "renamed-old.txt" :status renamed
+                                  :lines nil :code nil))))
+
+  ;; Pending until the upstream fixes land, one per bug of
+  ;; .scratch/magit-difftastic-fixes/.  Turn `xit' into `it' as each lands.
+
+  (xit "renders a new file lazily when the diff also deletes and renames files (bug 01)"
+    (pr-review-fixture-with-environment
+      (let ((magit-difftastic-lazy t))
+        (pr-review-status-fixture-show worktree)
+        (pr-review-magit-test-difftastic 'unstaged "new-file.txt")
+        (let ((section (pr-review-status-fixture-file-section 'unstaged "new-file.txt"))
+              (tries 0))
+          (magit-section-show section)
+          (while (and (< tries 50)
+                      (text-property-any (point-min) (point-max)
+                                         'magit-difftastic-pending t))
+            (accept-process-output nil 0.1)
+            (setq tries (1+ tries)))
+          (setq section (pr-review-status-fixture-file-section 'unstaged "new-file.txt"))
+          (expect (buffer-substring-no-properties (oref section start) (oref section end))
+                  :not :to-match "refresh to render")
+          (expect (pr-review-magit-test-chunks 'unstaged "new-file.txt") :to-be-truthy)))))
+
+  (xit "renders a renamed file eagerly as a rename (bug 02)"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (car (pr-review-magit-test-difftastic 'unstaged "renamed-new.txt")))
+      (pr-review-status-fixture-press ".")
+      (expect (pr-review-magit-test-compose-header)
+              :to-match "\\`Note on renamed-new\\.txt:12-18\n")))
+
+  (xit "reads the right line numbers next to code that ends in a number (bug 03)"
+    (pr-review-fixture-with-environment
+      (let ((file (expand-file-name "numbers.txt" worktree)))
+        (with-temp-file file
+          (dotimes (i 30)
+            (insert (format "value = %d\n" (* 7 (1+ i))))))
+        (pr-review-fixture-git worktree "add" "--" "numbers.txt")
+        (pr-review-fixture-replace-line file "value = 140" "value = 140 + 1"))
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (car (pr-review-magit-test-difftastic 'unstaged "numbers.txt")))
+      (pr-review-status-fixture-press ".")
+      (expect (pr-review-magit-test-compose-header)
+              :to-match "\\`Note on numbers\\.txt:17-23\n")))
+
+  (xit "unstages a difftastic chunk of a renamed file and keeps the rename (bug 04)"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (car (pr-review-magit-test-difftastic 'unstaged "renamed-new.txt")))
+      (pr-review-status-fixture-press "s")
+      (pr-review-status-fixture-goto (car (pr-review-magit-test-chunks 'staged "renamed-new.txt")))
+      (pr-review-status-fixture-press "u")
+      (expect (pr-review-fixture-git worktree "diff" "--cached" "--name-status" "-M")
+              :to-match "^R[0-9]+\trenamed-old\\.txt\trenamed-new\\.txt$")
+      (expect (pr-review-fixture-git worktree "diff" "--cached" "-M")
+              :not :to-match "CHANGED BY PR")))
+
+  (xit "puts a selected removed row of a side-by-side chunk on the old side (parser, not filed)"
+    ;; difftastic.el's side-by-side parser gives the empty right half (`..')
+    ;; of a removed row the right number of the row above.
+    (pr-review-fixture-with-environment
+      (let ((file (expand-file-name "edited.txt" worktree)))
+        (with-temp-file file
+          (insert-file-contents file)
+          (search-forward "edited line 40\n")
+          (replace-match "")))
+      (pr-review-status-fixture-show worktree)
+      (pr-review-magit-test-difftastic 'unstaged "edited.txt")
+      (pr-review-magit-test-select-row
+       (pr-review-magit-test-chunk-matching "edited.txt" "^40 edited line 40 ")
+       "^40 edited line 40 ")
+      (pr-review-status-fixture-press ".")
+      (expect (pr-review-magit-test-compose-header)
+              :to-match "\\`Note on edited\\.txt:old 40\n")))
+
+  (it "renders stock diffs and logs one line when a magit-difftastic internal changed"
+    (pr-review-fixture-with-environment
+      (cl-letf (((symbol-function 'magit-difftastic--first-chunk) (lambda () nil)))
+        (when (get-buffer pr-review-git-log-buffer)
+          (kill-buffer pr-review-git-log-buffer))
+        (pr-review-magit-check-internals)
+        (expect (length (pr-review-magit-test-log-lines)) :to-equal 1)
+        (expect (car (pr-review-magit-test-log-lines))
+                :to-match "magit-difftastic--first-chunk.*stock diffs")
+        (pr-review-status-fixture-show worktree)
+        (expect (pr-review-magit-test-difftastic 'unstaged "edited.txt") :not :to-be-truthy)
+        (expect (length (pr-review-status-fixture-hunks 'unstaged "edited.txt"))
+                :to-equal 3))))
+
+  (it "logs one line when magit-difftastic is not loaded"
+    (let ((featurep (symbol-function 'featurep)))
+      (spy-on 'featurep :and-call-fake
+              (lambda (feature &optional subfeature)
+                (and (not (eq feature 'magit-difftastic))
+                     (funcall featurep feature subfeature))))
+      (when (get-buffer pr-review-git-log-buffer)
+        (kill-buffer pr-review-git-log-buffer))
+      (expect (pr-review-magit-difftastic-available-p) :not :to-be-truthy)
+      (pr-review-magit-check-internals)
+      (expect (length (pr-review-magit-test-log-lines)) :to-equal 1)
+      (expect (car (pr-review-magit-test-log-lines))
+              :to-match "magit-difftastic is not loaded.*stock diffs"))))
+
 (describe "The review menu"
   (it "opens from C-c r in the review status buffer and offers pr-review-open"
     (require 'pr-review)
@@ -555,6 +853,22 @@
     (dolist (entry pr-review-magit-internals)
       (expect (cons (nth 1 entry) (pr-review-magit-internal-ok-p entry))
               :to-equal (cons (nth 1 entry) t))))
+
+  (it "lists the magit-difftastic internals that the review sections call"
+    (expect (mapcar #'cadr (seq-filter (lambda (entry) (eq (car entry) 'magit-difftastic))
+                                       pr-review-magit-internals))
+            :to-have-same-items-as
+            '(magit-difftastic--stock-default-p
+              magit-difftastic--insert-file-sections
+              magit-difftastic--context-unstaged
+              magit-difftastic--context-staged
+              magit-difftastic--first-chunk
+              magit-difftastic--region-active-p
+              magit-difftastic--region-selected-lines
+              magit-difftastic--chunk-displayed-lines))
+    (expect (assq 'magit-difftastic--git-diff-raw
+                  (mapcar #'cdr pr-review-magit-internals))
+            :not :to-be-truthy))
 
   (it "names a changed Magit internal in a user-error"
     (cl-letf (((symbol-function 'magit--git-wash) (lambda (washer) washer)))

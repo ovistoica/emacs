@@ -16,6 +16,7 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'magit)
 (require 'pr-review-git)
 (require 'pr-review-notes)
@@ -27,11 +28,31 @@
 (declare-function pr-review-note-delete "pr-review" ())
 (declare-function pr-review-note-visit "pr-review" ())
 
+;; `magit-difftastic' is optional; see `pr-review-magit-difftastic-available-p'.
+(defvar magit-difftastic-mode)
+(declare-function magit-difftastic--stock-default-p "magit-difftastic" ())
+(declare-function magit-difftastic--insert-file-sections "magit-difftastic" (files context))
+(declare-function magit-difftastic--context-unstaged "magit-difftastic" ())
+(declare-function magit-difftastic--context-staged "magit-difftastic" ())
+(declare-function magit-difftastic--first-chunk "magit-difftastic" (file-section))
+(declare-function magit-difftastic--region-active-p "magit-difftastic" (section))
+(declare-function magit-difftastic--region-selected-lines "magit-difftastic" (section))
+(declare-function magit-difftastic--chunk-displayed-lines "magit-difftastic" (section))
+
 ;;;; Internals
 
 (defconst pr-review-magit-internals
   '((magit magit--git-wash (2 . many))
-    (magit magit-diff-visit--offset (2 . many)))
+    (magit magit-diff-visit--offset (2 . many))
+    (magit magit--insert-diff (1 . many))
+    (magit-difftastic magit-difftastic--stock-default-p (0 . 0))
+    (magit-difftastic magit-difftastic--insert-file-sections (2 . 2))
+    (magit-difftastic magit-difftastic--context-unstaged (0 . 0))
+    (magit-difftastic magit-difftastic--context-staged (0 . 0))
+    (magit-difftastic magit-difftastic--first-chunk (1 . 1))
+    (magit-difftastic magit-difftastic--region-active-p (1 . 1))
+    (magit-difftastic magit-difftastic--region-selected-lines (1 . 1))
+    (magit-difftastic magit-difftastic--chunk-displayed-lines (1 . 1)))
   "Internals of other packages that pr-review calls, with what they must be.
 Each entry is (OWNER SYMBOL EXPECTED).  OWNER is `magit',
 `magit-difftastic' or `eca'.  EXPECTED is the `func-arity' that the
@@ -58,7 +79,8 @@ See `pr-review-magit-internal-ok-p'."
   "Signal a `user-error' that names each Magit internal that is missing or changed."
   (when-let* ((failed (pr-review-magit-failed-internals 'magit)))
     (user-error "Magit internals that pr-review needs are missing or changed: %s"
-                (mapconcat (lambda (entry) (symbol-name (nth 1 entry))) failed ", "))))
+                (mapconcat (lambda (entry) (symbol-name (nth 1 entry))) failed ", ")))
+  (pr-review-magit-check-difftastic))
 
 ;;;; Review worktrees
 
@@ -256,18 +278,26 @@ inserts nothing."
     (magit-call-git "add" "--intent-to-add" "--" files)))
 
 (defun pr-review-magit-insert-to-review ()
-  "Insert the \"To review\" section: the hunks that are not reviewed yet."
+  "Insert the \"To review\" section: the hunks that are not reviewed yet.
+Files switched to difftastic render with it; see
+`pr-review-magit--difftastic-p'."
   (magit-insert-section (unstaged)
     (magit-insert-heading t "To review")
-    (pr-review-magit--insert-diff
-     magit-buffer-diff-args "--no-prefix" "--" magit-buffer-diff-files)))
+    (if (pr-review-magit--difftastic-p)
+        (pr-review-magit--insert-difftastic nil)
+      (pr-review-magit--insert-diff
+       magit-buffer-diff-args "--no-prefix" "--" magit-buffer-diff-files))))
 
 (defun pr-review-magit-insert-reviewed ()
-  "Insert the \"Reviewed\" section: the reviewed hunks.  It starts open."
+  "Insert the \"Reviewed\" section: the reviewed hunks.  It starts open.
+Files switched to difftastic render with it; see
+`pr-review-magit--difftastic-p'."
   (magit-insert-section (staged nil nil)
     (magit-insert-heading t "Reviewed")
-    (pr-review-magit--insert-diff
-     "--cached" magit-buffer-diff-args "--no-prefix" "--" magit-buffer-diff-files)))
+    (if (pr-review-magit--difftastic-p)
+        (pr-review-magit--insert-difftastic t)
+      (pr-review-magit--insert-diff
+       "--cached" magit-buffer-diff-args "--no-prefix" "--" magit-buffer-diff-files))))
 
 (defvar pr-review-magit-status-sections
   '(pr-review-magit-add-untracked
@@ -282,6 +312,163 @@ inserts nothing."
 `pr-review-status-mode' makes a copy of it the buffer-local value of
 `magit-status-sections-hook'.  To add a section, put its inserter here
 at its place.")
+
+;;;; Difftastic
+
+(defun pr-review-magit--log-line (text)
+  "Write TEXT as one line, after the time, to `pr-review-git-log-buffer'."
+  (with-current-buffer (get-buffer-create pr-review-git-log-buffer)
+    (let ((inhibit-read-only t))
+      (save-excursion
+        (goto-char (point-max))
+        (insert (format-time-string "%F %T") " " text "\n")))))
+
+(defun pr-review-magit-difftastic-available-p ()
+  "Return non-nil when review sections may render files with difftastic.
+That is when `magit-difftastic' is loaded and each of its internals in
+`pr-review-magit-internals' is as expected."
+  (and (featurep 'magit-difftastic)
+       (null (pr-review-magit-failed-internals 'magit-difftastic))))
+
+(defun pr-review-magit-check-difftastic ()
+  "Log one line when review sections can only render stock diffs.
+That is when `magit-difftastic' is not loaded, or an internal of it that
+pr-review calls is missing or changed."
+  (cond
+   ((not (featurep 'magit-difftastic))
+    (pr-review-magit--log-line
+     "magit-difftastic is not loaded: the review shows stock diffs"))
+   ((pr-review-magit-failed-internals 'magit-difftastic)
+    (pr-review-magit--log-line
+     (format "magit-difftastic internals are missing or changed (%s): the review shows stock diffs"
+             (mapconcat (lambda (entry) (symbol-name (nth 1 entry)))
+                        (pr-review-magit-failed-internals 'magit-difftastic)
+                        ", "))))))
+
+(defun pr-review-magit--difftastic-p ()
+  "Return non-nil when this status buffer renders files with difftastic.
+That is when difftastic is available (see
+`pr-review-magit-difftastic-available-p'), `magit-difftastic-mode' is on,
+and the buffer is not all stock: its default rendering is not stock, or
+`magit-difftastic-toggle-file-rendering' switched a file."
+  (and (pr-review-magit-difftastic-available-p)
+       (bound-and-true-p magit-difftastic-mode)
+       (not (magit-difftastic--stock-default-p))))
+
+(defun pr-review-magit--insert-stock-file (_keep-error &rest args)
+  "Insert a stock-rendered file with the review's own diff.
+This stands in for `magit--insert-diff', which `magit-difftastic' calls
+with ARGS = (\"diff\" ARGS...) for the files that stay stock, so that
+those files show as in the stock review sections."
+  (pcase-let ((`(,_command . ,rest) (flatten-tree args)))
+    (pr-review-magit--insert-diff rest)))
+
+(defun pr-review-magit--insert-difftastic (staged)
+  "Insert the files of \"To review\", or with STAGED of \"Reviewed\".
+Files switched to difftastic render as difftastic chunks, the others
+with the review's own diff.  Cancel the section when it has no file."
+  (if-let* ((files (if staged
+                       (pr-review-magit--name-only "--cached")
+                     (pr-review-magit--name-only))))
+      (progn
+        (cl-letf (((symbol-function 'magit--insert-diff)
+                   #'pr-review-magit--insert-stock-file))
+          (magit-difftastic--insert-file-sections
+           files (if staged
+                     (magit-difftastic--context-staged)
+                   (magit-difftastic--context-unstaged))))
+        (insert "\n"))
+    (magit-cancel-section)))
+
+(defun pr-review-magit--difftastic-chunk-p (section)
+  "Return non-nil when SECTION is a difftastic chunk."
+  (and section (eq (oref section type) 'magit-difftastic-hunk)))
+
+(defun pr-review-magit--difftastic-file-p (section)
+  "Return non-nil when SECTION is the heading of a file shown with difftastic.
+Such a file section has difftastic chunks, or, while its body is not
+rendered yet, no stock diff header."
+  (and (magit-file-section-p section)
+       (pr-review-magit-difftastic-available-p)
+       (or (magit-difftastic--first-chunk section)
+           (not (oref section header)))))
+
+(defun pr-review-magit--name-status (&optional cached)
+  "Return the files of `git diff -M --name-status', with `--cached' when CACHED.
+Each element is (FILE STATUS . OLD-FILE): FILE is the new path, STATUS
+is `new', `deleted', `renamed' or `modified', OLD-FILE is the old path of
+a renamed file."
+  (let ((items (magit-git-items "diff" (and cached "--cached") "-M" "--name-status" "-z"))
+        files)
+    ;; Each entry is a status, then one path, or two for a rename or copy.
+    (while items
+      (let ((status (pop items)))
+        (if (string-match-p "\\`[RC]" status)
+            (let* ((old (pop items))
+                   (new (pop items)))
+              (push (if (string-prefix-p "R" status)
+                        (cons new (cons 'renamed old))
+                      (cons new (cons 'new nil)))
+                    files))
+          (push (cons (pop items)
+                      (cons (pcase (aref status 0) (?A 'new) (?D 'deleted) (_ 'modified))
+                            nil))
+                files))))
+    (nreverse files)))
+
+(defun pr-review-magit--difftastic-file-section (section)
+  "Return the file section of SECTION, a difftastic chunk or file heading.
+Return nil for other sections."
+  (cond ((pr-review-magit--difftastic-chunk-p section) (oref section parent))
+        ((pr-review-magit--difftastic-file-p section) section)))
+
+(defun pr-review-magit--difftastic-rename (section)
+  "Return (OLD . NEW) when SECTION shows a renamed file to review with difftastic.
+SECTION is a difftastic chunk or file heading in \"To review\"; return
+nil otherwise."
+  (when-let* ((file-section (pr-review-magit--difftastic-file-section section))
+              ((eq (magit-diff-type file-section) 'unstaged))
+              (entry (assoc (oref file-section value) (pr-review-magit--name-status)))
+              ((eq (cadr entry) 'renamed)))
+    (cons (cddr entry) (car entry))))
+
+(defun pr-review-magit--difftastic-file-data (file-section)
+  "Return the note data common to every origin, for a difftastic FILE-SECTION.
+See `pr-review-notes-location'.  A difftastic file section has no diff
+header, so the status comes from git."
+  (let* ((file (oref file-section value))
+         (staged (eq (magit-diff-type file-section) 'staged))
+         (entry (cdr (assoc file (pr-review-magit--name-status staged))))
+         (old-file (or (cdr entry)
+                       (and (not staged) (pr-review-magit--head-path file)))))
+    (list :file file
+          :old-file old-file
+          :status (if old-file 'renamed (or (car entry) 'modified)))))
+
+(defun pr-review-magit--difftastic-note-source (section)
+  "Return (ORIGIN . DATA) for a note on the difftastic SECTION, or nil.
+A difftastic chunk gives `difftastic-chunk', a region in one
+`difftastic-region', a difftastic file heading `file'.  Return nil when
+SECTION is not difftastic."
+  (cond
+   ((pr-review-magit--difftastic-chunk-p section)
+    (let* ((region (magit-difftastic--region-active-p section))
+           (lines (if region
+                      (magit-difftastic--region-selected-lines section)
+                    (magit-difftastic--chunk-displayed-lines section)))
+           (file-section (oref section parent))
+           (data (pr-review-magit--difftastic-file-data file-section))
+           (file (plist-get data :file)))
+      (cons (if region 'difftastic-region 'difftastic-chunk)
+            (append data
+                    (list :section (magit-diff-type file-section)
+                          :old-lines (car lines)
+                          :new-lines (cdr lines)
+                          :staged-hunks (pr-review-magit--hunks
+                                         t (or (plist-get data :old-file) file) file)
+                          :unstaged-hunks (pr-review-magit--hunks nil file))))))
+   ((pr-review-magit--difftastic-file-p section)
+    (cons 'file (pr-review-magit--difftastic-file-data section)))))
 
 ;;;; The `s' wrapper
 
@@ -311,12 +498,23 @@ Mode and blob come from `HEAD', which is the merge-base."
 On the heading of a renamed file, stage both of its paths.  On a hunk of
 a renamed file, or a region in one, put the rename in the index first,
 so that the hunk applies.  On the rename line itself, stage only the
-rename."
+rename.  Difftastic chunks, regions in them and difftastic file headings
+of a renamed file are handled the same way."
   (interactive)
   (let* ((section (magit-current-section))
          (file (and (not (magit-region-sections))
-                    (pr-review-magit--renamed-file section))))
+                    (pr-review-magit--renamed-file section)))
+         (difftastic-rename (and (not (magit-region-sections))
+                                 (pr-review-magit--difftastic-rename section))))
     (cond
+     ((and difftastic-rename (magit-file-section-p section))
+      (magit-with-toplevel
+        (magit-run-git "add" "-A" "--" (car difftastic-rename) (cdr difftastic-rename))))
+     (difftastic-rename
+      (magit-with-toplevel
+        (pr-review-magit--stage-rename (car difftastic-rename) (cdr difftastic-rename)))
+      (let ((this-command 'magit-stage))
+        (call-interactively #'magit-stage)))
      ((and file (eq section file))
       (magit-with-toplevel
         (magit-run-git "add" "-A" "--" (oref file source) (oref file value))))
@@ -443,19 +641,28 @@ See `pr-review-notes--stock-location'."
 ORIGIN and DATA are the arguments of `pr-review-notes-location'.  A
 stock hunk gives `stock-hunk', a region in one `stock-region', a file
 heading, or the `rename from/to' lines of a hunk section without
-ranges, `file'.  Signal a `user-error' elsewhere."
+ranges, `file'.  Difftastic sections: see
+`pr-review-magit--difftastic-note-source'.  Signal a `user-error'
+elsewhere."
   (let ((section (magit-current-section)))
-    (when (and (magit-hunk-section-p section) (not (oref section to-range)))
-      (setq section (oref section parent)))
-    (unless (memq (and section (magit-diff-type section)) '(unstaged staged))
-      (user-error "Put point on a file or a hunk to review, or select lines in a hunk"))
-    (cond
-     ((magit-file-section-p section)
-      (cons 'file (pr-review-magit--file-data section)))
-     ((magit-hunk-section-p section)
-      (let ((data (pr-review-magit--hunk-data section)))
-        (cons (if (plist-get data :selected) 'stock-region 'stock-hunk) data)))
-     (t (user-error "Put point on a file or a hunk to review, or select lines in a hunk")))))
+    (if-let* ((difftastic (pr-review-magit--difftastic-note-source section)))
+        difftastic
+      (pr-review-magit--stock-note-source section))))
+
+(defun pr-review-magit--stock-note-source (section)
+  "Return (ORIGIN . DATA) for a note on the stock diff SECTION.
+See `pr-review-magit-note-source'."
+  (when (and (magit-hunk-section-p section) (not (oref section to-range)))
+    (setq section (oref section parent)))
+  (unless (memq (and section (magit-diff-type section)) '(unstaged staged))
+    (user-error "Put point on a file or a hunk to review, or select lines in a hunk"))
+  (cond
+   ((magit-file-section-p section)
+    (cons 'file (pr-review-magit--file-data section)))
+   ((magit-hunk-section-p section)
+    (let ((data (pr-review-magit--hunk-data section)))
+      (cons (if (plist-get data :selected) 'stock-region 'stock-hunk) data)))
+   (t (user-error "Put point on a file or a hunk to review, or select lines in a hunk"))))
 
 (defvar-keymap pr-review-magit-note-section-map
   :doc "Keys on a review note in the review status buffer."

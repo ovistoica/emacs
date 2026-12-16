@@ -215,6 +215,71 @@
   (it "refuses an origin it does not know"
     (expect (pr-review-notes-location 'unknown-origin '(:file "a")) :to-throw)))
 
+(defun pr-review-notes-test-difftastic (&rest fields)
+  "Return the data of a difftastic chunk of src/a.clj, with FIELDS replaced.
+The chunk shows old lines 4 to 7 and new lines 4 to 8."
+  (let ((data (list :file "src/a.clj" :old-file nil :status 'modified :section 'unstaged
+                    :old-lines '(4 5 6 7) :new-lines '(4 5 6 7 8))))
+    (while fields
+      (setq data (plist-put data (pop fields) (pop fields))))
+    data))
+
+(describe "pr-review-notes-location of a difftastic chunk or region"
+  (it "puts a chunk at its new-side lines, without a diff"
+    (expect (pr-review-notes-location 'difftastic-chunk (pr-review-notes-test-difftastic))
+            :to-equal
+            '(:origin difftastic-chunk :side new :file "src/a.clj" :old-file nil
+              :status modified :lines (4 . 8) :diff nil)))
+
+  (it "puts a region at its selected new-side lines"
+    (expect (pr-review-notes-location
+             'difftastic-region
+             (pr-review-notes-test-difftastic :old-lines '(6) :new-lines '(7 6)))
+            :to-equal
+            '(:origin difftastic-region :side new :file "src/a.clj" :old-file nil
+              :status modified :lines (6 . 7) :diff nil)))
+
+  (it "puts a region of only removed lines on the old side, at the old path"
+    (expect (pr-review-notes-location
+             'difftastic-region
+             (pr-review-notes-test-difftastic :file "new.clj" :old-file "old.clj"
+                                              :status 'renamed
+                                              :old-lines '(5 6) :new-lines nil))
+            :to-equal
+            '(:origin difftastic-region :side old :file "old.clj" :old-file "old.clj"
+              :status renamed :lines (5 . 6) :diff nil)))
+
+  (it "puts a chunk of a deleted file on the old side"
+    (expect (pr-review-notes-location
+             'difftastic-chunk
+             (pr-review-notes-test-difftastic :file "gone.clj" :status 'deleted
+                                              :old-lines '(1 2 3) :new-lines nil))
+            :to-equal
+            '(:origin difftastic-chunk :side old :file "gone.clj" :old-file nil
+              :status deleted :lines (1 . 3) :diff nil)))
+
+  (it "maps old-side lines of \"To review\" and new-side lines of \"Reviewed\""
+    ;; Reviewed: 3 lines added at HEAD line 1, so index line 5 is HEAD line 2.
+    (expect (plist-get (pr-review-notes-location
+                        'difftastic-region
+                        (pr-review-notes-test-difftastic :old-lines '(5 6) :new-lines nil
+                                                         :staged-hunks '((1 0 2 3))))
+                       :lines)
+            :to-equal '(2 . 3))
+    ;; To review: 2 lines removed at index lines 1-2, so index line 5 is worktree line 3.
+    (expect (plist-get (pr-review-notes-location
+                        'difftastic-region
+                        (pr-review-notes-test-difftastic :section 'staged
+                                                         :old-lines nil :new-lines '(5)
+                                                         :unstaged-hunks '((1 2 0 0))))
+                       :lines)
+            :to-equal '(3 . 3)))
+
+  (it "refuses a chunk that shows no line"
+    (expect (pr-review-notes-location
+             'difftastic-chunk (pr-review-notes-test-difftastic :old-lines nil :new-lines nil))
+            :to-throw 'user-error)))
+
 (describe "pr-review-notes-parse-hunks"
   (it "reads the ranges of the hunk headers of a -U0 diff"
     (expect (pr-review-notes-parse-hunks
