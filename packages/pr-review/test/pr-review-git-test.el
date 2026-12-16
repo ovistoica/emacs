@@ -749,5 +749,221 @@ the commit."
                 :to-equal (pr-review-git-test--entry dir b2 "m.txt"))
         (expect (plist-get result :sent-back) :to-equal nil)))))
 
+;;;; Undo, interrupted refresh and restart
+
+(defun pr-review-git-test--write-notes (worktree)
+  "Write two review notes to the review of WORKTREE; return the file's text."
+  (let ((file (expand-file-name "pr-review-notes.eld" (pr-review-git-dir worktree))))
+    (pr-review-git-write-state
+     file '(:next-id 3 :notes ((:id 1 :file "edited.txt" :instruction "Rename this.")
+                               (:id 2 :file "other.txt" :instruction "Why?" :sent t))))
+    (with-temp-buffer (insert-file-contents file) (buffer-string))))
+
+(defun pr-review-git-test--notes (worktree)
+  "Return the text of the review notes file of WORKTREE."
+  (with-temp-buffer
+    (insert-file-contents (expand-file-name "pr-review-notes.eld"
+                                            (pr-review-git-dir worktree)))
+    (buffer-string)))
+
+(defun pr-review-git-test--interrupt (fixture worktree)
+  "Refresh WORKTREE of FIXTURE and stop it after the file step (step 5).
+A failing `post-checkout' hook of the clone stops `git restore'."
+  (let ((hook (expand-file-name ".git/hooks/post-checkout" (plist-get fixture :clone))))
+    (make-directory (file-name-directory hook) t)
+    (with-temp-file hook (insert "#!/bin/sh\nexit 1\n"))
+    (set-file-modes hook #o755)
+    (condition-case nil
+        (pr-review-git-refresh worktree (pr-review-git-test--facts fixture))
+      (pr-review-git-error nil))
+    (delete-file hook)))
+
+(describe "pr-review-git-undo-refresh"
+  :var (fixture clone worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (plist-get fixture :clone))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-fixture-open-reviewed fixture))))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "puts back the files, the index, tip, base and dest, and leaves the notes"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'rebase-and-fix)
+      (let ((notes (pr-review-git-test--write-notes worktree))
+            (before (pr-review-git-test--snapshot fixture worktree)))
+        (pr-review-git-refresh worktree (pr-review-git-test--facts fixture))
+        ;; main moved: the refresh moved tip, base and dest.
+        (expect (pr-review-git-test--refs clone "refs/pr-review/1/base"
+                                          "refs/pr-review/1/dest" "refs/pr-review/1/tip")
+                :not :to-equal (car before))
+        (let ((result (pr-review-git-undo-refresh worktree)))
+          (expect (plist-get result :changed) :to-equal '("edited.txt" "main-only.txt"
+                                                          "main-touch.txt" "other.txt"
+                                                          "renamed-new.txt"))
+          (expect (plist-get result :removed) :to-equal '("main-only.txt")))
+        ;; The refs (no `reviewed' left: one level only), index, HEAD and files.
+        (expect (butlast (pr-review-git-test--snapshot fixture worktree))
+                :to-equal (butlast before))
+        (expect (pr-review-git-test--notes worktree) :to-equal notes)
+        (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
+          (expect (plist-get state :destination) :to-equal "main")
+          (expect (plist-member state :previous-destination) :not :to-be-truthy)))))
+
+  (it "puts the destination branch back after a retargeted refresh"
+    (pr-review-fixture-with-environment
+      (let ((agent (plist-get fixture :agent))
+            (dest1 (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/dest")))
+        (pr-review-fixture-git agent "checkout" "-q" "-b" "next" "main")
+        (pr-review-fixture-change-line (expand-file-name "main-touch.txt" agent)
+                                       "main" 3 "CHANGED ON NEXT")
+        (pr-review-fixture-git agent "commit" "-q" "-am" "next: moves on")
+        (pr-review-fixture-git agent "push" "-q" "origin" "next")
+        (pr-review-fixture-git agent "checkout" "-q" pr-review-fixture-source)
+        (pr-review-fixture-git agent "rebase" "-q" "next")
+        (pr-review-fixture-git agent "push" "-q" "--force" "origin" pr-review-fixture-source)
+        (pr-review-git-refresh worktree (pr-review-git-test--facts fixture :destination "next"))
+        (pr-review-git-undo-refresh worktree)
+        (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                           :destination)
+                :to-equal "main")
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/dest")
+                :to-equal dest1)
+        (expect (pr-review-git-test--staged worktree) :to-equal pr-review-git-test--reviewed))))
+
+  (it "refuses when there is no refresh to undo, and undoes one level only"
+    (pr-review-fixture-with-environment
+      (expect (pr-review-git-undo-refresh worktree)
+              :to-throw 'user-error '("#1: there is no refresh to undo"))
+      (pr-review-fixture-agent-push fixture 'commit-on-top)
+      (pr-review-git-refresh worktree (pr-review-git-test--facts fixture))
+      (pr-review-git-undo-refresh worktree)
+      (expect (pr-review-git-undo-refresh worktree)
+              :to-throw 'user-error '("#1: there is no refresh to undo"))))
+
+  (it "undoes a refresh that was cut off after the file step, from its marker"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'rebase-and-fix)
+      (let ((notes (pr-review-git-test--write-notes worktree))
+            (before (pr-review-git-test--snapshot fixture worktree)))
+        (pr-review-git-test--interrupt fixture worktree)
+        (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
+          (expect (plist-get state :refresh-in-progress) :to-be-truthy))
+        ;; The file step moved files: a plain guard would see local edits.
+        (expect (pr-review-git-local-edits worktree) :to-be-truthy)
+        (pr-review-git-undo-refresh worktree)
+        (expect (butlast (pr-review-git-test--snapshot fixture worktree))
+                :to-equal (butlast before))
+        (expect (pr-review-git-test--staged worktree) :to-equal pr-review-git-test--reviewed)
+        (expect (pr-review-git-test--notes worktree) :to-equal notes)
+        (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
+          (expect (plist-member state :refresh-in-progress) :not :to-be-truthy)
+          (expect (plist-get state :destination) :to-equal "main")))))
+
+  (it "refuses local edits, naming the files and changing nothing"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'commit-on-top)
+      (pr-review-git-refresh worktree (pr-review-git-test--facts fixture))
+      (pr-review-fixture-change-line (expand-file-name "other.txt" worktree) "other" 1 "TYPED")
+      (let ((before (pr-review-git-test--snapshot fixture worktree)))
+        (expect (pr-review-git-undo-refresh worktree)
+                :to-throw 'pr-review-git-local-edits '(:files ("other.txt")))
+        (expect (pr-review-git-test--snapshot fixture worktree) :to-equal before)))))
+
+(describe "A refresh that cannot keep the reviewed hunks, and the restart"
+  :var (fixture clone worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (plist-get fixture :clone))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-fixture-open-reviewed fixture))))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "fails, changing nothing, when the tree merge exits above 1"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'rebase-clean)
+      (spy-on 'pr-review-git-carry-reviewed
+              :and-call-fake (lambda (&rest _)
+                               (signal 'pr-review-git-error
+                                       '(:args ("merge-tree") :exit 128
+                                         :err "fatal: bad tree\n"))))
+      (let ((before (pr-review-git-test--snapshot fixture worktree)))
+        (expect (pr-review-git-refresh worktree (pr-review-git-test--facts fixture))
+                :to-throw 'pr-review-git-refresh-failed
+                '(:error "the tree merge failed: fatal: bad tree"))
+        (expect (pr-review-git-test--snapshot fixture worktree) :to-equal before))))
+
+  (it "fails, changing nothing, when merge-base fails"
+    (pr-review-fixture-with-environment
+      (let ((agent (plist-get fixture :agent)))
+        (pr-review-fixture-git agent "checkout" "-q" "--orphan" "unrelated")
+        (pr-review-fixture-git agent "commit" "-q" "-m" "unrelated root")
+        (pr-review-fixture-git agent "push" "-q" "origin" "unrelated"))
+      (let ((before (pr-review-git-test--snapshot fixture worktree)))
+        (expect (pr-review-git-refresh
+                 worktree (pr-review-git-test--facts fixture :destination "unrelated"))
+                :to-throw 'pr-review-git-refresh-failed
+                '(:error "unrelated shares no history with the pull request"))
+        (expect (pr-review-git-test--snapshot fixture worktree) :to-equal before))))
+
+  (it "restarts on the newest tip with every change unstaged, keeping the notes"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'rebase-and-fix)
+      (let* ((notes (pr-review-git-test--write-notes worktree))
+             (agent (plist-get fixture :agent))
+             (t2 (pr-review-fixture-git agent "rev-parse" pr-review-fixture-source))
+             (b2 (pr-review-fixture-git agent "rev-parse" "main")))
+        (spy-on 'pr-review-git-carry-reviewed
+                :and-call-fake (lambda (&rest _)
+                                 (signal 'pr-review-git-error
+                                         '(:args ("merge-tree") :exit 128 :err "bad"))))
+        (expect (pr-review-git-refresh worktree (pr-review-git-test--facts fixture))
+                :to-throw 'pr-review-git-refresh-failed)
+        (let ((result (pr-review-git-restart
+                       worktree (pr-review-git-test--facts fixture :title "Retitled"))))
+          (expect (plist-get result :report)
+                  :to-equal "#1 restarted: all hunks are unstaged; review notes are kept")
+          (expect (plist-get result :changed) :to-equal
+                  '("edited.txt" "main-only.txt" "main-touch.txt" "other.txt"
+                    "renamed-new.txt"))
+          (expect (plist-get result :removed) :to-equal nil))
+        (expect (pr-review-git-test--staged worktree) :to-equal nil)
+        (expect (pr-review-git-test--unstaged worktree)
+                :to-equal '("D\tdeleted.txt" "M\tedited.txt" "A\tnew-file.txt"
+                            "A\tnew-unreviewed.txt" "M\tother.txt" "A\trenamed-new.txt"
+                            "D\trenamed-old.txt"))
+        (expect (pr-review-fixture-git worktree "diff" "--quiet" t2 "--") :to-equal "")
+        (expect (pr-review-fixture-git worktree "rev-parse" "HEAD") :to-equal b2)
+        (expect (pr-review-git-test--refs clone "refs/pr-review/1/base"
+                                          "refs/pr-review/1/dest" "refs/pr-review/1/tip"
+                                          "refs/pr-review/1/new-*")
+                :to-equal (list (concat "refs/pr-review/1/base " b2)
+                                (concat "refs/pr-review/1/dest " b2)
+                                (concat "refs/pr-review/1/tip " t2)))
+        (expect (pr-review-git-test--notes worktree) :to-equal notes)
+        (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
+          (expect (plist-get state :title) :to-equal "Retitled")
+          (expect (plist-member state :refresh-in-progress) :not :to-be-truthy)))))
+
+  (it "restarts a review whose refs are gone, and removes a stray new file"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-write-lines (expand-file-name "stray.txt" worktree) 2 "stray")
+      (dolist (name '("tip" "base" "dest"))
+        (pr-review-fixture-git clone "update-ref" "-d" (concat "refs/pr-review/1/" name)))
+      (expect (pr-review-git-missing-refs worktree) :to-equal '("tip" "base" "dest"))
+      (let ((result (pr-review-git-restart worktree (pr-review-git-test--facts fixture))))
+        (expect (plist-get result :removed) :to-equal '("stray.txt")))
+      (expect (pr-review-git-missing-refs worktree) :to-equal nil)
+      (expect (file-exists-p (expand-file-name "stray.txt" worktree)) :not :to-be-truthy)
+      (expect (pr-review-git-test--staged worktree) :to-equal nil)
+      (expect (pr-review-git-test--unstaged worktree)
+              :to-equal '("D\tdeleted.txt" "M\tedited.txt" "A\tnew-file.txt"
+                          "A\tnew-unreviewed.txt" "M\tother.txt" "A\trenamed-new.txt"
+                          "D\trenamed-old.txt")))))
+
 (provide 'pr-review-git-test)
 ;;; pr-review-git-test.el ends here

@@ -410,17 +410,23 @@
                 :to-throw 'user-error
                 '("#1: source branch gone is gone from Bitbucket")))))
 
-  (it "ends with an error that points to the log when the final check fails"
+  (it "offers a restart that points to the log when the final check fails"
     (pr-review-fixture-with-environment
       (pr-review-fixture-agent-push fixture 'commit-on-top)
       (spy-on 'pr-review-bitbucket--api
               :and-return-value (pr-review-fixture-pull-request fixture))
       (spy-on 'pr-review-git-refresh-check :and-return-value '("other.txt"))
+      (spy-on 'yes-or-no-p :and-return-value nil)
       (let ((default-directory worktree))
         (expect (pr-review-refresh)
                 :to-throw 'user-error
-                (list (concat "#1: after the refresh the files differ from the new tip "
-                              "(other.txt). This is a bug; see *pr-review-log*."))))))
+                (list (concat "Refresh of #1 failed: the files differ from the new tip "
+                              "(other.txt), a bug; see *pr-review-log*"))))
+      (expect (spy-calls-args-for 'yes-or-no-p 0)
+              :to-equal (list (concat "Refresh of #1 failed: the files differ from the new "
+                                      "tip (other.txt), a bug; see *pr-review-log*. Restart "
+                                      "the review? All hunks become unstaged; review notes "
+                                      "are kept. ")))))
 
   (it "runs the after-refresh hook with the worktree and the result"
     (pr-review-fixture-with-environment
@@ -619,6 +625,229 @@ the full SHA of the commit in FIXTURE's origin."
                 :to-equal "MERGED")
         (expect (pr-review-fixture-git worktree "diff" "--name-only")
                 :to-match "added-later.txt")))))
+
+;;;; Undo, interrupted refresh and restart
+
+(require 'pr-review-status-fixture
+         (expand-file-name "pr-review-status-fixture"
+                           (file-name-directory (or load-file-name buffer-file-name))))
+
+(defconst pr-review-test--reviewed
+  '("deleted.txt" "edited.txt" "new-file.txt" "renamed-new.txt" "renamed-old.txt")
+  "The reviewed files of the fixture review.")
+
+(defun pr-review-test--staged (worktree)
+  "Return the names of the reviewed files of WORKTREE."
+  (split-string (pr-review-fixture-git worktree "diff" "--cached" "--no-renames"
+                                       "--name-only")
+                "\n" t))
+
+(defun pr-review-test--interrupt (fixture worktree)
+  "Refresh WORKTREE of FIXTURE with the git steps and stop after the file step."
+  (let ((hook (expand-file-name ".git/hooks/post-checkout" (plist-get fixture :clone))))
+    (make-directory (file-name-directory hook) t)
+    (with-temp-file hook (insert "#!/bin/sh\nexit 1\n"))
+    (set-file-modes hook #o755)
+    (condition-case nil
+        (pr-review-git-refresh worktree (list :source (plist-get fixture :source)
+                                              :destination (plist-get fixture :destination)
+                                              :state "OPEN"))
+      (pr-review-git-error nil))
+    (delete-file hook)))
+
+(defun pr-review-test--marker (worktree)
+  "Return the `:refresh-in-progress' of the review of WORKTREE."
+  (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+             :refresh-in-progress))
+
+(describe "pr-review-undo-refresh"
+  :var (fixture worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-fixture-open-reviewed fixture))
+      (pr-review-fixture-agent-push fixture 'commit-on-top))
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value (pr-review-fixture-pull-request fixture))
+    (spy-on 'message))
+  (after-each
+    (pr-review-status-fixture-kill-buffers)
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "asks, then puts the review back to before the last refresh"
+    (pr-review-fixture-with-environment
+      (let ((default-directory worktree))
+        (pr-review-refresh)
+        (spy-on 'yes-or-no-p :and-return-value t)
+        (pr-review-undo-refresh))
+      (expect (spy-calls-args-for 'yes-or-no-p 0)
+              :to-equal '("#1: undo the last refresh? "))
+      (expect 'message :to-have-been-called-with "#%s: the last refresh is undone" 1)
+      (expect (pr-review-test--staged worktree) :to-equal pr-review-test--reviewed)
+      (expect (file-exists-p (expand-file-name "added-later.txt" worktree))
+              :not :to-be-truthy)))
+
+  (it "changes nothing on no"
+    (pr-review-fixture-with-environment
+      (let ((default-directory worktree))
+        (pr-review-refresh)
+        (spy-on 'yes-or-no-p :and-return-value nil)
+        (pr-review-undo-refresh))
+      (expect (file-exists-p (expand-file-name "added-later.txt" worktree)) :to-be-truthy)))
+
+  (it "refuses unsaved buffers and local edits, naming them"
+    (pr-review-fixture-with-environment
+      (spy-on 'yes-or-no-p :and-return-value t)
+      (let ((default-directory worktree))
+        (pr-review-refresh)
+        (pr-review-fixture-change-line (expand-file-name "other.txt" worktree)
+                                       "other" 1 "TYPED")
+        (expect (pr-review-undo-refresh)
+                :to-throw 'user-error '("#1: undo refused: local edits in other.txt"))
+        (with-current-buffer (find-file-noselect (expand-file-name "edited.txt" worktree))
+          (insert "typed")
+          (expect (pr-review-undo-refresh)
+                  :to-throw 'user-error
+                  '("#1: edited.txt has unsaved changes. Save or revert it before an undo."))
+          (set-buffer-modified-p nil)))))
+
+  (it "refuses when there is no refresh to undo, before asking"
+    (pr-review-fixture-with-environment
+      (spy-on 'yes-or-no-p)
+      (let ((default-directory worktree))
+        (expect (pr-review-undo-refresh)
+                :to-throw 'user-error '("#1: there is no refresh to undo")))
+      (expect 'yes-or-no-p :not :to-have-been-called)))
+
+  (it "is u in the menu"
+    (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu "u")) :command)
+            :to-be 'pr-review-undo-refresh)))
+
+(describe "An interrupted refresh"
+  :var (fixture worktree prompts)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          prompts nil)
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-fixture-open-reviewed fixture))
+      (pr-review-fixture-agent-push fixture 'commit-on-top)
+      (pr-review-test--interrupt fixture worktree))
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value (pr-review-fixture-pull-request fixture))
+    (spy-on 'message))
+  (after-each
+    (pr-review-status-fixture-kill-buffers)
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "is completed by default when a C-c r command runs"
+    (pr-review-fixture-with-environment
+      (spy-on 'completing-read
+              :and-call-fake (lambda (prompt collection _p _r _i _h default &rest _)
+                               (push (list prompt collection) prompts)
+                               default))
+      (expect (pr-review-test--marker worktree) :to-be-truthy)
+      (let ((default-directory worktree))
+        (pr-review-refresh))
+      (expect prompts
+              :to-equal '(("The last refresh of #1 was interrupted. Complete it or undo it \
+(default Complete it): "
+                           ("Complete it" "Undo it"))))
+      (expect 'message :to-have-been-called-with
+              "%s" "#1 refreshed: 1 new commit; 3 files changed")
+      (expect 'message :to-have-been-called-with "%s" "#1 is up to date")
+      (expect (pr-review-test--marker worktree) :not :to-be-truthy)
+      (expect (pr-review-test--staged worktree) :to-equal pr-review-test--reviewed)
+      (expect (pr-review-fixture-git worktree "diff" "--name-only")
+              :to-match "added-later.txt")))
+
+  (it "is undone on request, as the undo command does"
+    (pr-review-fixture-with-environment
+      (spy-on 'completing-read :and-return-value "Undo it")
+      (spy-on 'yes-or-no-p)
+      (let ((default-directory worktree))
+        (pr-review-undo-refresh))
+      (expect 'yes-or-no-p :not :to-have-been-called)
+      (expect 'message :to-have-been-called-with "#%s: the interrupted refresh is undone" 1)
+      (expect (pr-review-test--marker worktree) :not :to-be-truthy)
+      (expect (pr-review-test--staged worktree) :to-equal pr-review-test--reviewed)
+      (expect (file-exists-p (expand-file-name "added-later.txt" worktree))
+              :not :to-be-truthy)
+      (expect (pr-review-fixture-git (plist-get fixture :clone) "for-each-ref"
+                                     "refs/pr-review/1/reviewed" "refs/pr-review/1/new-*")
+              :to-equal "")))
+
+  (it "is offered when the review status buffer is created"
+    (pr-review-fixture-with-environment
+      (spy-on 'completing-read :and-return-value "Complete it")
+      (pr-review-status-fixture-show worktree)
+      (expect 'completing-read :to-have-been-called)
+      (expect (pr-review-test--marker worktree) :not :to-be-truthy)
+      (expect (pr-review-status-fixture-files 'unstaged) :to-contain "added-later.txt"))))
+
+(describe "The restart offered by pr-review-refresh"
+  :var (fixture clone worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (plist-get fixture :clone))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-fixture-open-reviewed fixture))
+      (pr-review-fixture-agent-push fixture 'rebase-clean))
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value (pr-review-fixture-pull-request fixture))
+    (spy-on 'message))
+  (after-each
+    (pr-review-status-fixture-kill-buffers)
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "restarts on yes when the tree merge fails, keeping the notes"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-git-carry-reviewed
+              :and-call-fake (lambda (&rest _)
+                               (signal 'pr-review-git-error
+                                       '(:args ("merge-tree") :exit 128 :err "bad\n"))))
+      (spy-on 'yes-or-no-p :and-return-value t)
+      (let* ((git-dir (pr-review-git-dir worktree))
+             (note (pr-review-notes-add git-dir '(:file "other.txt" :instruction "Why?")))
+             (default-directory worktree))
+        (pr-review-refresh)
+        (expect (pr-review-notes-get git-dir 1) :to-equal note))
+      (expect (spy-calls-args-for 'yes-or-no-p 0)
+              :to-equal (list (concat "Refresh of #1 failed: the tree merge failed: bad. "
+                                      "Restart the review? All hunks become unstaged; "
+                                      "review notes are kept. ")))
+      (expect 'message :to-have-been-called-with
+              "%s" "#1 restarted: all hunks are unstaged; review notes are kept")
+      (expect (pr-review-test--staged worktree) :to-equal nil)
+      (expect (pr-review-fixture-git worktree "rev-parse" "HEAD")
+              :to-equal (pr-review-fixture-git (plist-get fixture :agent) "rev-parse" "main"))))
+
+  (it "ends with the error and changes nothing on no"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-git-carry-reviewed
+              :and-call-fake (lambda (&rest _)
+                               (signal 'pr-review-git-error
+                                       '(:args ("merge-tree") :exit 128 :err "bad\n"))))
+      (spy-on 'yes-or-no-p :and-return-value nil)
+      (let ((default-directory worktree))
+        (expect (pr-review-refresh)
+                :to-throw 'user-error '("Refresh of #1 failed: the tree merge failed: bad")))
+      (expect (pr-review-test--staged worktree) :to-equal pr-review-test--reviewed)))
+
+  (it "is offered when the refs of the review are gone"
+    (pr-review-fixture-with-environment
+      (dolist (name '("tip" "base" "dest"))
+        (pr-review-fixture-git clone "update-ref" "-d" (concat "refs/pr-review/1/" name)))
+      (spy-on 'yes-or-no-p :and-return-value t)
+      (let ((default-directory worktree))
+        (pr-review-refresh))
+      (expect (car (spy-calls-args-for 'yes-or-no-p 0))
+              :to-match "\\`Refresh of #1 failed: the refs of the review are gone \
+(tip, base, dest)\\. Restart the review\\?")
+      (expect (pr-review-test--staged worktree) :to-equal nil)
+      (expect (pr-review-git-missing-refs worktree) :to-equal nil))))
 
 (provide 'pr-review-test)
 ;;; pr-review-test.el ends here

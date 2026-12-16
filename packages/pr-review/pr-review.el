@@ -362,7 +362,12 @@ FACTS are its facts."
   "Run the git steps of the refresh of WORKTREE with FACTS, for pull request ID.
 On local edits, ask whether to discard them; on yes, discard and refresh,
 else signal a `user-error' that names the files.  Return the result of
-`pr-review-git-refresh'."
+`pr-review-git-refresh'.  Missing refs of the review signal
+`pr-review-git-refresh-failed'."
+  (when-let* ((missing (pr-review-git-missing-refs worktree)))
+    (signal 'pr-review-git-refresh-failed
+            (list :error (format "the refs of the review are gone (%s)"
+                                 (string-join missing ", ")))))
   (condition-case err
       (pr-review-git-refresh worktree facts)
     (pr-review-git-local-edits
@@ -396,9 +401,11 @@ edit unstaged.  The pull request is read again from Bitbucket, and a
 changed destination branch is followed.
 
 Refuse while a buffer of the review worktree has unsaved changes.  On
-local edits, offer to discard them.  One message says what changed."
+local edits, offer to discard them.  When the refresh cannot keep the
+reviewed hunks, offer a restart.  One message says what changed."
   (interactive)
   (let* ((worktree (pr-review--current-worktree))
+         (_ (pr-review-check-interrupted worktree))
          (state (pr-review-git-read-state (pr-review-git-state-file worktree)))
          (id (plist-get state :id)))
     (when-let* ((buffers (pr-review--unsaved-buffers worktree)))
@@ -420,14 +427,15 @@ local edits, offer to discard them.  One message says what changed."
               (pr-review-git-error
                (user-error "%s" (pr-review-bitbucket-error-message
                                  id (pr-review--git-step-name (plist-get (cdr err) :args))
-                                 (plist-get (cdr err) :err))))))
+                                 (plist-get (cdr err) :err))))
+              (pr-review-git-refresh-failed
+               (pr-review--offer-restart worktree id facts (plist-get (cdr err) :error)))))
            (mismatch (plist-get result :mismatch)))
       (pr-review--update-buffers worktree result)
-      ;; Ticket 19 offers the restart here.
       (when mismatch
-        (user-error "%s" (format (concat "#%s: after the refresh the files differ from the "
-                                         "new tip (%s). This is a bug; see %s.")
-                                 id (string-join mismatch ", ") pr-review-git-log-buffer)))
+        (setq result (pr-review--offer-restart worktree id facts
+                                               (pr-review--mismatch-error mismatch)))
+        (pr-review--update-buffers worktree result))
       (run-hook-with-args 'pr-review-after-refresh-functions worktree result)
       (let ((default-directory (file-name-as-directory worktree)))
         (magit-refresh-all))
@@ -490,6 +498,7 @@ a note on the old side.  Type the instruction for the agent in the
 compose buffer that opens."
   (interactive)
   (let* ((review (pr-review--current-review))
+         (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (worktree (plist-get review :worktree))
          (git-dir (plist-get review :git-dir))
          (source (pr-review--note-source))
@@ -515,6 +524,7 @@ compose buffer that opens."
   "Edit the instruction of the review note at point, or of a chosen note."
   (interactive)
   (let* ((review (pr-review--current-review))
+         (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (note (pr-review--choose-note review))
          (id (plist-get note :id)))
     (pr-review-notes-compose
@@ -531,6 +541,7 @@ compose buffer that opens."
   "Delete the review note at point, or a chosen note, after confirmation."
   (interactive)
   (let* ((review (pr-review--current-review))
+         (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (note (pr-review--choose-note review)))
     (when (y-or-n-p (format "Delete note %d on %s? "
                             (plist-get note :id) (pr-review-notes-place note)))
@@ -544,6 +555,7 @@ A note on the new side visits the file of the review worktree.  A note
 on the old side visits the file in `HEAD', the merge-base, read-only."
   (interactive)
   (let* ((review (pr-review--current-review))
+         (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (note (pr-review--choose-note review))
          (lines (plist-get note :lines))
          (default-directory (plist-get review :worktree)))
@@ -553,6 +565,119 @@ on the old side visits the file in `HEAD', the merge-base, read-only."
     (when lines
       (goto-char (point-min))
       (forward-line (1- (car lines))))))
+
+;;;; Undo, interrupted refresh and restart
+
+(defun pr-review--refuse-unsaved (worktree id action)
+  "Signal a `user-error' when a buffer of WORKTREE has unsaved changes.
+ID is the pull request; ACTION names what is refused, as `an undo'."
+  (when-let* ((buffers (pr-review--unsaved-buffers worktree)))
+    (user-error "%s" (format "#%s: %s %s unsaved changes. Save or revert %s before %s."
+                             id (mapconcat #'buffer-name buffers ", ")
+                             (if (cdr buffers) "have" "has")
+                             (if (cdr buffers) "them" "it")
+                             action))))
+
+(defun pr-review--redraw (worktree)
+  "Redraw the Magit buffers of WORKTREE."
+  (let ((default-directory (file-name-as-directory worktree)))
+    (magit-refresh-all)))
+
+(defun pr-review--mismatch-error (files)
+  "Return the error text of a final check of a refresh that found FILES."
+  (format "the files differ from the new tip (%s), a bug; see %s"
+          (string-join files ", ") pr-review-git-log-buffer))
+
+(defun pr-review--offer-restart (worktree id facts error)
+  "Offer the restart of the review in WORKTREE after its refresh failed.
+ID is the pull request, FACTS its facts read again (or nil), ERROR the
+text that says what failed.  On yes, restart (see `pr-review-git-restart')
+and return its result; on no, signal a `user-error' with ERROR."
+  (unless (yes-or-no-p (format (concat "Refresh of #%s failed: %s. Restart the review? "
+                                       "All hunks become unstaged; review notes are kept. ")
+                               id error))
+    (user-error "Refresh of #%s failed: %s" id error))
+  (condition-case err
+      (pr-review-git-restart worktree facts)
+    (pr-review-git-error
+     (user-error "%s" (pr-review-bitbucket-error-message
+                       id (pr-review--git-step-name (plist-get (cdr err) :args))
+                       (plist-get (cdr err) :err))))))
+
+(defun pr-review--complete-interrupted (worktree id)
+  "Complete the interrupted refresh of WORKTREE, for pull request ID.
+Steps 5 to 8 run again from the marker.  When the final check finds a
+mismatch, offer the restart.  Return the result plist."
+  (let ((result (pr-review-git-refresh-apply worktree)))
+    (pr-review--update-buffers worktree result)
+    (when-let* ((mismatch (plist-get result :mismatch)))
+      (setq result (pr-review--offer-restart worktree id nil
+                                             (pr-review--mismatch-error mismatch)))
+      (pr-review--update-buffers worktree result))
+    result))
+
+(defun pr-review-check-interrupted (worktree &optional no-redraw)
+  "Offer to complete or undo the interrupted refresh of WORKTREE, if any.
+A refresh is interrupted when `pr-review.eld' still has
+`:refresh-in-progress'.  Every `C-c r' command calls this first, and so
+does the creation of the review status buffer.  \"Complete it\", the
+default, runs steps 5 to 8 again from the recorded values; \"Undo it\"
+restores the state before the refresh, as `pr-review-undo-refresh'.
+Unless NO-REDRAW, the Magit buffers of WORKTREE are redrawn after.
+Return non-nil when there was an interrupted refresh."
+  (let* ((state (pr-review-git-read-state (pr-review-git-state-file worktree)))
+         (id (plist-get state :id)))
+    (when (plist-get state :refresh-in-progress)
+      (let ((choice (completing-read
+                     (concat (format "The last refresh of #%s was interrupted. " id)
+                             (format-prompt "Complete it or undo it" "Complete it"))
+                     '("Complete it" "Undo it") nil t nil nil "Complete it")))
+        (pr-review--refuse-unsaved worktree id "the interrupted refresh goes on")
+        (if (equal choice "Undo it")
+            (progn
+              (pr-review--update-buffers worktree (pr-review-git-undo-refresh worktree))
+              (message "#%s: the interrupted refresh is undone" id))
+          (message "%s" (plist-get (pr-review--complete-interrupted worktree id) :report)))
+        (unless no-redraw
+          (pr-review--redraw worktree))
+        t))))
+
+(defun pr-review--status-check-interrupted ()
+  "Offer to complete or undo an interrupted refresh in a new review status buffer.
+On `magit-status-mode-hook', after `pr-review-status-maybe-enable'.  An
+error or a quit is shown as a message, so the buffer still opens; the
+offer comes again next time."
+  (when (bound-and-true-p pr-review-status-mode)
+    (condition-case err
+        (pr-review-check-interrupted (magit-toplevel) t)
+      ((error quit) (message "%s" (error-message-string err))))))
+
+(add-hook 'magit-status-mode-hook #'pr-review--status-check-interrupted 90)
+
+;;;###autoload
+(defun pr-review-undo-refresh ()
+  "Put the review of the current review worktree back to before its last refresh.
+The files, the index (the reviewed hunks), the reviewed commit, the
+merge-base and the destination branch go back.  One level only.  Review
+notes are not touched.  Ask first; refuse on unsaved buffers and local
+edits of the review worktree."
+  (interactive)
+  (let* ((worktree (pr-review--current-worktree))
+         (state (pr-review-git-read-state (pr-review-git-state-file worktree)))
+         (id (plist-get state :id)))
+    (unless (pr-review-check-interrupted worktree)
+      (unless (pr-review-git-undo-point-p worktree)
+        (user-error "#%s: there is no refresh to undo" id))
+      (pr-review--refuse-unsaved worktree id "an undo")
+      (when (yes-or-no-p (format "#%s: undo the last refresh? " id))
+        (let ((result (condition-case err
+                          (pr-review-git-undo-refresh worktree)
+                        (pr-review-git-local-edits
+                         (user-error "#%s: undo refused: local edits in %s"
+                                     id (string-join (plist-get (cdr err) :files) ", "))))))
+          (pr-review--update-buffers worktree result)
+          (pr-review--redraw worktree)
+          (message "#%s: the last refresh is undone" id))))))
 
 ;;;; Menu
 
@@ -568,7 +693,8 @@ suffix to the Notes or the Review group."
     ("v" "Visit note's code" pr-review-note-visit)]
    ["Review"
     ("o" "Open a review" pr-review-open)
-    ("g" "Refresh" pr-review-refresh)]])
+    ("g" "Refresh" pr-review-refresh)
+    ("u" "Undo the last refresh" pr-review-undo-refresh)]])
 
 (provide 'pr-review)
 ;;; pr-review.el ends here
