@@ -748,7 +748,8 @@ One child per batch, newest first, headed `Batch N · HH:MM · <target>';
 the newest batch starts open, the older ones collapsed.  Inside, the
 notes are in batch order, each with its number.  Insert nothing while no
 batch was sent."
-  (when-let* ((batches (pr-review-notes-sent-batches (pr-review-notes-read (pr-review-magit--git-dir)))))
+  (when-let* ((batches (pr-review-notes-sent-batches
+                        (pr-review-notes-read (pr-review-magit--git-dir)))))
     (magit-insert-section (pr-review-sent-notes)
       (magit-insert-heading
         (propertize (format "Sent notes (%d)"

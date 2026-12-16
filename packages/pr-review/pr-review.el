@@ -819,7 +819,7 @@ REVIEW is a plist of `pr-review--current-review', STATE its
                                (concat (pr-review-git-ref (plist-get state :id) name)
                                        "^{commit}")))
 
-(defun pr-review--batch (review)
+(defun pr-review--unsent-batch (review)
   "Return the batch of the unsent notes of REVIEW, as (:text TEXT :ids IDS).
 REVIEW is a plist of `pr-review--current-review'.  TEXT is the batch
 text of `pr-review-notes-batch-text'; IDS are the note ids in batch
@@ -844,7 +844,7 @@ there is no unsent note."
 
 (defun pr-review--copy-batch (review batch)
   "Put the text of BATCH in the kill ring and mark its notes as sent.
-BATCH is a plist of `pr-review--batch' for REVIEW.  The notes get the
+BATCH is a plist of `pr-review--unsent-batch' for REVIEW.  The notes get the
 target `copied'.  Return the batch number."
   (kill-new (plist-get batch :text))
   (let ((number (pr-review-notes-mark-sent (plist-get review :git-dir)
@@ -869,7 +869,7 @@ once.  The next batch holds only notes written or reopened after it."
   (interactive)
   (let ((review (pr-review--current-review)))
     (pr-review-check-interrupted (plist-get review :worktree))
-    (let* ((batch (pr-review--batch review))
+    (let* ((batch (pr-review--unsent-batch review))
            (records (and (pr-review-magit-eca-available-p t)
                          (pr-review--chat-records review)))
            (target (plist-get (pr-review--chat-state review) :target-chat))
@@ -1462,7 +1462,7 @@ finish did not happen."
            ;; worktree is gone.
            (let ((review (list :git-dir git-dir
                                :worktree (if missing (plist-get state :clone) worktree))))
-             (pr-review--copy-batch review (pr-review--batch review))))
+             (pr-review--copy-batch review (pr-review--unsent-batch review))))
          (condition-case err
              (pr-review-git-finish git-dir)
            (pr-review-git-error
