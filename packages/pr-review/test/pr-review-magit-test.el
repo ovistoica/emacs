@@ -381,11 +381,13 @@
                                                  (plist-get fixture :source)))
         (expect (plist-get note :created)
                 :to-match "\\`[0-9]\\{4\\}-[0-9][0-9]-[0-9][0-9]T[0-9:]\\{8\\}[-+][0-9:]+\\'"))
-      ;; The section sits before "To review", one child per note.
+      ;; The section sits after the commits and before "To review", one
+      ;; child per note.
       (with-current-buffer (pr-review-status-fixture-show worktree)
         (expect (mapcar (lambda (section) (oref section type))
                         (oref magit-root-section children))
-                :to-equal '(pr-review-notes unstaged))
+                :to-equal '(pr-review-header pr-review-description pr-review-commits
+                                             pr-review-notes unstaged))
         (expect (pr-review-status-fixture-heading 'pr-review-notes)
                 :to-equal "Review notes (1)")
         (let ((note (car (pr-review-magit-test-note-sections))))
