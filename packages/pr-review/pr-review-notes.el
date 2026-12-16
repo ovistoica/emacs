@@ -421,7 +421,7 @@ merge-base.  Return nil for a whole-file note."
       (pr-review-notes--lines-of
        (if (eq (plist-get location :side) 'old)
            (let ((result (pr-review-git-run worktree "show" (concat "HEAD:" file))))
-             (unless (eql 0 (plist-get result :exit))
+             (unless (pr-review-git-result-ok-p result)
                (user-error "Cannot read %s from HEAD: %s" file
                            (string-trim (plist-get result :err))))
              (plist-get result :out))
@@ -772,7 +772,7 @@ This function is pure."
   "Count up :batch-counter in `pr-review.eld' of GIT-DIR and return it.
 The counter is the last batch number used, so a number is never used
 twice, even after notes are deleted."
-  (let* ((file (expand-file-name pr-review-git-state-file-name git-dir))
+  (let* ((file (pr-review-git-state-file-in git-dir))
          (state (and (file-exists-p file) (pr-review-git-read-state file)))
          (batch (1+ (or (plist-get state :batch-counter) 0))))
     (pr-review-git-write-state file (plist-put (copy-sequence state) :batch-counter batch))

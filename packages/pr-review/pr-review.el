@@ -335,14 +335,18 @@ Each is called with the review worktree and the result plist of
 string adds it as a line under the report, in the same echo-area
 message.  The check of the implementing worktree is here.")
 
+(defun pr-review--current-review ()
+  "Return the review of `default-directory' as (:worktree DIR :git-dir DIR).
+See `pr-review-git-review-worktree'.  Signal a `user-error' outside a
+review worktree."
+  (or (pr-review-git-review-worktree)
+      (user-error "Not in a review worktree")))
+
 (defun pr-review--current-worktree ()
-  "Return the review worktree of `default-directory'.
-Signal a `user-error' when it is not in one."
-  (let ((top (ignore-errors
-               (pr-review-git-string default-directory "rev-parse" "--show-toplevel"))))
-    (if (and top (file-exists-p (pr-review-git-state-file top)))
-        top
-      (user-error "Not in a review worktree"))))
+  "Return the top directory of the review worktree of `default-directory'.
+It is a file name, without a final slash.  Signal a `user-error' when
+`default-directory' is not in a review worktree."
+  (directory-file-name (plist-get (pr-review--current-review) :worktree)))
 
 (defun pr-review--unsaved-buffers (worktree)
   "Return the buffers visiting a file of WORKTREE that have unsaved changes."
@@ -465,25 +469,13 @@ reviewed hunks, offer a restart.  One message says what changed."
 
 ;;;; Review notes
 
-(defun pr-review--current-review ()
-  "Return the review of `default-directory' as (:worktree DIR :git-dir DIR).
-Signal a `user-error' outside a review worktree."
-  (unless (pr-review-magit-review-worktree-p)
-    (user-error "Not in a review worktree"))
-  (list :worktree (file-name-as-directory (magit-toplevel))
-        :git-dir (file-name-as-directory (magit-gitdir))))
-
 (defun pr-review--reviewed-commit (review)
   "Return the reviewed commit of REVIEW, a plist of `pr-review--current-review'.
 It is `refs/pr-review/<id>/tip'.  Return nil when it cannot be read."
-  (let* ((git-dir (plist-get review :git-dir))
-         (state (pr-review-git-read-state
-                 (expand-file-name pr-review-git-state-file-name git-dir)))
-         (result (pr-review-git-run (plist-get review :worktree) "rev-parse" "--verify"
-                                    (concat (pr-review-git-ref (plist-get state :id) "tip")
-                                            "^{commit}"))))
-    (when (eql 0 (plist-get result :exit))
-      (string-trim (plist-get result :out)))))
+  (pr-review--review-ref review
+                         (pr-review-git-read-state
+                          (pr-review-git-state-file-in (plist-get review :git-dir)))
+                         "tip"))
 
 (defun pr-review--note-source ()
   "Return (ORIGIN . DATA) for a note on point or region in this buffer.
@@ -716,7 +708,7 @@ redraw.  An error or a quit is shown as a message, so the buffer still
 opens; the offer comes again next time."
   (when (bound-and-true-p pr-review-status-mode)
     (condition-case err
-        (pr-review-check-interrupted (magit-toplevel) t)
+        (pr-review-check-interrupted (plist-get (pr-review--current-review) :worktree) t)
       ((error quit) (message "%s" (error-message-string err))))))
 
 ;; Not on `magit-status-mode-hook': the config loads pr-review from that
@@ -785,7 +777,7 @@ so the buffer still opens."
              (derived-mode-p 'magit-status-mode)
              (bound-and-true-p pr-review-status-mode))
     (condition-case err
-        (pr-review--background-check (magit-toplevel))
+        (pr-review--background-check (plist-get (pr-review--current-review) :worktree))
       (error (message "%s" (error-message-string err))))))
 
 ;; A hook that runs after `magit-status-mode-hook', so pr-review is loaded
@@ -823,11 +815,9 @@ edits of the review worktree."
   "Return the commit of the private ref NAME of REVIEW, or nil.
 REVIEW is a plist of `pr-review--current-review', STATE its
 `pr-review.eld'."
-  (let ((result (pr-review-git-run (plist-get review :worktree) "rev-parse" "--verify"
-                                   (concat (pr-review-git-ref (plist-get state :id) name)
-                                           "^{commit}"))))
-    (when (eql 0 (plist-get result :exit))
-      (string-trim (plist-get result :out)))))
+  (pr-review-git-string-or-nil (plist-get review :worktree) "rev-parse" "--verify"
+                               (concat (pr-review-git-ref (plist-get state :id) name)
+                                       "^{commit}")))
 
 (defun pr-review--batch (review)
   "Return the batch of the unsent notes of REVIEW, as (:text TEXT :ids IDS).
@@ -841,7 +831,7 @@ there is no unsent note."
     (unless notes
       (user-error "No unsent review notes"))
     (let ((state (pr-review-git-read-state
-                  (expand-file-name pr-review-git-state-file-name git-dir))))
+                  (pr-review-git-state-file-in git-dir))))
       (list :text (pr-review-notes-batch-text
                    (list :id (plist-get state :id)
                          :title (plist-get state :title)
@@ -958,7 +948,7 @@ LINK.  TEXT reads `title · session · status'; a text that repeats gets
 (defun pr-review--chat-state (review)
   "Return `pr-review.eld' of REVIEW, a plist of `pr-review--current-review'."
   (pr-review-git-read-state
-   (expand-file-name pr-review-git-state-file-name (plist-get review :git-dir))))
+   (pr-review-git-state-file-in (plist-get review :git-dir))))
 
 (defun pr-review--chat-records (review)
   "Return the records of the open ECA chats for REVIEW.
@@ -992,7 +982,7 @@ chosen record, or `copy'."
   "Make the chat of RECORD the target chat of REVIEW.
 Write its id and title as :target-chat and :target-chat-title in
 `pr-review.eld'."
-  (let ((file (expand-file-name pr-review-git-state-file-name (plist-get review :git-dir))))
+  (let ((file (pr-review-git-state-file-in (plist-get review :git-dir))))
     (pr-review-git-write-state
      file (thread-first (copy-sequence (pr-review-git-read-state file))
                         (plist-put :target-chat (plist-get record :id))
@@ -1336,7 +1326,7 @@ never adds the review worktree as a workspace folder."
 (defun pr-review--eca-use-clone (git-dir)
   "Make ECA see the main clone of the review GIT-DIR as this buffer's root."
   (when-let* ((clone (plist-get (pr-review-git-read-state
-                                 (expand-file-name pr-review-git-state-file-name git-dir))
+                                 (pr-review-git-state-file-in git-dir))
                                 :clone)))
     (setq-local pr-review--eca-root clone)
     (setq-local eca-find-root-for-buffer-function #'pr-review-eca-root)))
@@ -1374,7 +1364,7 @@ need nothing."
   "Make ECA see the main clone as root in the review status buffer.
 On `pr-review-status-mode-hook', which runs on every setup of the buffer."
   (when-let* (((bound-and-true-p pr-review-status-mode))
-              (git-dir (magit-gitdir)))
+              (git-dir (plist-get (pr-review-git-review-worktree) :git-dir)))
     (pr-review--eca-use-clone git-dir)))
 
 (add-hook 'pr-review-status-mode-hook #'pr-review--status-eca-root)
@@ -1451,7 +1441,7 @@ finish did not happen."
   (let* ((git-dir (file-name-as-directory (plist-get review :git-dir)))
          (worktree (file-name-as-directory (plist-get review :worktree)))
          (state (pr-review-git-read-state
-                 (expand-file-name pr-review-git-state-file-name git-dir)))
+                 (pr-review-git-state-file-in git-dir)))
          (id (plist-get state :id))
          (missing (not (file-directory-p worktree)))
          (unsent (pr-review-notes-unsent-count git-dir)))
@@ -1576,8 +1566,7 @@ notes are shown on the line at point, ask which."
   "Return the git directory of the review worktree of this source buffer, or nil."
   (or pr-review--source-git-dir
       (setq pr-review--source-git-dir
-            (when-let* ((root (pr-review-git-review-worktree-root default-directory)))
-              (ignore-errors (pr-review-git-dir root))))))
+            (plist-get (pr-review-git-review-worktree) :git-dir))))
 
 (defun pr-review--draw-source-notes ()
   "Show the unsent new-side notes of this source file under their lines.
@@ -1636,7 +1625,7 @@ calls it: a new, edited, deleted, sent or reopened note."
        ((and (bound-and-true-p pr-review-status-mode)
              (derived-mode-p 'magit-status-mode))
         (when (or (not git-dir)
-                  (when-let* ((own (magit-gitdir)))
+                  (when-let* ((own (plist-get (pr-review-git-review-worktree) :git-dir)))
                     (file-equal-p own git-dir)))
           (pr-review-magit-draw-notes)))))))
 
