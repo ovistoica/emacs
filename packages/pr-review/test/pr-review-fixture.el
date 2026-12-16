@@ -30,6 +30,14 @@
 ;; `bkt' in the background.  The tests of that check turn it on.
 (setq pr-review-background-check nil)
 
+(defvar lsp-session-file)
+
+;; Tests never write the user's `.lsp-session-v1': visiting a review file
+;; and finishing a review change the LSP session when lsp-mode is loaded.
+;; Set before lsp-mode loads, so its `defcustom' keeps this value.
+(setq lsp-session-file
+      (expand-file-name "lsp-session-v1" (make-temp-file "pr-review-lsp-" t)))
+
 (defconst pr-review-fixture-environment
   '("GIT_CONFIG_GLOBAL=/dev/null"
     "GIT_CONFIG_NOSYSTEM=1"

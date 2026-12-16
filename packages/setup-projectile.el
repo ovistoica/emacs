@@ -14,7 +14,6 @@
 (declare-function projectile-find-file "projectile")
 (declare-function projectile-consult-find-file "projectile-consult")
 (declare-function with-perspective "setup-perspective")
-(declare-function s-contains? "s")
 
 (defvar projectile-command-map)
 (defvar projectile-ignored-project-function)
@@ -122,8 +121,12 @@ restored, landing point in the most recently visited file."
 
 (defun my/ignore-project? (file-name)
   "Return non-nil when FILE-NAME belongs to a project that should be ignored.
-Currently ignores Clojure's \".gitlibs\" dependency checkouts."
-  (s-contains? ".gitlibs" file-name))
+Ignores Clojure's \".gitlibs\" dependency checkouts, and the review
+worktrees of pr-review, `<repo>-worktrees/review-<id>': they come and
+go with each review, so they stay out of `projectile-known-projects'.
+Projectile still works inside them."
+  (or (string-search ".gitlibs" file-name)
+      (string-match-p "[^/]-worktrees/review-[0-9]+/?\\'" file-name)))
 
 (provide 'setup-projectile)
 ;;; setup-projectile.el ends here

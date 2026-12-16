@@ -1184,6 +1184,170 @@ which would otherwise insert an `ns' form into an empty new `.clj' file."
 
 (add-hook 'find-file-hook #'pr-review-source-maybe-enable -50)
 
+;;;; Editor services in a review worktree
+
+;; LSP, CIDER and ECA are optional: each call into them is behind a
+;; `featurep' check.  Setting their variables needs none.
+(defvar cider-mode)
+(defvar eca-find-root-for-buffer-function)
+(declare-function cider-mode "cider-mode" (&optional arg))
+(declare-function lsp-session "lsp-mode" ())
+(declare-function lsp-session-folders "lsp-mode" (session))
+(declare-function lsp-f-canonical "lsp-mode" (file-name))
+(declare-function lsp-workspace-folders-add "lsp-mode" (project-root))
+(declare-function lsp-workspace-folders-remove "lsp-mode" (project-root))
+
+;; LSP root (open check 6).  lsp-mode asks "not part of any project" for a
+;; file outside the folders of its session (`lsp-auto-guess-root' is nil
+;; in the config).  The package adds the review worktree to the session
+;; with the public `lsp-workspace-folders-add' before `lsp' runs, so
+;; `lsp-find-session-folder' finds it and nothing asks.  It touches no
+;; other folder.  "Before" needs an early hook: the config starts `lsp'
+;; from a major-mode hook or from `hack-local-variables-hook', both before
+;; `find-file-hook' (where `pr-review-source-mode' turns on).  So the root
+;; is added from `change-major-mode-after-body-hook', which runs before
+;; the mode hooks.  When lsp-mode is not loaded yet, the root waits on
+;; `after-load-functions' until it is: `lsp' loads lsp-mode before it asks
+;; for the root.  A buffer-local `lsp-auto-guess-root' was not used: it
+;; guesses through Projectile or project.el, which could pick another
+;; directory, and it is set too late from `find-file-hook' anyway.
+;; `lsp-workspace-folders-add' writes the session to `lsp-session-file';
+;; finish removes the folder with `lsp-workspace-folders-remove', which
+;; writes it again without it.
+
+(defvar pr-review--lsp-pending-roots nil
+  "Review worktrees visited before lsp-mode was loaded.
+They go into the LSP session when it loads (`pr-review--lsp-after-load').")
+
+(defun pr-review--lsp-add-root (root)
+  "Add the review worktree ROOT to the LSP session, unless it is there.
+lsp-mode must be loaded."
+  (let ((folder (lsp-f-canonical root)))
+    (unless (member folder (lsp-session-folders (lsp-session)))
+      (lsp-workspace-folders-add folder))))
+
+(defun pr-review--lsp-after-load (_file)
+  "Add the pending review worktrees to the LSP session once lsp-mode is loaded.
+On `after-load-functions' while roots wait; it removes itself then.
+A review finished in the meantime is skipped."
+  (when (featurep 'lsp-mode)
+    (remove-hook 'after-load-functions #'pr-review--lsp-after-load)
+    (let ((roots pr-review--lsp-pending-roots))
+      (setq pr-review--lsp-pending-roots nil)
+      (dolist (root roots)
+        (when (pr-review-git-review-worktree-root root)
+          (pr-review--lsp-add-root root))))))
+
+;;;###autoload
+(defun pr-review-prepare-editor-services ()
+  "Prepare editor services for this file when it is in a review worktree.
+Add the review worktree to the LSP session, so `lsp' starts with it as
+root and does not ask.  This is on `change-major-mode-after-body-hook',
+which runs before the major-mode hooks that start `lsp'.  When lsp-mode
+is not loaded yet, the review worktree goes into the session when it
+loads.  Other buffers are left alone."
+  (when-let* ((file buffer-file-name)
+              (root (pr-review-git-review-worktree-root (file-name-directory file))))
+    (if (featurep 'lsp-mode)
+        (pr-review--lsp-add-root root)
+      (unless (member root pr-review--lsp-pending-roots)
+        (push root pr-review--lsp-pending-roots))
+      (add-hook 'after-load-functions #'pr-review--lsp-after-load))))
+
+(add-hook 'change-major-mode-after-body-hook #'pr-review-prepare-editor-services)
+
+(defun pr-review--lsp-remove-root (worktree)
+  "Remove WORKTREE, and every folder in it, from the LSP session.
+lsp-mode then writes `lsp-session-file' without them.  On
+`pr-review-finish-functions'.  When lsp-mode is installed but not loaded,
+it is loaded: the session file of an earlier Emacs session may hold the
+folder.  WORKTREE may be gone, so names are compared."
+  (when (or (featurep 'lsp-mode) (require 'lsp-mode nil t))
+    (let ((prefix (file-name-as-directory (file-truename worktree))))
+      (dolist (folder (lsp-session-folders (lsp-session)))
+        (when (string-prefix-p prefix (file-name-as-directory (file-truename folder)))
+          (lsp-workspace-folders-remove folder))))))
+
+(add-hook 'pr-review-finish-functions #'pr-review--lsp-remove-root)
+
+;; ECA root (open check 7), read in eca-emacs (`elpa/eca', 7b1eda8).
+;; Every folder that a session gains goes through
+;; `eca--session-add-workspace-folder' (the only place that grows
+;; `eca--session-workspace-folders' after `eca-create-session').  Its
+;; callers: `eca-session''s `merged' worktree fallback, which runs only
+;; when no session has the root of `eca-find-root-for-buffer-function' as
+;; a folder; `eca-chat-add-workspace-root' (the user picks a folder); and
+;; `eca--session-sync-workspace-folders' at `eca-restart' (folders the
+;; session had).  Completion (`eca-completion.el'), contexts
+;; (`eca-chat-context.el': a review file becomes a file context, with an
+;; absolute path, not a folder) and `eca-chat-compose' (it calls
+;; `eca-session' in the current buffer, then uses the target chat's
+;; session) all reach sessions through `eca-session' only.  `eca' with no
+;; session creates one for the root function's answer: the main clone.
+;; So the buffer-local root function below keeps the review worktree out,
+;; with no internal.  A remaining way in is a session whose folders hold
+;; no folder equal to the main clone: the `merged' fallback then adds the
+;; main clone, still not the review worktree.  Finish removes the review
+;; worktree from any session anyway (`pr-review-magit-eca-remove-folder').
+
+(defvar-local pr-review--eca-root nil
+  "The main clone of the review of this buffer: the root ECA gets for it.")
+
+(defun pr-review-eca-root ()
+  "Return the root ECA uses for this review buffer: the main clone.
+It is the buffer-local `eca-find-root-for-buffer-function' of review
+buffers, so `eca-session' finds the session that owns the main clone and
+never adds the review worktree as a workspace folder."
+  (or pr-review--eca-root default-directory))
+
+(defun pr-review--eca-use-clone (git-dir)
+  "Make ECA see the main clone of the review GIT-DIR as this buffer's root."
+  (when-let* ((clone (plist-get (pr-review-git-read-state
+                                 (expand-file-name pr-review-git-state-file-name git-dir))
+                                :clone)))
+    (setq-local pr-review--eca-root clone)
+    (setq-local eca-find-root-for-buffer-function #'pr-review-eca-root)))
+
+(defun pr-review--cider-off ()
+  "Turn `cider-mode' off in a source buffer of a review worktree.
+Also on the buffer-local `cider-mode-hook' there: connecting a REPL turns
+`cider-mode' on in every Clojure buffer.  No REPL is linked to a review
+worktree; the REPL is in the implementing worktree."
+  (when (and (featurep 'cider-mode)
+             (bound-and-true-p cider-mode)
+             (bound-and-true-p pr-review-source-mode))
+    (cider-mode -1)))
+
+(defun pr-review--editor-services-setup ()
+  "Set up CIDER and ECA for a source buffer of a review worktree.
+Turn `cider-mode' off and keep it off, and make ECA see the main clone
+as root (`pr-review-eca-root').  Undo both when `pr-review-source-mode'
+turns off.  On `pr-review-source-mode-hook'.  LSP is prepared earlier,
+by `pr-review-prepare-editor-services'.  `diff-hl', `envrc' and `mise'
+need nothing."
+  (if pr-review-source-mode
+      (progn
+        (pr-review--cider-off)
+        (add-hook 'cider-mode-hook #'pr-review--cider-off nil t)
+        (when-let* ((git-dir (pr-review--source-buffer-git-dir)))
+          (pr-review--eca-use-clone git-dir)))
+    (remove-hook 'cider-mode-hook #'pr-review--cider-off t)
+    (kill-local-variable 'eca-find-root-for-buffer-function)
+    (kill-local-variable 'pr-review--eca-root)))
+
+(add-hook 'pr-review-source-mode-hook #'pr-review--editor-services-setup)
+
+(defun pr-review--status-eca-root ()
+  "Make ECA see the main clone as root in the review status buffer.
+On `pr-review-status-mode-hook', which runs on every setup of the buffer."
+  (when-let* (((bound-and-true-p pr-review-status-mode))
+              (git-dir (magit-gitdir)))
+    (pr-review--eca-use-clone git-dir)))
+
+(add-hook 'pr-review-status-mode-hook #'pr-review--status-eca-root)
+
+(add-hook 'pr-review-finish-functions #'pr-review-magit-eca-remove-folder)
+
 ;;;; Finish
 
 (defvar pr-review-finish-functions nil
