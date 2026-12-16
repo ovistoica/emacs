@@ -339,6 +339,8 @@
     (pr-review-fixture-with-environment
       (spy-on 'pr-review-bitbucket--api)
       (with-current-buffer (find-file-noselect (expand-file-name "other.txt" worktree))
+        ;; The buffer opens read-only; the reviewer makes it writable first.
+        (read-only-mode -1)
         (insert "typed")
         (let ((default-directory worktree))
           (expect (pr-review-refresh)

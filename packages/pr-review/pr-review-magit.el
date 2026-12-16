@@ -30,7 +30,8 @@
 ;;;; Internals
 
 (defconst pr-review-magit-internals
-  '((magit magit--git-wash (2 . many)))
+  '((magit magit--git-wash (2 . many))
+    (magit magit-diff-visit--offset (2 . many)))
   "Internals of other packages that pr-review calls, with what they must be.
 Each entry is (OWNER SYMBOL EXPECTED).  OWNER is `magit',
 `magit-difftastic' or `eca'.  EXPECTED is the `func-arity' that the
@@ -553,6 +554,40 @@ each time a status buffer is set up, by any command."
 (defun pr-review-magit-show (worktree)
   "Show the Magit status buffer of the review worktree WORKTREE."
   (magit-status-setup-buffer (file-name-as-directory worktree)))
+
+;;;; Line in the implementing worktree
+
+(defun pr-review-magit-file-at-point ()
+  "Return (FILE . LINE) for the diff section at point in the status buffer.
+FILE is the new path of the file.  LINE is the line at point in the file
+of the review worktree, which equals the reviewed commit, or nil on a
+file section.  A reviewed hunk counts in the index, so its line is
+mapped to the worktree.  Return nil elsewhere."
+  (let ((section (magit-current-section)))
+    (when (and (magit-hunk-section-p section) (not (oref section to-range)))
+      (setq section (oref section parent)))
+    (cond
+     ((magit-file-section-p section)
+      (cons (oref section value) nil))
+     ((magit-hunk-section-p section)
+      (let ((file (oref (oref section parent) value))
+            (line (magit-diff-hunk-line section nil)))
+        (cons file
+              (if (eq (magit-diff-type section) 'staged)
+                  (magit-with-toplevel (magit-diff-visit--offset line file))
+                line)))))))
+
+(defun pr-review-magit-implementing-line (implementing file line commit)
+  "Return LINE of FILE at COMMIT, mapped to FILE in the worktree IMPLEMENTING.
+The mapping goes through `git diff COMMIT -- FILE' there, so it follows
+commits and uncommitted edits.  A removed line maps to the first line
+after the removed block; at the end of the file that is the last line."
+  (let* ((default-directory (file-name-as-directory implementing))
+         (mapped (magit-diff-visit--offset line file commit))
+         (count (with-temp-buffer
+                  (insert-file-contents (expand-file-name file))
+                  (count-lines (point-min) (point-max)))))
+    (max 1 (min mapped count))))
 
 (provide 'pr-review-magit)
 ;;; pr-review-magit.el ends here
