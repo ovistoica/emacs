@@ -47,6 +47,20 @@
         (expect (pr-review-fixture-git worktree "diff" "--name-only")
                 :to-match "new-unreviewed.txt"))))
 
+  (it "opens no review when a Magit internal is missing or changed"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
+        (cl-letf (((symbol-function 'magit--git-wash) (lambda (washer) washer)))
+          (expect (pr-review-open (pr-review-fixture-link fixture))
+                  :to-throw 'user-error
+                  (list (concat "Magit internals that pr-review needs are missing or changed: "
+                                "magit--git-wash"))))
+        (expect 'pr-review-bitbucket--api :not :to-have-been-called)
+        (expect (file-exists-p (pr-review-git-worktree-directory clone 1))
+                :not :to-be-truthy))))
+
   (it "refuses text that is not a pull request link"
     (spy-on 'pr-review-bitbucket--api)
     (expect (pr-review-open "https://bitbucket.org/fixture/repo")
