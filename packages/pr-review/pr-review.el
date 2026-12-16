@@ -216,6 +216,17 @@ a `user-error' that names its kind."
      (user-error "%s" (pr-review-bitbucket-error-message
                        id "Bitbucket request" (plist-get (cdr err) :err))))))
 
+(defun pr-review--check-not-fork (workspace repo id facts)
+  "Signal a `user-error' when pull request ID of WORKSPACE/REPO is from a fork.
+FACTS are its facts, see `pr-review-bitbucket-pull-request-facts'."
+  (let ((full-name (concat workspace "/" repo))
+        (source-repository (plist-get facts :source-repository)))
+    ;; These texts end with a period, so they go through "%s".
+    (when (and source-repository (not (string= source-repository full-name)))
+      (user-error "%s" (format "#%s comes from the fork %s. %s"
+                               id source-repository
+                               (format "pr-review reviews only branches of %s." full-name))))))
+
 ;;;###autoload
 (defun pr-review-open (link)
   "Open a new review of the Bitbucket pull request at LINK, or return to one.
@@ -250,14 +261,8 @@ remote-tracking ref of the clone moves."
   (pr-review-git-check-version)
   (pr-review-magit-check-internals)
   (let* ((clone (pr-review-find-clone workspace repo))
-         (facts (pr-review--read-pull-request workspace repo id))
-         (full-name (concat workspace "/" repo))
-         (source-repository (plist-get facts :source-repository)))
-    ;; These texts end with a period, so they go through "%s".
-    (when (and source-repository (not (string= source-repository full-name)))
-      (user-error "%s" (format "#%s comes from the fork %s. %s"
-                               id source-repository
-                               (format "pr-review reviews only branches of %s." full-name))))
+         (facts (pr-review--read-pull-request workspace repo id)))
+    (pr-review--check-not-fork workspace repo id facts)
     ;; Merged and declined pull requests come with a later version.
     (unless (equal (plist-get facts :state) "OPEN")
       (user-error "%s" (format "#%s is %s. pr-review reviews only open pull requests."
@@ -280,6 +285,114 @@ remote-tracking ref of the clone moves."
       (pr-review-magit-show worktree)
       (message "#%s: review opened in %s" id (abbreviate-file-name worktree)))))
 
+;;;; Refresh
+
+(defvar pr-review-after-refresh-functions nil
+  "Functions called after each refresh that did not fail.
+Each is called with the review worktree and the result plist of
+`pr-review-git-refresh' (:report, and :up-to-date or :changed and
+:removed), before the report is shown.  The check of the implementing
+worktree belongs here.")
+
+(defun pr-review--current-worktree ()
+  "Return the review worktree of `default-directory'.
+Signal a `user-error' when it is not in one."
+  (let ((top (ignore-errors
+               (pr-review-git-string default-directory "rev-parse" "--show-toplevel"))))
+    (if (and top (file-exists-p (pr-review-git-state-file top)))
+        top
+      (user-error "Not in a review worktree"))))
+
+(defun pr-review--unsaved-buffers (worktree)
+  "Return the buffers visiting a file of WORKTREE that have unsaved changes."
+  (seq-filter (lambda (buffer)
+                (let ((file (buffer-file-name buffer)))
+                  (and file
+                       (buffer-modified-p buffer)
+                       (file-in-directory-p file worktree))))
+              (buffer-list)))
+
+(defun pr-review--check-state (id facts)
+  "Signal a `user-error' when pull request ID is in no state pr-review knows.
+FACTS are its facts."
+  (let ((state (plist-get facts :state)))
+    (unless (member state '("OPEN" "MERGED" "DECLINED"))
+      (user-error "%s" (format "#%s is %s. pr-review knows only open, merged and declined %s"
+                               id state "pull requests.")))))
+
+(defun pr-review--refresh-or-discard (worktree id facts)
+  "Run the git steps of the refresh of WORKTREE with FACTS, for pull request ID.
+On local edits, ask whether to discard them; on yes, discard and refresh,
+else signal a `user-error' that names the files.  Return the result of
+`pr-review-git-refresh'."
+  (condition-case err
+      (pr-review-git-refresh worktree facts)
+    (pr-review-git-local-edits
+     (let ((files (string-join (plist-get (cdr err) :files) ", ")))
+       (unless (yes-or-no-p (format "#%s: local edits in %s. Discard them and refresh? "
+                                    id files))
+         (user-error "#%s: refresh refused: local edits in %s" id files))
+       (pr-review-git-discard-local-edits worktree)
+       (pr-review-git-refresh worktree facts)))))
+
+(defun pr-review--update-buffers (worktree result)
+  "Revert the unmodified buffers of the files that the refresh changed.
+Kill the unmodified buffers of the files it removed.  WORKTREE is the
+review worktree; RESULT the plist of `pr-review-git-refresh'."
+  (let ((removed (plist-get result :removed)))
+    (dolist (path (plist-get result :changed))
+      (when-let* ((buffer (find-buffer-visiting (expand-file-name path worktree))))
+        (unless (buffer-modified-p buffer)
+          (if (member path removed)
+              (kill-buffer buffer)
+            (with-current-buffer buffer
+              (revert-buffer t t t))))))))
+
+;;;###autoload
+(defun pr-review-refresh ()
+  "Move the review of the current review worktree to the newest version.
+Reviewed hunks stay staged and only new changes are unstaged; changes
+that came from the destination branch after a rebase appear in neither
+list.  A reviewed hunk that the agent changed stays staged, with the new
+edit unstaged.  The pull request is read again from Bitbucket, and a
+changed destination branch is followed.
+
+Refuse while a buffer of the review worktree has unsaved changes.  On
+local edits, offer to discard them.  One message says what changed."
+  (interactive)
+  (let* ((worktree (pr-review--current-worktree))
+         (state (pr-review-git-read-state (pr-review-git-state-file worktree)))
+         (id (plist-get state :id)))
+    (when-let* ((buffers (pr-review--unsaved-buffers worktree)))
+      (user-error "%s" (format "#%s: %s %s unsaved changes. Save or revert %s before a refresh."
+                               id (mapconcat #'buffer-name buffers ", ")
+                               (if (cdr buffers) "have" "has")
+                               (if (cdr buffers) "them" "it"))))
+    (pr-review-git-check-version)
+    (let* ((facts (pr-review--read-pull-request (plist-get state :workspace)
+                                                (plist-get state :repo) id))
+           (_ (progn (pr-review--check-not-fork (plist-get state :workspace)
+                                                (plist-get state :repo) id facts)
+                     (pr-review--check-state id facts)))
+           (result
+            (condition-case err
+                (pr-review--refresh-or-discard worktree id facts)
+              (pr-review-git-error
+               (user-error "%s" (pr-review-bitbucket-error-message
+                                 id (pr-review--git-step-name (plist-get (cdr err) :args))
+                                 (plist-get (cdr err) :err))))))
+           (mismatch (plist-get result :mismatch)))
+      (pr-review--update-buffers worktree result)
+      ;; Ticket 19 offers the restart here.
+      (when mismatch
+        (user-error "%s" (format (concat "#%s: after the refresh the files differ from the "
+                                         "new tip (%s). This is a bug; see %s.")
+                                 id (string-join mismatch ", ") pr-review-git-log-buffer)))
+      (run-hook-with-args 'pr-review-after-refresh-functions worktree result)
+      (let ((default-directory (file-name-as-directory worktree)))
+        (magit-refresh-all))
+      (message "%s" (plist-get result :report)))))
+
 ;;;; Menu
 
 ;;;###autoload (autoload 'pr-review-menu "pr-review" nil t)
@@ -289,7 +402,8 @@ remote-tracking ref of the clone moves."
 suffix to the Notes or the Review group."
   [["Notes"]
    ["Review"
-    ("o" "Open a review" pr-review-open)]])
+    ("o" "Open a review" pr-review-open)
+    ("g" "Refresh" pr-review-refresh)]])
 
 (provide 'pr-review)
 ;;; pr-review.el ends here
