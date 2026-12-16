@@ -20,6 +20,7 @@
 
 ;;; Code:
 
+(require 'transient)
 (require 'pr-review-git)
 (require 'pr-review-bitbucket)
 (require 'pr-review-notes)
@@ -106,6 +107,7 @@ ref of the clone moves."
          (repo (plist-get parsed :repo))
          (id (plist-get parsed :id)))
     (pr-review-git-check-version)
+    (pr-review-magit-check-internals)
     (let* ((clone (pr-review-find-clone workspace repo))
            (facts (pr-review--read-pull-request workspace repo id))
            (full-name (concat workspace "/" repo))
@@ -136,6 +138,17 @@ ref of the clone moves."
                                    (plist-get (cdr err) :err)))))))
         (pr-review-magit-show worktree)
         (message "#%s: review opened in %s" id (abbreviate-file-name worktree))))))
+
+;;;; Menu
+
+;;;###autoload (autoload 'pr-review-menu "pr-review" nil t)
+(transient-define-prefix pr-review-menu ()
+  "Act on the review of the current review worktree.
+`C-c r' opens it in the review status buffer.  Each command adds its
+suffix to the Notes or the Review group."
+  [["Notes"]
+   ["Review"
+    ("o" "Open a review" pr-review-open)]])
 
 (provide 'pr-review)
 ;;; pr-review.el ends here
