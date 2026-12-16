@@ -208,8 +208,7 @@ See `pr-review-bitbucket-pull-request-facts'.  A failed request becomes
 a `user-error' that names its kind."
   (condition-case err
       (pr-review-bitbucket-pull-request-facts
-       (pr-review-bitbucket--api
-        (format "/repositories/%s/%s/pullrequests/%s" workspace repo id)))
+       (pr-review-bitbucket-pull-request workspace repo id))
     (pr-review-bitbucket-error
      (user-error "%s" (pr-review-bitbucket-error-message
                        id "Bitbucket request" (plist-get (cdr err) :err))))))
@@ -291,10 +290,13 @@ remote-tracking ref of the clone moves."
          (id (plist-get parsed :id)))
     (if-let* ((review (pr-review--find-review workspace repo id)))
         (pr-review--open-existing review)
-      (pr-review--open-new link workspace repo id))))
+      (pr-review--open-new workspace repo id))))
 
-(defun pr-review--open-new (link workspace repo id)
-  "Open a new review of pull request ID of WORKSPACE/REPO, read from LINK."
+(defun pr-review--open-new (workspace repo id)
+  "Open a new review of pull request ID of WORKSPACE/REPO.
+The review stores the canonical link of the pull request (see
+`pr-review-bitbucket-link'), whatever path, query or fragment the link
+typed by the user had."
   (pr-review-git-check-version)
   (pr-review-magit-check-internals)
   (let* ((clone (pr-review-find-clone workspace repo))
@@ -302,7 +304,7 @@ remote-tracking ref of the clone moves."
     (pr-review--check-not-fork workspace repo id facts)
     (pr-review--check-state id facts)
     (setq facts (pr-review--fetch-facts workspace repo id facts))
-    (let* ((state (list :link (string-trim link)
+    (let* ((state (list :link (pr-review-bitbucket-link workspace repo id)
                         :workspace workspace :repo repo :id id :clone clone
                         :source (plist-get facts :source)
                         :destination (plist-get facts :destination)
@@ -329,17 +331,22 @@ remote-tracking ref of the clone moves."
   "Functions called after each refresh that did not fail.
 Each is called with the review worktree and the result plist of
 `pr-review-git-refresh' (:report, and :up-to-date or :changed and
-:removed), before the report is shown.  The check of the implementing
-worktree belongs here.")
+:removed), before the report is shown.  A function that returns a
+string adds it as a line under the report, in the same echo-area
+message.  The check of the implementing worktree is here.")
+
+(defun pr-review--current-review ()
+  "Return the review of `default-directory' as (:worktree DIR :git-dir DIR).
+See `pr-review-git-review-worktree'.  Signal a `user-error' outside a
+review worktree."
+  (or (pr-review-git-review-worktree)
+      (user-error "Not in a review worktree")))
 
 (defun pr-review--current-worktree ()
-  "Return the review worktree of `default-directory'.
-Signal a `user-error' when it is not in one."
-  (let ((top (ignore-errors
-               (pr-review-git-string default-directory "rev-parse" "--show-toplevel"))))
-    (if (and top (file-exists-p (pr-review-git-state-file top)))
-        top
-      (user-error "Not in a review worktree"))))
+  "Return the top directory of the review worktree of `default-directory'.
+It is a file name, without a final slash.  Signal a `user-error' when
+`default-directory' is not in a review worktree."
+  (directory-file-name (plist-get (pr-review--current-review) :worktree)))
 
 (defun pr-review--unsaved-buffers (worktree)
   "Return the buffers visiting a file of WORKTREE that have unsaved changes."
@@ -358,25 +365,35 @@ FACTS are its facts."
       (user-error "%s" (format "#%s is %s. pr-review knows only open, merged and declined %s"
                                id state "pull requests.")))))
 
+(defun pr-review--discard-local-edits-or-refuse (worktree id)
+  "Ask whether to discard the local edits of WORKTREE, review of pull request ID.
+On yes, discard them; on no, signal a `user-error' that names the files.
+Nothing is asked when there is no local edit.  Step 0 of the refresh,
+before the pull request is read again.  When refs of the review are gone,
+nothing is checked here: `pr-review--refresh-or-discard' handles that."
+  (unless (pr-review-git-missing-refs worktree)
+    (when-let* ((edits (pr-review-git-local-edits worktree)))
+      (let ((files (string-join edits ", ")))
+        (unless (yes-or-no-p (format "#%s: local edits in %s. Discard them and refresh? "
+                                     id files))
+          (user-error "#%s: refresh refused: local edits in %s" id files))
+        (pr-review-git-discard-local-edits worktree)))))
+
 (defun pr-review--refresh-or-discard (worktree id facts)
   "Run the git steps of the refresh of WORKTREE with FACTS, for pull request ID.
-On local edits, ask whether to discard them; on yes, discard and refresh,
-else signal a `user-error' that names the files.  Return the result of
-`pr-review-git-refresh'.  Missing refs of the review signal
-`pr-review-git-refresh-failed'."
+Local edits are normally asked about before, by
+`pr-review--discard-local-edits-or-refuse'; edits made since are asked
+about here the same way.  Return the result of `pr-review-git-refresh'.
+Missing refs of the review signal `pr-review-git-refresh-failed'."
   (when-let* ((missing (pr-review-git-missing-refs worktree)))
     (signal 'pr-review-git-refresh-failed
             (list :error (format "the refs of the review are gone (%s)"
                                  (string-join missing ", ")))))
-  (condition-case err
+  (condition-case nil
       (pr-review-git-refresh worktree facts)
     (pr-review-git-local-edits
-     (let ((files (string-join (plist-get (cdr err) :files) ", ")))
-       (unless (yes-or-no-p (format "#%s: local edits in %s. Discard them and refresh? "
-                                    id files))
-         (user-error "#%s: refresh refused: local edits in %s" id files))
-       (pr-review-git-discard-local-edits worktree)
-       (pr-review-git-refresh worktree facts)))))
+     (pr-review--discard-local-edits-or-refuse worktree id)
+     (pr-review-git-refresh worktree facts))))
 
 (defun pr-review--update-buffers (worktree result)
   "Revert the unmodified buffers of the files that the refresh changed.
@@ -414,6 +431,8 @@ reviewed hunks, offer a restart.  One message says what changed."
                                (if (cdr buffers) "have" "has")
                                (if (cdr buffers) "them" "it"))))
     (pr-review-git-check-version)
+    ;; Step 0 of the spec: both guards come before Bitbucket is asked.
+    (pr-review--discard-local-edits-or-refuse worktree id)
     (let* ((facts (pr-review--read-pull-request (plist-get state :workspace)
                                                 (plist-get state :repo) id))
            (_ (progn (pr-review--check-not-fork (plist-get state :workspace)
@@ -436,32 +455,27 @@ reviewed hunks, offer a restart.  One message says what changed."
         (setq result (pr-review--offer-restart worktree id facts
                                                (pr-review--mismatch-error mismatch)))
         (pr-review--update-buffers worktree result))
-      (run-hook-with-args 'pr-review-after-refresh-functions worktree result)
-      (let ((default-directory (file-name-as-directory worktree)))
-        (magit-refresh-all))
-      (message "%s" (plist-get result :report)))))
+      (let ((lines nil))
+        (run-hook-wrapped 'pr-review-after-refresh-functions
+                          (lambda (function)
+                            (let ((line (funcall function worktree result)))
+                              (when (stringp line) (push line lines)))
+                            nil))
+        (let ((default-directory (file-name-as-directory worktree)))
+          (magit-refresh-all))
+        ;; One message, so the lines of the hook do not hide the report.
+        (message "%s" (string-join (cons (plist-get result :report) (nreverse lines))
+                                   "\n"))))))
 
 ;;;; Review notes
-
-(defun pr-review--current-review ()
-  "Return the review of `default-directory' as (:worktree DIR :git-dir DIR).
-Signal a `user-error' outside a review worktree."
-  (unless (pr-review-magit-review-worktree-p)
-    (user-error "Not in a review worktree"))
-  (list :worktree (file-name-as-directory (magit-toplevel))
-        :git-dir (file-name-as-directory (magit-gitdir))))
 
 (defun pr-review--reviewed-commit (review)
   "Return the reviewed commit of REVIEW, a plist of `pr-review--current-review'.
 It is `refs/pr-review/<id>/tip'.  Return nil when it cannot be read."
-  (let* ((git-dir (plist-get review :git-dir))
-         (state (pr-review-git-read-state
-                 (expand-file-name pr-review-git-state-file-name git-dir)))
-         (result (pr-review-git-run (plist-get review :worktree) "rev-parse" "--verify"
-                                    (concat (pr-review-git-ref (plist-get state :id) "tip")
-                                            "^{commit}"))))
-    (when (eql 0 (plist-get result :exit))
-      (string-trim (plist-get result :out)))))
+  (pr-review--review-ref review
+                         (pr-review-git-read-state
+                          (pr-review-git-state-file-in (plist-get review :git-dir)))
+                         "tip"))
 
 (defun pr-review--note-source ()
   "Return (ORIGIN . DATA) for a note on point or region in this buffer.
@@ -694,7 +708,7 @@ redraw.  An error or a quit is shown as a message, so the buffer still
 opens; the offer comes again next time."
   (when (bound-and-true-p pr-review-status-mode)
     (condition-case err
-        (pr-review-check-interrupted (magit-toplevel) t)
+        (pr-review-check-interrupted (plist-get (pr-review--current-review) :worktree) t)
       ((error quit) (message "%s" (error-message-string err))))))
 
 ;; Not on `magit-status-mode-hook': the config loads pr-review from that
@@ -716,7 +730,7 @@ has new commits or was merged or declined."
 (defun pr-review-background-check-text (id reviewed result error)
   "Return the echo-area line of the background check, or nil.
 ID is the pull request, REVIEWED the full SHA of the reviewed commit.
-RESULT and ERROR are what `pr-review-bitbucket--api' passes its
+RESULT and ERROR are what `pr-review-bitbucket-pull-request' passes its
 callback: the pull request API object and nil, or nil and an error
 plist.  Nil means there is nothing to say: the pull request is open
 and its source commit is the reviewed commit."
@@ -749,10 +763,8 @@ finished.  Return the process, or nil when nothing was asked."
                      (message "%s" text)))))
     (when reviewed
       (condition-case err
-          (pr-review-bitbucket--api
-           (format "/repositories/%s/%s/pullrequests/%s"
-                   (plist-get state :workspace) (plist-get state :repo) id)
-           report)
+          (pr-review-bitbucket-pull-request (plist-get state :workspace)
+                                            (plist-get state :repo) id report)
         (error (funcall report nil (list :kind 'other :err (error-message-string err)))
                nil)))))
 
@@ -765,7 +777,7 @@ so the buffer still opens."
              (derived-mode-p 'magit-status-mode)
              (bound-and-true-p pr-review-status-mode))
     (condition-case err
-        (pr-review--background-check (magit-toplevel))
+        (pr-review--background-check (plist-get (pr-review--current-review) :worktree))
       (error (message "%s" (error-message-string err))))))
 
 ;; A hook that runs after `magit-status-mode-hook', so pr-review is loaded
@@ -803,13 +815,11 @@ edits of the review worktree."
   "Return the commit of the private ref NAME of REVIEW, or nil.
 REVIEW is a plist of `pr-review--current-review', STATE its
 `pr-review.eld'."
-  (let ((result (pr-review-git-run (plist-get review :worktree) "rev-parse" "--verify"
-                                   (concat (pr-review-git-ref (plist-get state :id) name)
-                                           "^{commit}"))))
-    (when (eql 0 (plist-get result :exit))
-      (string-trim (plist-get result :out)))))
+  (pr-review-git-string-or-nil (plist-get review :worktree) "rev-parse" "--verify"
+                               (concat (pr-review-git-ref (plist-get state :id) name)
+                                       "^{commit}")))
 
-(defun pr-review--batch (review)
+(defun pr-review--unsent-batch (review)
   "Return the batch of the unsent notes of REVIEW, as (:text TEXT :ids IDS).
 REVIEW is a plist of `pr-review--current-review'.  TEXT is the batch
 text of `pr-review-notes-batch-text'; IDS are the note ids in batch
@@ -821,7 +831,7 @@ there is no unsent note."
     (unless notes
       (user-error "No unsent review notes"))
     (let ((state (pr-review-git-read-state
-                  (expand-file-name pr-review-git-state-file-name git-dir))))
+                  (pr-review-git-state-file-in git-dir))))
       (list :text (pr-review-notes-batch-text
                    (list :id (plist-get state :id)
                          :title (plist-get state :title)
@@ -834,7 +844,7 @@ there is no unsent note."
 
 (defun pr-review--copy-batch (review batch)
   "Put the text of BATCH in the kill ring and mark its notes as sent.
-BATCH is a plist of `pr-review--batch' for REVIEW.  The notes get the
+BATCH is a plist of `pr-review--unsent-batch' for REVIEW.  The notes get the
 target `copied'.  Return the batch number."
   (kill-new (plist-get batch :text))
   (let ((number (pr-review-notes-mark-sent (plist-get review :git-dir)
@@ -859,7 +869,7 @@ once.  The next batch holds only notes written or reopened after it."
   (interactive)
   (let ((review (pr-review--current-review)))
     (pr-review-check-interrupted (plist-get review :worktree))
-    (let* ((batch (pr-review--batch review))
+    (let* ((batch (pr-review--unsent-batch review))
            (records (and (pr-review-magit-eca-available-p t)
                          (pr-review--chat-records review)))
            (target (plist-get (pr-review--chat-state review) :target-chat))
@@ -883,11 +893,20 @@ once.  The next batch holds only notes written or reopened after it."
 (defun pr-review-chat-match-p (record key link)
   "Return non-nil when the chat RECORD belongs to the pull request.
 That is when its title contains the Jira KEY of the source branch and
-its text contains the pull request LINK.  A nil KEY never matches."
-  (and key link
-       (string-search key (plist-get record :title))
-       (string-search link (plist-get record :text))
-       t))
+its text contains the pull request LINK.  A nil KEY never matches.
+LINK and the links in the text are compared by their canonical part,
+`https://bitbucket.org/<ws>/<repo>/pull-requests/<id>': a path, a query
+or a fragment after the id does not matter, another id does."
+  (when-let* ((key key)
+              (link link)
+              (parsed (pr-review-bitbucket-parse-link link))
+              (canonical (pr-review-bitbucket-link (plist-get parsed :workspace)
+                                                   (plist-get parsed :repo)
+                                                   (plist-get parsed :id))))
+    (and (string-search key (plist-get record :title))
+         (string-match-p (concat (regexp-quote canonical) "\\(?:[^0-9]\\|\\'\\)")
+                         (plist-get record :text))
+         t)))
 
 (defun pr-review-chat-order (records target key link)
   "Return the chat RECORDS in the order of the chat list.
@@ -929,7 +948,7 @@ LINK.  TEXT reads `title · session · status'; a text that repeats gets
 (defun pr-review--chat-state (review)
   "Return `pr-review.eld' of REVIEW, a plist of `pr-review--current-review'."
   (pr-review-git-read-state
-   (expand-file-name pr-review-git-state-file-name (plist-get review :git-dir))))
+   (pr-review-git-state-file-in (plist-get review :git-dir))))
 
 (defun pr-review--chat-records (review)
   "Return the records of the open ECA chats for REVIEW.
@@ -963,7 +982,7 @@ chosen record, or `copy'."
   "Make the chat of RECORD the target chat of REVIEW.
 Write its id and title as :target-chat and :target-chat-title in
 `pr-review.eld'."
-  (let ((file (expand-file-name pr-review-git-state-file-name (plist-get review :git-dir))))
+  (let ((file (pr-review-git-state-file-in (plist-get review :git-dir))))
     (pr-review-git-write-state
      file (thread-first (copy-sequence (pr-review-git-read-state file))
                         (plist-put :target-chat (plist-get record :id))
@@ -1106,25 +1125,31 @@ non-nil when it has uncommitted changes to tracked files."
                            (and dirty "The implementing worktree has uncommitted changes.")))))
     (and parts (string-join parts " "))))
 
-(defun pr-review-check-implementing-worktree (worktree &rest _)
-  "Tell when the implementing worktree of the review WORKTREE is ahead or dirty.
-Only for an open pull request, and only when exactly one implementing
-worktree matches: the check never asks.  Nothing is fetched.  The text
-of `pr-review-implementing-text' goes to the echo area; it is information
-only.  The rest of the arguments are ignored, so this function can be on
-`pr-review-after-refresh-functions'."
+(defun pr-review-implementing-check-text (worktree &rest _)
+  "Return what to tell about the implementing worktree of the review WORKTREE.
+The text of `pr-review-implementing-text', or nil.  Only for an open
+pull request, and only when exactly one implementing worktree matches:
+the check never asks.  Nothing is fetched.  The rest of the arguments
+are ignored, so this function is on `pr-review-after-refresh-functions',
+which shows the text under the refresh report."
   (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
     (when (equal (plist-get state :state) "OPEN")
       (pcase (pr-review--implementing-candidates worktree)
         (`(,implementing)
          (when-let* ((commit (pr-review--reviewed-commit
                               (list :worktree worktree :git-dir (pr-review-git-dir worktree))))
-                     (found (pr-review-git-implementing-state implementing commit))
-                     (text (pr-review-implementing-text (plist-get found :ahead)
-                                                        (plist-get found :dirty))))
-           (message "%s" text)))))))
+                     (found (pr-review-git-implementing-state implementing commit)))
+           (pr-review-implementing-text (plist-get found :ahead)
+                                        (plist-get found :dirty))))))))
 
-(add-hook 'pr-review-after-refresh-functions #'pr-review-check-implementing-worktree)
+(defun pr-review-check-implementing-worktree (worktree)
+  "Tell when the implementing worktree of the review WORKTREE is ahead or dirty.
+The text of `pr-review-implementing-check-text' goes to the echo area;
+it is information only."
+  (when-let* ((text (pr-review-implementing-check-text worktree)))
+    (message "%s" text)))
+
+(add-hook 'pr-review-after-refresh-functions #'pr-review-implementing-check-text)
 
 (defun pr-review-source-self-insert (n &optional char)
   "Tell where to edit instead of inserting into a read-only review buffer.
@@ -1301,7 +1326,7 @@ never adds the review worktree as a workspace folder."
 (defun pr-review--eca-use-clone (git-dir)
   "Make ECA see the main clone of the review GIT-DIR as this buffer's root."
   (when-let* ((clone (plist-get (pr-review-git-read-state
-                                 (expand-file-name pr-review-git-state-file-name git-dir))
+                                 (pr-review-git-state-file-in git-dir))
                                 :clone)))
     (setq-local pr-review--eca-root clone)
     (setq-local eca-find-root-for-buffer-function #'pr-review-eca-root)))
@@ -1339,7 +1364,7 @@ need nothing."
   "Make ECA see the main clone as root in the review status buffer.
 On `pr-review-status-mode-hook', which runs on every setup of the buffer."
   (when-let* (((bound-and-true-p pr-review-status-mode))
-              (git-dir (magit-gitdir)))
+              (git-dir (plist-get (pr-review-git-review-worktree) :git-dir)))
     (pr-review--eca-use-clone git-dir)))
 
 (add-hook 'pr-review-status-mode-hook #'pr-review--status-eca-root)
@@ -1416,7 +1441,7 @@ finish did not happen."
   (let* ((git-dir (file-name-as-directory (plist-get review :git-dir)))
          (worktree (file-name-as-directory (plist-get review :worktree)))
          (state (pr-review-git-read-state
-                 (expand-file-name pr-review-git-state-file-name git-dir)))
+                 (pr-review-git-state-file-in git-dir)))
          (id (plist-get state :id))
          (missing (not (file-directory-p worktree)))
          (unsent (pr-review-notes-unsent-count git-dir)))
@@ -1437,7 +1462,7 @@ finish did not happen."
            ;; worktree is gone.
            (let ((review (list :git-dir git-dir
                                :worktree (if missing (plist-get state :clone) worktree))))
-             (pr-review--copy-batch review (pr-review--batch review))))
+             (pr-review--copy-batch review (pr-review--unsent-batch review))))
          (condition-case err
              (pr-review-git-finish git-dir)
            (pr-review-git-error
@@ -1504,7 +1529,7 @@ as for the restore, so the finish functions get that directory."
 (defun pr-review--source-note-source (worktree)
   "Return (ORIGIN . DATA) for a note on this source file of WORKTREE.
 With an active region the origin is `source-region', else
-`source-line'.  See `pr-review-notes--source-location'."
+`source-line'.  See those methods of `pr-review-notes-location'."
   (unless (and buffer-file-name (file-in-directory-p buffer-file-name worktree))
     (user-error "Write a note from the review status buffer or a file of the review worktree"))
   (let* ((file (file-relative-name buffer-file-name worktree))
@@ -1541,8 +1566,7 @@ notes are shown on the line at point, ask which."
   "Return the git directory of the review worktree of this source buffer, or nil."
   (or pr-review--source-git-dir
       (setq pr-review--source-git-dir
-            (when-let* ((root (pr-review-git-review-worktree-root default-directory)))
-              (ignore-errors (pr-review-git-dir root))))))
+            (plist-get (pr-review-git-review-worktree) :git-dir))))
 
 (defun pr-review--draw-source-notes ()
   "Show the unsent new-side notes of this source file under their lines.
@@ -1601,7 +1625,7 @@ calls it: a new, edited, deleted, sent or reopened note."
        ((and (bound-and-true-p pr-review-status-mode)
              (derived-mode-p 'magit-status-mode))
         (when (or (not git-dir)
-                  (when-let* ((own (magit-gitdir)))
+                  (when-let* ((own (plist-get (pr-review-git-review-worktree) :git-dir)))
                     (file-equal-p own git-dir)))
           (pr-review-magit-draw-notes)))))))
 

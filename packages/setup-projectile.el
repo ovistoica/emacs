@@ -126,6 +126,8 @@ worktrees of pr-review, `<repo>-worktrees/review-<id>': they come and
 go with each review, so they stay out of `projectile-known-projects'.
 Projectile still works inside them."
   (or (string-search ".gitlibs" file-name)
+      ;; Mirrors `pr-review-git-worktree-directory'; kept as a regexp so
+      ;; this check works without loading pr-review.  Change both together.
       (string-match-p "[^/]-worktrees/review-[0-9]+/?\\'" file-name)))
 
 (provide 'setup-projectile)

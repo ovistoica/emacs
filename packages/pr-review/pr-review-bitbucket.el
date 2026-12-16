@@ -29,6 +29,12 @@ number, or nil when TEXT is not such a link."
             :repo (match-string 2 text)
             :id (string-to-number (match-string 3 text))))))
 
+(defun pr-review-bitbucket-link (workspace repo id)
+  "Return the canonical link of pull request ID of WORKSPACE/REPO.
+It is `https://bitbucket.org/<ws>/<repo>/pull-requests/<id>', with no
+path, query or fragment after the id."
+  (format "https://bitbucket.org/%s/%s/pull-requests/%s" workspace repo id))
+
 (defun pr-review-bitbucket-origin-names-p (url workspace repo)
   "Return non-nil when the remote URL names WORKSPACE/REPO.
 URL may be in SSH form (`git@host:ws/repo.git', `ssh://git@host/ws/repo')
@@ -245,6 +251,20 @@ error output go to `*pr-review-log*'."
       (when (cadr outcome)
         (signal 'pr-review-bitbucket-error (cadr outcome)))
       (car outcome))))
+
+;;;; Pull request
+
+(defun pr-review-bitbucket-pull-request (workspace repo id &optional callback)
+  "Read pull request ID of WORKSPACE/REPO from the Bitbucket API.
+Return its API object, the JSON of
+`/repositories/<ws>/<repo>/pullrequests/<id>'; see
+`pr-review-bitbucket-pull-request-facts' for its facts.  With CALLBACK,
+run asynchronously and return the process.  Errors and CALLBACK are as
+in `pr-review-bitbucket--api'."
+  (let ((path (format "/repositories/%s/%s/pullrequests/%s" workspace repo id)))
+    (if callback
+        (pr-review-bitbucket--api path callback)
+      (pr-review-bitbucket--api path))))
 
 ;;;; Full SHA
 

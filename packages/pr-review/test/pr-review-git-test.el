@@ -381,6 +381,15 @@ and the state file of FIXTURE's review WORKTREE."
                 :to-equal "#1 refreshed: 1 new commit; 3 files changed")
         (expect (plist-get (plist-get state :last-refresh) :time) :to-be-truthy))))
 
+  (it "logs its git calls, the patch ids of the counts included"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'commit-on-top)
+      (when (get-buffer pr-review-git-log-buffer)
+        (kill-buffer pr-review-git-log-buffer))
+      (pr-review-git-refresh worktree (pr-review-git-test--facts fixture))
+      (expect (with-current-buffer pr-review-git-log-buffer (buffer-string))
+              :to-match "^\\$ git patch-id --stable\n\\[exit 0\\]")))
+
   (it "gives the same result after a squash, an amend and a force-push"
     (pr-review-fixture-with-environment
       (pr-review-fixture-agent-push fixture 'squash-amend)
@@ -1092,6 +1101,32 @@ That is the reviewed hunks (`git diff --cached'), the hunks to review
         (let ((review (car (pr-review-git-reviews clone))))
           (expect (plist-get review :missing) :to-equal t)
           (expect (plist-get review :worktree) :to-equal worktree))))))
+
+(describe "pr-review-git-review-worktree"
+  :var (fixture)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "finds the top directory and git directory from inside a review worktree"
+    (pr-review-fixture-with-environment
+      (let* ((worktree (file-name-as-directory (pr-review-fixture-open-reviewed fixture)))
+             (inside (expand-file-name "sub/dir/" worktree)))
+        (make-directory inside t)
+        (expect (pr-review-git-review-worktree inside)
+                :to-equal (list :worktree worktree
+                                :git-dir (pr-review-git-dir worktree)))
+        (expect (pr-review-git-review-worktree-root inside) :to-equal worktree))))
+
+  (it "returns nil in the main clone and in a worktree that is not a review"
+    (pr-review-fixture-with-environment
+      (let ((clone (plist-get fixture :clone))
+            (other (expand-file-name "other-worktree" (plist-get fixture :root))))
+        (pr-review-fixture-git clone "worktree" "add" "-q" "--detach" other)
+        (expect (pr-review-git-review-worktree clone) :to-be nil)
+        (expect (pr-review-git-review-worktree other) :to-be nil)))))
 
 (provide 'pr-review-git-test)
 ;;; pr-review-git-test.el ends here

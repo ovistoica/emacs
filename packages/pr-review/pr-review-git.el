@@ -46,17 +46,16 @@ output."
 
 ;;;; Running git
 
-(defun pr-review-git-run (directory &rest args)
-  "Run git with ARGS in DIRECTORY and return (:exit N :out STRING :err STRING).
-ARGS are flattened, so lists of arguments may be passed.  The command line
-and the error output go to the log."
+(defun pr-review-git--call (directory in-file args)
+  "Run git with ARGS in DIRECTORY, reading IN-FILE (or nothing) as its input.
+Return (:exit N :out STRING :err STRING) and log the call."
   (let* ((args (flatten-tree args))
          (default-directory (file-name-as-directory directory))
          (err-file (make-temp-file "pr-review-git-err-"))
          (process-environment (cons "GIT_TERMINAL_PROMPT=0" process-environment)))
     (unwind-protect
         (with-temp-buffer
-          (let* ((exit (apply #'process-file "git" nil (list t err-file) nil args))
+          (let* ((exit (apply #'process-file "git" in-file (list t err-file) nil args))
                  (err (with-temp-buffer
                         (insert-file-contents err-file)
                         (buffer-string))))
@@ -64,21 +63,50 @@ and the error output go to the log."
             (list :exit exit :out (buffer-string) :err err)))
       (delete-file err-file))))
 
+(defun pr-review-git-run (directory &rest args)
+  "Run git with ARGS in DIRECTORY and return (:exit N :out STRING :err STRING).
+ARGS are flattened, so lists of arguments may be passed.  The command line
+and the error output go to the log."
+  (pr-review-git--call directory nil args))
+
+(defun pr-review-git-run-with-input (directory input &rest args)
+  "Run git with ARGS in DIRECTORY with the string INPUT as its standard input.
+Return and log as `pr-review-git-run' does.  INPUT is written as is, with
+no coding conversion."
+  (let ((in-file (make-temp-file "pr-review-git-in-")))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'no-conversion))
+            (write-region input nil in-file nil 'silent))
+          (pr-review-git--call directory in-file args))
+      (delete-file in-file))))
+
 (defun pr-review-git-string (directory &rest args)
   "Run git with ARGS in DIRECTORY and return its output, trimmed.
 Signal `pr-review-git-error' when git fails.  Its data is the plist
 \(:args ARGS :exit N :err STDERR)."
   (let ((result (apply #'pr-review-git-run directory args)))
-    (unless (eql (plist-get result :exit) 0)
+    (unless (pr-review-git-result-ok-p result)
       (signal 'pr-review-git-error
               (list :args (flatten-tree args)
                     :exit (plist-get result :exit)
                     :err (plist-get result :err))))
     (string-trim (plist-get result :out))))
 
+(defun pr-review-git-result-ok-p (result)
+  "Return non-nil when RESULT, a plist of `pr-review-git-run', exited with 0."
+  (eql 0 (plist-get result :exit)))
+
 (defun pr-review-git-success-p (directory &rest args)
   "Run git with ARGS in DIRECTORY and return non-nil when it exits with 0."
-  (eql 0 (plist-get (apply #'pr-review-git-run directory args) :exit)))
+  (pr-review-git-result-ok-p (apply #'pr-review-git-run directory args)))
+
+(defun pr-review-git-string-or-nil (directory &rest args)
+  "Run git with ARGS in DIRECTORY and return its output, trimmed, or nil.
+Nil when git fails; the failure is in the log."
+  (let ((result (apply #'pr-review-git-run directory args)))
+    (when (pr-review-git-result-ok-p result)
+      (string-trim (plist-get result :out)))))
 
 ;;;; Version
 
@@ -127,9 +155,46 @@ Signal `pr-review-git-error' when git fails.  Its data is the plist
   (file-name-as-directory
    (pr-review-git-string worktree "rev-parse" "--absolute-git-dir")))
 
+(defun pr-review-git-state-file-in (git-dir)
+  "Return the name of the state file in the git directory GIT-DIR.
+GIT-DIR is the git directory of a review worktree, its admin directory
+`<clone>/.git/worktrees/<name>/'."
+  (expand-file-name pr-review-git-state-file-name git-dir))
+
 (defun pr-review-git-state-file (worktree)
   "Return the name of the state file of the review worktree WORKTREE."
-  (expand-file-name pr-review-git-state-file-name (pr-review-git-dir worktree)))
+  (pr-review-git-state-file-in (pr-review-git-dir worktree)))
+
+;;;; Which review worktree is this
+
+(defun pr-review-git--dot-git-dir (directory)
+  "Return the git directory that the `.git' file of DIRECTORY names, or nil.
+A linked worktree has a `.git' file `gitdir: <path>'; a relative path is
+taken from DIRECTORY, as git does.  Nil when `.git' is no such file."
+  (let ((file (expand-file-name ".git" directory)))
+    (when (and (file-regular-p file) (file-readable-p file))
+      (let ((text (with-temp-buffer
+                    (insert-file-contents file nil 0 4096)
+                    (buffer-string))))
+        (when (string-match "\\`gitdir: *\\([^\n]+\\)" text)
+          (file-name-as-directory
+           (expand-file-name (string-trim (match-string 1 text)) directory)))))))
+
+(defun pr-review-git-review-worktree (&optional directory)
+  "Return the review worktree that DIRECTORY is in, or nil.
+DIRECTORY defaults to `default-directory'.  The value is the plist
+\(:worktree TOP :git-dir GIT-DIR), both directory names: TOP is the top
+directory of the worktree, GIT-DIR its git directory, which holds
+`pr-review.eld' in a review worktree.  It reads files only and runs no
+git, so it is cheap enough for `find-file-hook' and needs no Magit.
+Remote directories give nil."
+  (let ((directory (or directory default-directory)))
+    (unless (file-remote-p directory)
+      (when-let* ((root (locate-dominating-file directory ".git"))
+                  (git-dir (pr-review-git--dot-git-dir root))
+                  ((file-exists-p (pr-review-git-state-file-in git-dir))))
+        (list :worktree (file-name-as-directory (expand-file-name root))
+              :git-dir git-dir)))))
 
 ;;;; Clones
 
@@ -139,9 +204,7 @@ Signal `pr-review-git-error' when git fails.  Its data is the plist
 
 (defun pr-review-git-origin-url (clone)
   "Return `remote.origin.url' of CLONE, or nil."
-  (let ((result (pr-review-git-run clone "config" "--get" "remote.origin.url")))
-    (when (eql 0 (plist-get result :exit))
-      (string-trim (plist-get result :out)))))
+  (pr-review-git-string-or-nil clone "config" "--get" "remote.origin.url"))
 
 (defun pr-review-git-fetch-time (clone)
   "Return the time CLONE last fetched (its `FETCH_HEAD'), or nil."
@@ -172,12 +235,12 @@ directory."
             (mapcar
              (lambda (git-dir)
                (let ((git-dir (file-name-as-directory git-dir)))
-                 (when (file-exists-p (expand-file-name pr-review-git-state-file-name git-dir))
+                 (when (file-exists-p (pr-review-git-state-file-in git-dir))
                    (let ((worktree (pr-review-git--admin-worktree git-dir)))
                      (unless (and worktree (file-directory-p worktree))
                        (setq worktree (or (pr-review-git-repair-moved clone git-dir) worktree)))
                      (list :state (pr-review-git-read-state
-                                   (expand-file-name pr-review-git-state-file-name git-dir))
+                                   (pr-review-git-state-file-in git-dir))
                            :git-dir git-dir
                            :worktree worktree
                            :missing (not (and worktree (file-directory-p worktree))))))))
@@ -277,10 +340,9 @@ ref of the review moved; after it, the worktree and its refs are removed."
                                (or fetch-destination destination))
           (setq tip (pr-review-git-string clone "rev-parse" "--verify"
                                           (concat new-tip "^{commit}")))
-          (let ((merge-base (pr-review-git-run clone "merge-base" new-dest tip)))
-            (unless (eql 0 (plist-get merge-base :exit))
-              (user-error "#%s: %s shares no history with the pull request" id destination))
-            (setq base (string-trim (plist-get merge-base :out))))
+          (setq base (or (pr-review-git-string-or-nil clone "merge-base" new-dest tip)
+                         (user-error "#%s: %s shares no history with the pull request"
+                                     id destination)))
           (setq worktree-added t)
           (pr-review-git-string clone "worktree" "add" "--quiet" "--detach" worktree tip)
           (pr-review-git-string clone "worktree" "lock" "--reason"
@@ -455,27 +517,24 @@ A type conflict makes the tree merge list a made-up `PATH~SIDE' too."
   "Return the patch ids of the commits of RANGE in DIRECTORY, one per commit.
 Merges are left out.  Renames are detected, so a rebased commit that
 renames a file the destination branch changed keeps its patch id."
-  (let ((patches (make-temp-file "pr-review-patches-")))
-    (unwind-protect
-        (let ((result (pr-review-git-run directory "log" "-p" "-M" "--no-merges"
-                                         "--no-color" "--format=commit %H" range)))
-          (unless (eql 0 (plist-get result :exit))
-            (signal 'pr-review-git-error (list :args (list "log" range)
-                                               :exit (plist-get result :exit)
-                                               :err (plist-get result :err))))
-          ;; `patch-id' hashes the similarity of a rename, which the
-          ;; destination branch changes when it changed the renamed file.
-          (let ((coding-system-for-write 'no-conversion))
-            (write-region (replace-regexp-in-string
-                           "^\\(?:dis\\)?similarity index [0-9]+%\n" ""
-                           (plist-get result :out) t t)
-                          nil patches nil 'silent))
-          (with-temp-buffer
-            (let ((default-directory (file-name-as-directory directory)))
-              (process-file "git" patches t nil "patch-id" "--stable"))
-            (mapcar (lambda (line) (car (split-string line " ")))
-                    (split-string (buffer-string) "\n" t))))
-      (delete-file patches))))
+  (let ((check (lambda (result args)
+                 (unless (pr-review-git-result-ok-p result)
+                   (signal 'pr-review-git-error (list :args args
+                                                      :exit (plist-get result :exit)
+                                                      :err (plist-get result :err))))
+                 (plist-get result :out))))
+    (let* ((log (funcall check (pr-review-git-run directory "log" "-p" "-M" "--no-merges"
+                                                  "--no-color" "--format=commit %H" range)
+                         (list "log" range)))
+           ;; `patch-id' hashes the similarity of a rename, which the
+           ;; destination branch changes when it changed the renamed file.
+           (patches (replace-regexp-in-string "^\\(?:dis\\)?similarity index [0-9]+%\n" ""
+                                              log t t))
+           (ids (funcall check (pr-review-git-run-with-input directory patches
+                                                             "patch-id" "--stable")
+                         '("patch-id" "--stable"))))
+      (mapcar (lambda (line) (car (split-string line " ")))
+              (split-string ids "\n" t)))))
 
 (defun pr-review-git--counts (directory t1 b1 t2 b2)
   "Return (:commits N :files M) of a refresh from T1, B1 to T2, B2, in DIRECTORY.
@@ -570,12 +629,10 @@ them changes a file, an index entry or a ref of the review."
                                (or (plist-get facts :fetch-destination) destination2))
           (let* ((t2 (pr-review-git--commit clone id "new-tip"))
                  (dest2 (pr-review-git--commit clone id "new-dest"))
-                 (b2 (let ((result (pr-review-git-run clone "merge-base" dest2 t2)))
-                       (unless (eql 0 (plist-get result :exit))
+                 (b2 (or (pr-review-git-string-or-nil clone "merge-base" dest2 t2)
                          (signal 'pr-review-git-refresh-failed
                                  (list :error (format "%s shares no history with the pull request"
-                                                      destination2))))
-                       (string-trim (plist-get result :out)))))
+                                                      destination2))))))
             (if (and (equal t1 t2) (equal b1 b2))
                 (let ((report (pr-review-git-refresh-report
                                (list :id id :up-to-date t
@@ -812,11 +869,9 @@ no history with the pull request, a `user-error'.  Return (:report TEXT
                                (or (plist-get facts :fetch-destination) destination))
           (let* ((t2 (pr-review-git--commit clone id "new-tip"))
                  (dest2 (pr-review-git--commit clone id "new-dest"))
-                 (b2 (let ((result (pr-review-git-run clone "merge-base" dest2 t2)))
-                       (unless (eql 0 (plist-get result :exit))
+                 (b2 (or (pr-review-git-string-or-nil clone "merge-base" dest2 t2)
                          (user-error "#%s: %s shares no history with the pull request"
-                                     id destination))
-                       (string-trim (plist-get result :out))))
+                                     id destination)))
                  (inhibit-quit t)
                  (moved (pr-review-git--move-files worktree t2))
                  (report (format "#%s restarted: all hunks are unstaged; review notes are kept"
@@ -842,21 +897,8 @@ no history with the pull request, a `user-error'.  Return (:report TEXT
 
 (defun pr-review-git-review-worktree-root (directory)
   "Return the top directory of the review worktree that DIRECTORY is in, or nil.
-It reads files only and runs no git, so it is cheap enough for
-`find-file-hook': the `.git' file of a linked worktree names its git
-directory, and that directory holds `pr-review.eld' in a review
-worktree.  Remote directories give nil."
-  (unless (file-remote-p directory)
-    (when-let* ((root (locate-dominating-file directory ".git"))
-                (dot-git (expand-file-name ".git" root))
-                ((file-regular-p dot-git))
-                (text (with-temp-buffer
-                        (insert-file-contents dot-git)
-                        (buffer-string)))
-                (git-dir (and (string-match "\\`gitdir: *\\(.+\\)$" text)
-                              (expand-file-name (match-string 1 text) root)))
-                ((file-exists-p (expand-file-name pr-review-git-state-file-name git-dir))))
-      (file-name-as-directory (expand-file-name root)))))
+See `pr-review-git-review-worktree'; it runs no git."
+  (plist-get (pr-review-git-review-worktree directory) :worktree))
 
 (defun pr-review-git-jira-key (branch)
   "Return the Jira key that BRANCH starts with, such as `CHM-513', or nil."
@@ -919,7 +961,7 @@ Nothing happens on Bitbucket.  A failing git call signals
 `pr-review-git-error'."
   (let* ((git-dir (file-name-as-directory git-dir))
          (state (pr-review-git-read-state
-                 (expand-file-name pr-review-git-state-file-name git-dir)))
+                 (pr-review-git-state-file-in git-dir)))
          (clone (plist-get state :clone))
          (id (plist-get state :id))
          (worktree (pr-review-git--admin-worktree git-dir)))
@@ -987,16 +1029,9 @@ file that the pull request does not change counts as `modified'."
   "Return non-nil when the `.git' file of DIRECTORY points at GIT-DIR.
 GIT-DIR is the admin directory of a worktree.  A relative path in the
 `.git' file is taken from DIRECTORY, as git does."
-  (let ((file (expand-file-name ".git" directory)))
-    (when (and (file-regular-p file) (file-readable-p file))
-      (let ((text (with-temp-buffer
-                    (insert-file-contents file nil 0 4096)
-                    (buffer-string))))
-        (when (string-match "\\`gitdir: \\([^\n]+\\)" text)
-          (equal (file-truename (file-name-as-directory
-                                 (expand-file-name (string-trim (match-string 1 text))
-                                                   directory)))
-                 (file-truename (file-name-as-directory git-dir))))))))
+  (when-let* ((named (pr-review-git--dot-git-dir directory)))
+    (equal (file-truename named)
+           (file-truename (file-name-as-directory git-dir)))))
 
 (defun pr-review-git--subdirectories (directory)
   "Return the directories inside DIRECTORY, or nil when it cannot be read."
@@ -1043,7 +1078,7 @@ lost that, where the open step puts it.  A gone reviewed commit is a
 `pr-review-git-error' and removes the directory again."
   (let* ((git-dir (file-name-as-directory git-dir))
          (state (pr-review-git-read-state
-                 (expand-file-name pr-review-git-state-file-name git-dir)))
+                 (pr-review-git-state-file-in git-dir)))
          (clone (plist-get state :clone))
          (id (plist-get state :id))
          (worktree (file-name-as-directory

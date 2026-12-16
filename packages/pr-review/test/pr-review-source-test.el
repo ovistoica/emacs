@@ -405,7 +405,7 @@ the directory of the new worktree."
                           (pr-review-source-test--messages))
               :to-equal nil)))
 
-  (it "runs after a refresh"
+  (it "runs after a refresh, on a second line of the report's message"
     (pr-review-fixture-with-environment
       (let ((worktree (pr-review-fixture-open-reviewed fixture)))
         (setq implementing (pr-review-source-test--add-implementing fixture))
@@ -414,9 +414,15 @@ the directory of the new worktree."
                 :and-return-value (pr-review-fixture-pull-request fixture))
         (let ((default-directory worktree))
           (pr-review-refresh))
-        (expect (pr-review-source-test--messages)
-                :to-contain (concat "The implementing worktree is 1 commit ahead of "
-                                    "Bitbucket. This review shows Bitbucket."))))))
+        (expect (car (last (pr-review-source-test--messages)))
+                :to-equal (concat "#1 is up to date\n"
+                                  "The implementing worktree is 1 commit ahead of "
+                                  "Bitbucket. This review shows Bitbucket."))
+        (expect (plist-get (plist-get (pr-review-git-read-state
+                                       (pr-review-git-state-file worktree))
+                                      :last-refresh)
+                           :report)
+                :to-equal "#1 is up to date")))))
 
 (provide 'pr-review-source-test)
 ;;; pr-review-source-test.el ends here

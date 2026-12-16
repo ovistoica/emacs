@@ -91,11 +91,13 @@ See `pr-review-magit-internal-ok-p'."
 
 (defun pr-review-magit-review-worktree-p (&optional directory)
   "Return non-nil when DIRECTORY is in a review worktree.
-DIRECTORY defaults to `default-directory'.  A review worktree is a
-worktree whose git directory holds `pr-review.eld'."
-  (let ((default-directory (or directory default-directory)))
-    (when-let* ((gitdir (magit-gitdir)))
-      (file-exists-p (expand-file-name pr-review-git-state-file-name gitdir)))))
+DIRECTORY defaults to `default-directory'.  See
+`pr-review-git-review-worktree'."
+  (and (pr-review-git-review-worktree directory) t))
+
+(defun pr-review-magit--git-dir ()
+  "Return the git directory of the review worktree of this buffer, or nil."
+  (plist-get (pr-review-git-review-worktree) :git-dir))
 
 ;;;; Header
 
@@ -154,10 +156,8 @@ declined, then one `Submodule:' line per changed submodule."
 
 (defun pr-review-magit--state ()
   "Return the plist of `pr-review.eld' of the current review worktree, or nil."
-  (when-let* ((gitdir (magit-gitdir))
-              (file (expand-file-name pr-review-git-state-file-name gitdir))
-              ((file-exists-p file)))
-    (pr-review-git-read-state file)))
+  (when-let* ((review (pr-review-git-review-worktree)))
+    (pr-review-git-read-state (pr-review-git-state-file-in (plist-get review :git-dir)))))
 
 (defun pr-review-magit--changed-submodules (base tip)
   "Return the submodules that change from BASE to TIP, as (PATH OLD NEW).
@@ -619,7 +619,8 @@ See `pr-review-notes-location'."
 
 (defun pr-review-magit--hunk-data (hunk)
   "Return the note data of the stock HUNK, and of the region in it.
-See `pr-review-notes--stock-location'."
+Its keys are those of the `stock-hunk' and `stock-region' methods of
+`pr-review-notes-location'."
   (let* ((data (pr-review-magit--file-data (oref hunk parent)))
          (file (plist-get data :file))
          (old-file (or (plist-get data :old-file) file))
@@ -695,7 +696,7 @@ Its value is the id of the note.")
 Each note is a collapsed child: its place and the first line of its
 instruction; the body holds the full instruction and the code.  Insert
 nothing when the review has no unsent note."
-  (when-let* ((notes (pr-review-notes-unsent (pr-review-notes-read (magit-gitdir)))))
+  (when-let* ((notes (pr-review-notes-unsent (pr-review-notes-read (pr-review-magit--git-dir)))))
     (magit-insert-section (pr-review-notes)
       (magit-insert-heading
         (propertize (format "Review notes (%d)" (length notes))
@@ -747,7 +748,8 @@ One child per batch, newest first, headed `Batch N · HH:MM · <target>';
 the newest batch starts open, the older ones collapsed.  Inside, the
 notes are in batch order, each with its number.  Insert nothing while no
 batch was sent."
-  (when-let* ((batches (pr-review-notes-sent-batches (pr-review-notes-read (magit-gitdir)))))
+  (when-let* ((batches (pr-review-notes-sent-batches
+                        (pr-review-notes-read (pr-review-magit--git-dir)))))
     (magit-insert-section (pr-review-sent-notes)
       (magit-insert-heading
         (propertize (format "Sent notes (%d)"
@@ -828,7 +830,7 @@ remove what was shown.  Only files that a note names are looked at."
   (pr-review-notes-clear-overlays)
   (when-let* ((_ pr-review-show-notes-under-code)
               (_ magit-root-section)
-              (gitdir (magit-gitdir))
+              (gitdir (pr-review-magit--git-dir))
               (notes (seq-filter (lambda (note) (plist-get note :lines))
                                  (pr-review-notes-unsent (pr-review-notes-read gitdir)))))
     (let ((files (delq nil (mapcan (lambda (note)
