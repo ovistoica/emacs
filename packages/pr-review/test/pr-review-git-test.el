@@ -171,5 +171,43 @@
                                                           "--porcelain"))))
               :to-equal 1))))
 
+(describe "pr-review-git-reviews"
+  :var (fixture clone worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (plist-get fixture :clone)
+          worktree (pr-review-git-worktree-directory clone 1)))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "lists the review worktrees of a clone, skipping other worktrees"
+    (pr-review-fixture-with-environment
+      (let ((state (pr-review-git-test--state fixture)))
+        (pr-review-git-open state)
+        (pr-review-fixture-git clone "worktree" "add" "-q" "--detach"
+                               (expand-file-name "plain" (plist-get fixture :root)))
+        (expect (pr-review-git-reviews clone)
+                :to-equal
+                (list (list :state state
+                            :git-dir (pr-review-git-dir worktree)
+                            :worktree (file-name-as-directory worktree)
+                            :missing nil))))))
+
+  (it "marks a review whose worktree directory is gone"
+    (pr-review-fixture-with-environment
+      (let ((git-dir (progn (pr-review-git-open (pr-review-git-test--state fixture))
+                            (pr-review-git-dir worktree))))
+        (delete-directory worktree t)
+        (expect (mapcar (lambda (review) (plist-get review :missing))
+                        (pr-review-git-reviews clone))
+                :to-equal '(t))
+        (expect (plist-get (car (pr-review-git-reviews clone)) :git-dir)
+                :to-equal git-dir))))
+
+  (it "lists nothing for a clone without reviews or without a git directory"
+    (expect (pr-review-git-reviews clone) :to-equal nil)
+    (expect (pr-review-git-reviews (plist-get fixture :root)) :to-equal nil)))
+
 (provide 'pr-review-git-test)
 ;;; pr-review-git-test.el ends here
