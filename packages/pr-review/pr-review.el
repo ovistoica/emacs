@@ -806,6 +806,7 @@ agent's commits and uncommitted edits there.  A line that was removed
 there maps to the nearest line.  It only visits."
   (interactive)
   (let* ((worktree (file-name-as-directory (pr-review--current-worktree)))
+         (_ (pr-review-check-interrupted worktree))
          (place (pr-review--implementing-place worktree))
          (file (car place))
          (implementing (pr-review--implementing-worktree worktree))

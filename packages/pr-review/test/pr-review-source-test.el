@@ -315,6 +315,16 @@ the directory of the new worktree."
       (expect (call-interactively #'pr-review-visit-implementing-file)
               :to-throw 'user-error '("No implementing worktree for feature/the-pr"))))
 
+  (it "first offers to complete or undo an interrupted refresh"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-status-fixture-open fixture))
+      (spy-on 'pr-review-check-interrupted)
+      (pr-review-source-test--visit worktree "edited.txt")
+      (expect (call-interactively #'pr-review-visit-implementing-file)
+              :to-throw 'user-error '("No implementing worktree for feature/the-pr"))
+      (expect 'pr-review-check-interrupted :to-have-been-called-with
+              (file-name-as-directory worktree))))
+
   (it "asks which worktree when several match the Jira key"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-status-fixture-open fixture))
