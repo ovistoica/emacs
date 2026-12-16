@@ -769,11 +769,22 @@ each time a status buffer is set up, by any command."
 FILE is the new path of the file.  LINE is the line at point in the file
 of the review worktree, which equals the reviewed commit, or nil on a
 file section.  A reviewed hunk counts in the index, so its line is
-mapped to the worktree.  Return nil elsewhere."
+mapped to the worktree.  On a difftastic chunk LINE is the first
+new-side row of the chunk, or nil when the chunk has only removed rows.
+Return nil elsewhere."
   (let ((section (magit-current-section)))
     (when (and (magit-hunk-section-p section) (not (oref section to-range)))
       (setq section (oref section parent)))
     (cond
+     ((pr-review-magit--difftastic-chunk-p section)
+      (let* ((file-section (oref section parent))
+             (file (oref file-section value))
+             (new (cdr (magit-difftastic--chunk-displayed-lines section)))
+             (line (and new (apply #'min new))))
+        (cons file
+              (if (and line (eq (magit-diff-type file-section) 'staged))
+                  (magit-with-toplevel (magit-diff-visit--offset line file))
+                line))))
      ((magit-file-section-p section)
       (cons (oref section value) nil))
      ((magit-hunk-section-p section)

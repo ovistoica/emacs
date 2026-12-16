@@ -728,6 +728,19 @@ Return its chunk sections."
                                   :old-file "renamed-old.txt" :status renamed
                                   :lines nil :code nil))))
 
+  (it "gives C-c r i the file and first new line of a difftastic chunk, to review or reviewed"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto
+       (cadr (pr-review-magit-test-difftastic 'unstaged "edited.txt")))
+      (expect (pr-review-magit-file-at-point) :to-equal '("edited.txt" . 27))
+      (pr-review-status-fixture-press "s")
+      (pr-review-status-fixture-goto (car (pr-review-magit-test-chunks 'staged "edited.txt")))
+      (expect (pr-review-magit-file-at-point) :to-equal '("edited.txt" . 27))
+      (pr-review-status-fixture-goto
+       (pr-review-status-fixture-file-section 'unstaged "renamed-new.txt"))
+      (expect (pr-review-magit-file-at-point) :to-equal '("renamed-new.txt"))))
+
   ;; Pending until the upstream fixes land, one per bug of
   ;; .scratch/magit-difftastic-fixes/.  Turn `xit' into `it' as each lands.
 
