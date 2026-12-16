@@ -136,7 +136,9 @@ and :destination (branch names) and :id."
 (defun pr-review-fixture-pull-request (fixture &rest fields)
   "Return the API object of FIXTURE's pull request, as `bkt' would.
 FIELDS is a plist that replaces :state, :full-name (of the source
-repository), :source and :destination."
+repository), :source and :destination.  The source hash is always the
+first 12 characters of the fixture's source tip; the destination hash is
+a dummy.  The open step uses neither."
   (let ((source (or (plist-get fields :source) (plist-get fixture :source)))
         (destination (or (plist-get fields :destination) (plist-get fixture :destination)))
         (full-name (or (plist-get fields :full-name) "fixture/repo")))
@@ -147,7 +149,8 @@ repository), :source and :destination."
       (author (display_name . "Agent"))
       (source (branch (name . ,source))
               (commit (hash . ,(substring (pr-review-fixture-git
-                                           (plist-get fixture :agent) "rev-parse" source)
+                                           (plist-get fixture :agent) "rev-parse"
+                                           (plist-get fixture :source))
                                           0 12)))
               (repository (full_name . ,full-name)))
       (destination (branch (name . ,destination))

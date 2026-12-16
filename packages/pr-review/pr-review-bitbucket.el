@@ -10,6 +10,7 @@
 
 (require 'seq)
 (require 'subr-x)
+(require 'pr-review-git)
 
 (defun pr-review-bitbucket-parse-link (text)
   "Parse TEXT as the link of a Bitbucket pull request.
@@ -19,10 +20,10 @@ ignored.  Return the plist (:workspace WS :repo REPO :id ID), with ID a
 number, or nil when TEXT is not such a link."
   (let ((text (string-trim text)))
     (when (string-match (rx bos "https://bitbucket.org/"
-                            (group (+ (not (any "/?#" space)))) "/"
-                            (group (+ (not (any "/?#" space))))
+                            (group (+ (not (in "/?#" space)))) "/"
+                            (group (+ (not (in "/?#" space))))
                             "/pull-requests/" (group (+ digit))
-                            (or eos (and (any "/?#") (* nonl))))
+                            (or eos (and (in "/?#") (* nonl))))
                         text)
       (list :workspace (match-string 1 text)
             :repo (match-string 2 text)
@@ -36,7 +37,7 @@ checked.  The comparison ignores case."
   (and (stringp url)
        (let ((case-fold-search t))
          (string-match-p (rx-to-string
-                          `(seq (any ":/") ,workspace "/" ,repo
+                          `(seq (in ":/") ,workspace "/" ,repo
                                 (? ".git") (? "/") eos))
                          (string-trim url)))))
 
@@ -131,6 +132,119 @@ with :title, :author, :description, :state, :source and :destination
           :source-hash (funcall get 'source 'commit 'hash)
           :destination-hash (funcall get 'destination 'commit 'hash)
           :source-repository (funcall get 'source 'repository 'full_name))))
+
+;;;; bkt
+
+(defcustom pr-review-bitbucket-program "bkt"
+  "The `bkt' program that reads the Bitbucket API."
+  :type 'string
+  :group 'pr-review)
+
+(defcustom pr-review-bitbucket-timeout 15
+  "Seconds after which a `bkt' call is stopped and counts as timed out."
+  :type 'number
+  :group 'pr-review)
+
+(define-error 'pr-review-bitbucket-error "Bitbucket request failed")
+
+(defun pr-review-bitbucket--parse-json (text)
+  "Parse TEXT as JSON into alists and lists, with null and false as nil."
+  (if (string-blank-p text)
+      nil
+    (json-parse-string text :object-type 'alist :array-type 'list
+                       :null-object nil :false-object nil)))
+
+(defun pr-review-bitbucket--finish (path out err exit callback)
+  "Log the `bkt' call of PATH and pass its result to CALLBACK.
+OUT and ERR are its output and error output, EXIT its exit code or a
+string that says why it ended.  CALLBACK gets the parsed JSON and nil, or
+nil and the error plist (:kind KIND :err ERR :path PATH)."
+  (pr-review-git-log default-directory (list pr-review-bitbucket-program "api" path) exit err)
+  (let (result error)
+    (if (eql exit 0)
+        (condition-case parse-error
+            (setq result (pr-review-bitbucket--parse-json out))
+          (error (setq error (list :kind 'other
+                                   :err (format "bkt returned no JSON: %s"
+                                                (error-message-string parse-error))
+                                   :path path))))
+      (setq error (list :kind (pr-review-bitbucket-error-kind err) :err err :path path)))
+    (funcall callback result error)))
+
+(defun pr-review-bitbucket--start (path callback)
+  "Start `bkt api PATH' and return its process.
+CALLBACK is called as in `pr-review-bitbucket--finish' when the process
+ends or after `pr-review-bitbucket-timeout' seconds."
+  (let* ((default-directory (expand-file-name "~/"))
+         (program (or (executable-find pr-review-bitbucket-program)
+                      (user-error "Cannot find `%s' on `exec-path'"
+                                  pr-review-bitbucket-program)))
+         (err-file (make-temp-file "pr-review-bkt-err-"))
+         (out-buffer (generate-new-buffer " *pr-review-bkt*" t))
+         (timed-out nil)
+         (timer nil)
+         (process
+          (make-process
+           :name "pr-review-bkt"
+           :buffer out-buffer
+           :connection-type 'pipe
+           :noquery t
+           ;; The error output goes to a file, so that all of it is there
+           ;; when the sentinel runs.
+           :command (list "sh" "-c" "exec \"$0\" api \"$1\" 2>\"$2\""
+                          program path err-file)
+           :sentinel
+           (lambda (process _event)
+             (unless (process-live-p process)
+               (when timer (cancel-timer timer))
+               (let ((out (with-current-buffer out-buffer (buffer-string)))
+                     (err (with-temp-buffer
+                            (insert-file-contents err-file)
+                            (buffer-string))))
+                 (kill-buffer out-buffer)
+                 (delete-file err-file)
+                 (if timed-out
+                     (pr-review-bitbucket--finish
+                      path "" (format "bkt timed out after %s s\n%s"
+                                      pr-review-bitbucket-timeout err)
+                      "timeout" callback)
+                   (pr-review-bitbucket--finish
+                    path out err (process-exit-status process) callback))))))))
+    (setq timer (run-at-time pr-review-bitbucket-timeout nil
+                             (lambda ()
+                               (when (process-live-p process)
+                                 (setq timed-out t)
+                                 (delete-process process)))))
+    process))
+
+(defun pr-review-bitbucket--api (path &optional callback)
+  "Run `bkt api PATH' and return its parsed JSON.
+PATH is an API path such as `/repositories/<ws>/<repo>/pullrequests/<id>'.
+Objects become alists with symbol keys, arrays lists, null and false nil.
+A call that fails or runs longer than `pr-review-bitbucket-timeout'
+seconds signals `pr-review-bitbucket-error' with the data
+\(:kind KIND :err STDERR :path PATH); KIND is as in
+`pr-review-bitbucket-error-kind'.
+
+With CALLBACK, run asynchronously and return the process.  CALLBACK is
+called with two arguments: the parsed JSON and nil, or nil and the error
+plist.
+
+This is the only function that runs `bkt'.  The command line and the
+error output go to `*pr-review-log*'."
+  (if callback
+      (pr-review-bitbucket--start path callback)
+    (let* ((outcome nil)
+           (process (pr-review-bitbucket--start
+                     path (lambda (result error) (setq outcome (list result error))))))
+      (unwind-protect
+          (while (not outcome)
+            (accept-process-output process 0.05))
+        (when (process-live-p process)
+          (delete-process process)))
+      (when (cadr outcome)
+        (signal 'pr-review-bitbucket-error (cadr outcome)))
+      (car outcome))))
 
 (provide 'pr-review-bitbucket)
 ;;; pr-review-bitbucket.el ends here

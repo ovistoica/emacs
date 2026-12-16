@@ -147,5 +147,57 @@
                         :destination-hash "ba9876543210"
                         :source-repository "ohanainc/kapital"))))
 
+(describe "pr-review-bitbucket--api"
+  :var (dir)
+  (before-each
+    (setq dir (make-temp-file "pr-review-bkt-" t))
+    (let ((script (expand-file-name "bkt" dir)))
+      (with-temp-file script
+        (insert "#!/bin/sh\n"
+                "[ \"$1\" = api ] || exit 2\n"
+                "if [ \"$2\" = /missing ]; then\n"
+                "  echo 'Error: GET /missing: 404 Not Found' >&2; exit 1\n"
+                "fi\n"
+                "printf '{\"path\":\"%s\",\"state\":\"OPEN\",\"none\":null,"
+                "\"list\":[1,2],\"source\":{\"branch\":{\"name\":\"b\"}}}' \"$2\"\n"))
+      (set-file-modes script #o755)
+      (setq pr-review-bitbucket-program script)))
+  (after-each
+    (setq pr-review-bitbucket-program "bkt")
+    (delete-directory dir t))
+
+  (it "returns the parsed JSON of an API path"
+    (expect (pr-review-bitbucket--api "/repositories/ws/repo/pullrequests/1")
+            :to-equal '((path . "/repositories/ws/repo/pullrequests/1")
+                        (state . "OPEN") (none) (list 1 2)
+                        (source (branch (name . "b")))))
+    (expect (with-current-buffer "*pr-review-log*" (buffer-string))
+            :to-match "api /repositories/ws/repo/pullrequests/1"))
+
+  (it "signals the error kind and the error output on failure"
+    (expect (pr-review-bitbucket--api "/missing")
+            :to-throw 'pr-review-bitbucket-error
+            '(:kind not-found :err "Error: GET /missing: 404 Not Found\n" :path "/missing"))
+    (expect (with-current-buffer "*pr-review-log*" (buffer-string))
+            :to-match "Error: GET /missing: 404 Not Found"))
+
+  (it "calls the callback with the result when run asynchronously"
+    (let (calls)
+      (pr-review-bitbucket--api "/ok" (lambda (result error) (push (list result error) calls)))
+      (with-timeout (10 (error "No callback"))
+        (while (not calls) (accept-process-output nil 0.05)))
+      (expect (alist-get 'path (car (car calls))) :to-equal "/ok")
+      (expect (cadr (car calls)) :to-be nil)))
+
+  (it "calls the callback with the error when run asynchronously"
+    (let (calls)
+      (pr-review-bitbucket--api "/missing"
+                                (lambda (result error) (push (list result error) calls)))
+      (with-timeout (10 (error "No callback"))
+        (while (not calls) (accept-process-output nil 0.05)))
+      (expect (car calls)
+              :to-equal '(nil (:kind not-found :err "Error: GET /missing: 404 Not Found\n"
+                               :path "/missing"))))))
+
 (provide 'pr-review-bitbucket-test)
 ;;; pr-review-bitbucket-test.el ends here

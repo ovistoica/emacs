@@ -89,12 +89,12 @@ Signal `pr-review-git-error' when git fails.  Its data is the plist
 
 (defun pr-review-git-check-version ()
   "Signal a `user-error' when the installed git is older than 2.43."
-  (let ((output (string-trim
-                 (with-output-to-string
-                   (with-current-buffer standard-output
-                     (process-file "git" nil t nil "version"))))))
+  (let ((output (condition-case nil
+                    (string-trim
+                     (plist-get (pr-review-git-run (expand-file-name "~/") "version") :out))
+                  (file-missing ""))))
     (unless (pr-review-git-version-ok-p output)
-      (user-error "pr-review needs git %s or newer; found %s"
+      (user-error "Git %s or newer is needed for pr-review; found %s"
                   pr-review-git-minimum-version
                   (if (string-empty-p output) "no git" output)))))
 
