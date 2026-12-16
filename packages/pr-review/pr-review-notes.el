@@ -244,6 +244,54 @@ See `pr-review-notes--stock-location'."
 See `pr-review-notes--stock-location'."
   (pr-review-notes--stock-location 'stock-region data))
 
+(defun pr-review-notes--difftastic-location (origin data)
+  "Return the place of a note of ORIGIN on the difftastic chunk of DATA.
+DATA has, besides the common keys of `pr-review-notes-location':
+
+- :section, `unstaged' (\"To review\") or `staged' (\"Reviewed\");
+- :old-lines and :new-lines, the old-side and new-side line numbers of
+  the rows of the chunk, or of the rows in the region, as difftastic
+  shows them in its gutters;
+- :staged-hunks and :unstaged-hunks, as for a stock hunk (see
+  `pr-review-notes--stock-location').
+
+The lines are those of the new side, unless the rows have no new-side
+line (only removed lines) or the file is deleted.  They are mapped to
+the worktree (new side) or `HEAD' (old side) as for a stock hunk."
+  (let* ((old-lines (plist-get data :old-lines))
+         (new-lines (plist-get data :new-lines))
+         (old-side (or (eq (plist-get data :status) 'deleted) (null new-lines)))
+         (lines (if old-side old-lines new-lines))
+         (range (and lines (cons (apply #'min lines) (apply #'max lines))))
+         (staged (eq (plist-get data :section) 'staged)))
+    (unless range
+      (user-error "No line of the file is selected"))
+    (list :origin origin
+          :side (if old-side 'old 'new)
+          :file (if old-side
+                    (or (plist-get data :old-file) (plist-get data :file))
+                  (plist-get data :file))
+          :old-file (plist-get data :old-file)
+          :status (plist-get data :status)
+          :lines (cond ((and old-side (not staged))
+                        (pr-review-notes--map-range
+                         range (plist-get data :staged-hunks) t))
+                       ((and (not old-side) staged)
+                        (pr-review-notes--map-range
+                         range (plist-get data :unstaged-hunks) nil))
+                       (t range))
+          :diff nil)))
+
+(cl-defmethod pr-review-notes-location ((_origin (eql difftastic-chunk)) data)
+  "Return the place of a note on the rows of the difftastic chunk of DATA.
+See `pr-review-notes--difftastic-location'."
+  (pr-review-notes--difftastic-location 'difftastic-chunk data))
+
+(cl-defmethod pr-review-notes-location ((_origin (eql difftastic-region)) data)
+  "Return the place of a note on the selected rows of the difftastic chunk of DATA.
+See `pr-review-notes--difftastic-location'."
+  (pr-review-notes--difftastic-location 'difftastic-region data))
+
 (defun pr-review-notes-place (note)
   "Return a short label of the place NOTE points at, as `a.clj:3-7'."
   (let ((lines (plist-get note :lines)))
