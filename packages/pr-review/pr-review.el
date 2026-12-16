@@ -478,11 +478,12 @@ See `pr-review-notes-location'."
           (car (split-string (plist-get note :instruction) "\n"))))
 
 (defun pr-review--choose-note (review)
-  "Return the unsent note at point in REVIEW, or ask for one.
+  "Return the note at point in REVIEW, or ask for one among the unsent notes.
 REVIEW is a plist of `pr-review--current-review'.  The note at point is
-the note section at point in the status buffer, or the note shown under
-the code at point in a source file (see `pr-review--source-note-at-point').
-Signal a `user-error' when the review has no unsent note."
+the note section at point in the status buffer, sent or not, or the
+unsent note shown under the code at point in a source file (see
+`pr-review--source-note-at-point').  Signal a `user-error' when nothing
+is at point and the review has no unsent note."
   (let* ((git-dir (plist-get review :git-dir))
          (id (if (derived-mode-p 'magit-mode)
                  (pr-review-magit-note-at-point)
