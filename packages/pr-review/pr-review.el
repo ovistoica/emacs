@@ -134,15 +134,13 @@ Nothing is cached: every call reads the files."
 (defun pr-review--open-existing (review)
   "Show the status buffer of the existing REVIEW as it is.
 REVIEW is a plist of `pr-review-list-reviews'.  Nothing is fetched or
-refreshed.  Signal a `user-error' when its worktree directory is gone."
-  (let ((id (plist-get review :id))
-        (worktree (plist-get review :worktree)))
-    ;; Ticket 26 offers Restore and Finish here.
-    (when (plist-get review :missing)
-      (user-error "#%s: the review worktree %s is missing"
-                  id (abbreviate-file-name (or worktree (plist-get review :git-dir)))))
-    (pr-review-magit-show worktree)
-    (message "#%s: the review exists. R in its status buffer refreshes it." id)))
+refreshed.  When its worktree directory is gone, offer to restore it
+or to finish the review; see `pr-review--open-missing'."
+  (if (plist-get review :missing)
+      (pr-review--open-missing review)
+    (pr-review-magit-show (plist-get review :worktree))
+    (message "#%s: the review exists. R in its status buffer refreshes it."
+             (plist-get review :id))))
 
 ;;;; The prompt
 
@@ -1301,6 +1299,36 @@ copy or discard them first.  See `pr-review-finish-review'."
     (pr-review-finish-review review)))
 
 (transient-append-suffix 'pr-review-menu "o" '("f" "Finish the review" pr-review-finish))
+
+;;;; Worktree gone
+
+;; A moved worktree never gets here: `pr-review-git-reviews' repairs it
+;; while it lists the reviews.
+
+(defun pr-review--open-missing (review)
+  "Offer to restore the deleted worktree of REVIEW, or to finish REVIEW.
+REVIEW is a review candidate of `pr-review-list-reviews' whose worktree
+directory is gone.  Restore brings the directory back with its reviewed
+hunks and notes (`pr-review-git-restore') and shows its status buffer.
+Finish is `pr-review-finish-review', with its offer for unsent notes."
+  (let* ((id (plist-get review :id))
+         (worktree (or (plist-get review :worktree) (plist-get review :git-dir)))
+         (choice (completing-read
+                  (format "#%s: the review worktree %s is missing. %s"
+                          id (abbreviate-file-name worktree)
+                          (format-prompt "Restore it or finish the review" "Restore"))
+                  '("Restore" "Finish") nil t nil nil "Restore")))
+    (if (equal choice "Finish")
+        (pr-review-finish-review review)
+      (let ((restored (condition-case err
+                          (pr-review-git-restore (plist-get review :git-dir))
+                        (pr-review-git-error
+                         (user-error "#%s: cannot restore the review worktree: git %s: %s"
+                                     id (string-join (plist-get (cdr err) :args) " ")
+                                     (string-trim (plist-get (cdr err) :err)))))))
+        (pr-review-magit-show restored)
+        (message "#%s: the review worktree %s is restored, with its reviewed hunks and notes"
+                 id (abbreviate-file-name (directory-file-name restored)))))))
 
 ;;;; Notes from source files and under the code
 

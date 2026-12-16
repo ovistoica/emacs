@@ -1005,5 +1005,93 @@ A failing `post-checkout' hook of the clone stops `git restore'."
       (expect (pr-review-git-test--refs clone "refs/pr-review/1") :to-equal nil)
       (expect (pr-review-git-reviews clone) :to-equal nil))))
 
+;;;; Worktree gone or moved
+
+(defun pr-review-git-test--review-snapshot (worktree)
+  "Return what a restore must keep or bring back in the review WORKTREE.
+That is the reviewed hunks (`git diff --cached'), the hunks to review
+\(`git diff'), the status, HEAD and the notes file."
+  (list (pr-review-fixture-git worktree "diff" "--cached")
+        (pr-review-fixture-git worktree "diff")
+        (pr-review-fixture-git worktree "status" "--porcelain")
+        (pr-review-fixture-git worktree "rev-parse" "HEAD")
+        (with-temp-buffer
+          (insert-file-contents (expand-file-name "pr-review-notes.eld"
+                                                  (pr-review-git-dir worktree)))
+          (buffer-string))))
+
+(describe "A review worktree that is gone or moved"
+  :var (fixture clone worktree git-dir root)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (plist-get fixture :clone)
+          root (plist-get fixture :root))
+    (pr-review-fixture-with-environment
+      (setq worktree (file-name-as-directory (pr-review-fixture-open-reviewed fixture))
+            git-dir (pr-review-git-dir worktree))
+      (with-temp-file (expand-file-name "pr-review-notes.eld" git-dir)
+        (insert "(:next-id 2 :notes ((:id 1 :file \"edited.txt\" :instruction \"Fix.\")))\n"))))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "restores a deleted worktree with its reviewed hunks and notes"
+    (pr-review-fixture-with-environment
+      (let ((before (pr-review-git-test--review-snapshot worktree)))
+        (expect (car before) :not :to-equal "")
+        (delete-directory worktree t)
+        (expect (pr-review-git-restore git-dir) :to-equal worktree)
+        (expect (with-temp-buffer
+                  (insert-file-contents (expand-file-name ".git" worktree))
+                  (buffer-string))
+                :to-equal (format "gitdir: %s\n" (directory-file-name git-dir)))
+        (expect (pr-review-git-test--review-snapshot worktree) :to-equal before)
+        ;; The files are those of the reviewed commit.
+        (expect (pr-review-fixture-git worktree "diff" "refs/pr-review/1/tip" "--stat")
+                :to-equal "")
+        (expect (plist-get (car (pr-review-git-reviews clone)) :missing) :to-equal nil)
+        (expect (pr-review-fixture-git clone "worktree" "list" "--porcelain")
+                :to-match "^locked pr-review #1$"))))
+
+  (it "refuses to restore when the reviewed commit is gone, and creates nothing"
+    (pr-review-fixture-with-environment
+      (delete-directory worktree t)
+      (pr-review-fixture-git clone "update-ref" "-d" "refs/pr-review/1/tip")
+      (expect (pr-review-git-restore git-dir)
+              :to-throw 'user-error
+              '("#1: cannot restore the review worktree: its reviewed commit is gone"))
+      (expect (file-exists-p worktree) :not :to-be-truthy)))
+
+  (it "repairs a worktree moved inside the worktrees directory of the clone"
+    (pr-review-fixture-with-environment
+      (let ((moved (expand-file-name "repo-worktrees/renamed-review/" root))
+            (before (pr-review-git-test--review-snapshot worktree)))
+        (rename-file (directory-file-name worktree) (directory-file-name moved))
+        (let ((review (car (pr-review-git-reviews clone))))
+          (expect (plist-get review :missing) :to-equal nil)
+          (expect (plist-get review :worktree) :to-equal moved))
+        (expect (pr-review-git-test--review-snapshot moved) :to-equal before)
+        (expect (pr-review-fixture-git clone "worktree" "list" "--porcelain")
+                :to-match (concat "^worktree " (regexp-quote (directory-file-name moved)) "$")))))
+
+  (it "repairs a worktree moved next to the worktrees directory of the clone"
+    (pr-review-fixture-with-environment
+      (let ((moved (expand-file-name "moved-review/" root)))
+        ;; A worktree of another admin directory is not taken for it.
+        (pr-review-fixture-git clone "worktree" "add" "-q" "--detach"
+                               (expand-file-name "plain" root))
+        (rename-file (directory-file-name worktree) (directory-file-name moved))
+        (expect (plist-get (car (pr-review-git-reviews clone)) :worktree) :to-equal moved)
+        (expect (pr-review-git-dir moved) :to-equal git-dir))))
+
+  (it "treats a worktree moved elsewhere as gone"
+    (pr-review-fixture-with-environment
+      (let ((moved (expand-file-name "deeper/down/review/" root)))
+        (make-directory (expand-file-name "deeper/down" root) t)
+        (rename-file (directory-file-name worktree) (directory-file-name moved))
+        (let ((review (car (pr-review-git-reviews clone))))
+          (expect (plist-get review :missing) :to-equal t)
+          (expect (plist-get review :worktree) :to-equal worktree))))))
+
 (provide 'pr-review-git-test)
 ;;; pr-review-git-test.el ends here
