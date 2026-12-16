@@ -302,6 +302,8 @@ ref of the review moved; after it, the worktree and its refs are removed."
 
 (define-error 'pr-review-git-local-edits "The review worktree has local edits")
 
+(define-error 'pr-review-git-refresh-failed "The refresh cannot keep the reviewed hunks")
+
 (defconst pr-review-git-fact-keys
   '(:title :author :description :state :source :destination)
   "Keys of the facts of a pull request that `pr-review.eld' stores.")
@@ -532,9 +534,10 @@ a plist with :report, the report text, and either :up-to-date t, or
 :mismatch (see `pr-review-git-refresh-check').
 
 Local edits signal `pr-review-git-local-edits' with (:files FILES).  A
-failed fetch signals `pr-review-git-error'.  Neither, nor a failed
-`merge-base' or tree merge (a `user-error'), changes a file, an index
-entry or a ref of the review."
+failed fetch signals `pr-review-git-error'.  A failed `merge-base' or
+tree merge signals `pr-review-git-refresh-failed' with (:error TEXT):
+the reviewed hunks cannot be kept, and only a restart goes on.  None of
+them changes a file, an index entry or a ref of the review."
   (let* ((state (pr-review-git-read-state (pr-review-git-state-file worktree)))
          (clone (plist-get state :clone))
          (id (plist-get state :id))
@@ -560,8 +563,9 @@ entry or a ref of the review."
                  (dest2 (pr-review-git--commit clone id "new-dest"))
                  (b2 (let ((result (pr-review-git-run clone "merge-base" dest2 t2)))
                        (unless (eql 0 (plist-get result :exit))
-                         (user-error "#%s: %s shares no history with the pull request"
-                                     id destination2))
+                         (signal 'pr-review-git-refresh-failed
+                                 (list :error (format "%s shares no history with the pull request"
+                                                      destination2))))
                        (string-trim (plist-get result :out)))))
             (if (and (equal t1 t2) (equal b1 b2))
                 (let ((report (pr-review-git-refresh-report
@@ -582,8 +586,11 @@ entry or a ref of the review."
                         (condition-case err
                             (pr-review-git-carry-reviewed worktree b1 b2 i1)
                           (pr-review-git-error
-                           (user-error "#%s: the tree merge failed: %s"
-                                       id (string-trim (or (plist-get (cdr err) :err) "")))))))
+                           (signal 'pr-review-git-refresh-failed
+                                   (list :error
+                                         (format "the tree merge failed: %s"
+                                                 (string-trim
+                                                  (or (plist-get (cdr err) :err) "")))))))))
                      (counts (pr-review-git--counts clone t1 b1 t2 b2))
                      (report (pr-review-git-refresh-report
                               (list :id id
@@ -678,6 +685,149 @@ ignored.  A difference is a bug: it is written to the log with `BUG'."
                  (pr-review-git-string worktree "diff" "--stat" "--ignore-submodules"
                                        tip "--")))
         files))))
+
+;;;; Undo and restart
+
+;; Undo puts the review back to `refs/pr-review/<id>/reviewed', the undo
+;; point that step 3 of a refresh writes (tree: the old index; parents: the
+;; old merge-base and the old tip).  It also undoes a refresh that was cut
+;; off after step 4, from its marker.  A restart puts the review on the
+;; newest version of its pull request with every change unstaged.
+
+(defun pr-review-git--move-files (worktree source)
+  "Make the files of WORKTREE those of the commit SOURCE, submodules aside.
+Untracked files are marked intent-to-add first, so a stray new file is
+removed.  The index does not change.  Return (:changed PATHS :removed
+PATHS): the paths written or removed, and those of them that SOURCE lacks."
+  (pr-review-git-add-untracked worktree)
+  (let ((paths (pr-review-git--paths worktree "diff" "--no-renames" "--ignore-submodules"
+                                     "--name-only" "-z" source "--")))
+    (pr-review-git--restore worktree source paths)
+    (list :changed paths
+          :removed (seq-remove (lambda (path) (file-exists-p (expand-file-name path worktree)))
+                               paths))))
+
+(defun pr-review-git-undo-point-p (worktree)
+  "Return non-nil when the review of WORKTREE has a refresh to undo.
+That is when `refs/pr-review/<id>/reviewed' exists."
+  (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
+    (pr-review-git-success-p (plist-get state :clone) "rev-parse" "--verify" "--quiet"
+                             (concat (pr-review-git-ref (plist-get state :id) "reviewed")
+                                     "^{commit}"))))
+
+(defun pr-review-git-undo-refresh (worktree)
+  "Put the review of WORKTREE back to the state before its last refresh.
+The state comes from `refs/pr-review/<id>/reviewed': the files go back to
+the old tip, `HEAD' to the old merge-base, the index to the reviewed
+tree, new files become intent-to-add again, and `tip', `base' and `dest'
+and the destination branch go back.  The undo point is deleted: one
+level only.  Review notes are not touched.
+
+When `:refresh-in-progress' is present, the refresh was cut off; the old
+destination comes from that marker, and local edits are not checked.
+Else local edits signal `pr-review-git-local-edits' with (:files FILES)
+and change nothing.  Signal a `user-error' when there is no refresh to
+undo.  Return (:changed PATHS :removed PATHS), see
+`pr-review-git--move-files'."
+  (let* ((state-file (pr-review-git-state-file worktree))
+         (state (pr-review-git-read-state state-file))
+         (marker (plist-get state :refresh-in-progress))
+         (clone (plist-get state :clone))
+         (id (plist-get state :id))
+         (reviewed (pr-review-git-ref id "reviewed"))
+         (previous (if marker
+                       (list :branch (plist-get marker :destination1)
+                             :commit (plist-get marker :dest1))
+                     (plist-get state :previous-destination))))
+    (unless (pr-review-git-undo-point-p worktree)
+      (user-error "#%s: there is no refresh to undo" id))
+    (unless marker
+      (when-let* ((files (pr-review-git-local-edits worktree)))
+        (signal 'pr-review-git-local-edits (list :files files))))
+    (let* ((inhibit-quit t)
+           (b1 (pr-review-git-string clone "rev-parse" (concat reviewed "^1")))
+           (t1 (pr-review-git-string clone "rev-parse" (concat reviewed "^2")))
+           (i1 (pr-review-git-string clone "rev-parse" (concat reviewed "^{tree}")))
+           (moved (pr-review-git--move-files worktree t1)))
+      (pr-review-git-string worktree "reset" "-q" "--soft" b1)
+      (pr-review-git-string worktree "read-tree" "-m" "-i" i1)
+      (pr-review-git-add-untracked worktree)
+      (pr-review-git-string clone "update-ref" (pr-review-git-ref id "tip") t1)
+      (pr-review-git-string clone "update-ref" (pr-review-git-ref id "base") b1)
+      (when-let* ((dest (plist-get previous :commit)))
+        (pr-review-git-string clone "update-ref" (pr-review-git-ref id "dest") dest))
+      (pr-review-git--delete-refs clone id '("new-tip" "new-dest" "reviewed"))
+      (pr-review-git-write-state
+       state-file
+       (apply #'pr-review-git--plist-put
+              (pr-review-git--plist-remove
+               (pr-review-git--plist-remove state :refresh-in-progress)
+               :previous-destination)
+              (when-let* ((branch (plist-get previous :branch)))
+                (list :destination branch))))
+      moved)))
+
+(defun pr-review-git-missing-refs (worktree)
+  "Return the names among `tip', `base' and `dest' whose ref the review lacks.
+WORKTREE is the review worktree.  A refresh is not safe without them."
+  (let* ((state (pr-review-git-read-state (pr-review-git-state-file worktree)))
+         (clone (plist-get state :clone))
+         (id (plist-get state :id)))
+    (seq-remove (lambda (name)
+                  (pr-review-git-success-p clone "rev-parse" "--verify" "--quiet"
+                                           (concat (pr-review-git-ref id name) "^{commit}")))
+                '("tip" "base" "dest"))))
+
+(defun pr-review-git-restart (worktree &optional facts)
+  "Restart the review of WORKTREE on the newest version of its pull request.
+Fetch it again, as a refresh does, with FACTS (see `pr-review-git-refresh';
+without FACTS, the source and destination of `pr-review.eld').  The files
+move to the new tip, `HEAD' to the new merge-base with every change
+unstaged, the entries of new submodules are removed, and `tip', `base'
+and `dest' move.  A stray new file is removed.  `:refresh-in-progress'
+goes; FACTS are stored.  Review notes and the undo point are kept.
+
+A failed fetch signals `pr-review-git-error'; a destination that shares
+no history with the pull request, a `user-error'.  Return (:report TEXT
+:changed PATHS :removed PATHS), see `pr-review-git--move-files'."
+  (let* ((state-file (pr-review-git-state-file worktree))
+         (state (pr-review-git-read-state state-file))
+         (clone (plist-get state :clone))
+         (id (plist-get state :id))
+         (destination (or (plist-get facts :destination) (plist-get state :destination)))
+         (source (or (plist-get facts :source) (plist-get state :source))))
+    (unwind-protect
+        (progn
+          (pr-review-git-fetch clone id
+                               (or (plist-get facts :fetch-source) source)
+                               (or (plist-get facts :fetch-destination) destination))
+          (let* ((t2 (pr-review-git--commit clone id "new-tip"))
+                 (dest2 (pr-review-git--commit clone id "new-dest"))
+                 (b2 (let ((result (pr-review-git-run clone "merge-base" dest2 t2)))
+                       (unless (eql 0 (plist-get result :exit))
+                         (user-error "#%s: %s shares no history with the pull request"
+                                     id destination))
+                       (string-trim (plist-get result :out))))
+                 (inhibit-quit t)
+                 (moved (pr-review-git--move-files worktree t2))
+                 (report (format "#%s restarted: all hunks are unstaged; review notes are kept"
+                                 id)))
+            (pr-review-git-string worktree "read-tree" t2)
+            (pr-review-git-string worktree "reset" "-q" "-N" b2)
+            (when-let* ((submodules (pr-review-git--new-submodules worktree b2 t2)))
+              (pr-review-git-string worktree "update-index" "--force-remove" "--" submodules))
+            (pr-review-git-string clone "update-ref" (pr-review-git-ref id "tip") t2)
+            (pr-review-git-string clone "update-ref" (pr-review-git-ref id "dest") dest2)
+            (pr-review-git-string clone "update-ref" (pr-review-git-ref id "base") b2)
+            (pr-review-git-write-state
+             state-file
+             (apply #'pr-review-git--plist-put
+                    (pr-review-git--plist-remove state :refresh-in-progress)
+                    :destination destination
+                    :last-refresh (pr-review-git--last-refresh report)
+                    (pr-review-git--facts facts)))
+            (append (list :report report) moved)))
+      (pr-review-git--delete-refs clone id '("new-tip" "new-dest")))))
 
 (provide 'pr-review-git)
 ;;; pr-review-git.el ends here
