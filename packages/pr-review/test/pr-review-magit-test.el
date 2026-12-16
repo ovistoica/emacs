@@ -972,5 +972,196 @@ Return its chunk sections."
     (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu "s")) :command)
             :to-be 'pr-review-submit)))
 
+(defun pr-review-magit-test-section-heading (section)
+  "Return the heading text of SECTION, without properties."
+  (string-trim (buffer-substring-no-properties (oref section start) (oref section content))))
+
+(defun pr-review-magit-test-batches ()
+  "Return the batch sections of the \"Sent notes\" section."
+  (oref (pr-review-status-fixture-section 'pr-review-sent-notes) children))
+
+(defun pr-review-magit-test-sent (id batch number time title)
+  "Return a sent note ID on a.txt, NUMBER in BATCH, sent at TIME to TITLE."
+  (list :id id :origin 'file :side 'new :file "a.txt" :old-file nil :status 'modified
+        :lines nil :code nil :diff nil :instruction (format "Note %d.\nMore." id)
+        :commit "c1"
+        :sent (list :batch batch :number number :time time :target 'copied
+                    :target-title title)))
+
+(describe "Sent notes in the review status buffer"
+  :var (fixture worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (require 'pr-review)
+    (setq fixture (pr-review-fixture-create))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-status-fixture-open fixture))))
+  (after-each
+    (when (get-buffer pr-review-notes-compose-buffer-name)
+      (kill-buffer pr-review-notes-compose-buffer-name))
+    (pr-review-status-fixture-kill-buffers)
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "groups sent notes by batch after the review notes, newest batch first and open"
+    (pr-review-fixture-with-environment
+      (pr-review-notes-write
+       (pr-review-git-dir worktree)
+       (list :next-id 5
+             :notes (list (pr-review-magit-test-sent 1 1 2 "2026-12-16T09:05:00+01:00" "copied")
+                          (list :id 2 :origin 'file :side 'new :file "b.txt" :lines nil
+                                :instruction "Unsent." :commit "c1")
+                          (pr-review-magit-test-sent 3 2 1 "2026-12-16T14:32:07+01:00"
+                                                     "CHM-513 chat")
+                          (pr-review-magit-test-sent 4 1 1 "2026-12-16T09:05:00+01:00"
+                                                     "copied"))))
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (expect (mapcar (lambda (section) (oref section type))
+                        (oref magit-root-section children))
+                :to-equal '(pr-review-header pr-review-description pr-review-commits
+                                             pr-review-notes pr-review-sent-notes unstaged))
+        (expect (pr-review-status-fixture-heading 'pr-review-notes)
+                :to-equal "Review notes (1)")
+        (expect (pr-review-status-fixture-heading 'pr-review-sent-notes)
+                :to-equal "Sent notes (3)")
+        (let ((batches (pr-review-magit-test-batches)))
+          (expect (mapcar #'pr-review-magit-test-section-heading batches)
+                  :to-equal '("Batch 2 · 14:32 · CHM-513 chat" "Batch 1 · 09:05 · copied"))
+          (expect (mapcar (lambda (batch) (and (oref batch hidden) t)) batches)
+                  :to-equal '(nil t))
+          (expect (mapcar (lambda (note) (oref note value)) (oref (cadr batches) children))
+                  :to-equal '(4 1))
+          (expect (mapcar #'pr-review-magit-test-section-heading
+                          (oref (cadr batches) children))
+                  :to-equal '("1. a.txt (whole file)  Note 4." "2. a.txt (whole file)  Note 1."))
+          (expect (pr-review-magit-note-at-point) :not :to-be-truthy)
+          (pr-review-status-fixture-goto (car (oref (car batches) children)))
+          (expect (pr-review-magit-note-at-point) :to-equal 3)))))
+
+  (it "shows no Sent notes section while no batch was sent"
+    (pr-review-fixture-with-environment
+      (pr-review-notes-write (pr-review-git-dir worktree)
+                             (list :next-id 2 :notes (list (list :id 1 :file "b.txt"
+                                                                 :side 'new :lines nil
+                                                                 :instruction "Unsent."))))
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (expect (pr-review-status-fixture-section 'pr-review-sent-notes)
+                :not :to-be-truthy))))
+
+  (it "edits and reopens a sent note with e; C-c C-k leaves it sent"
+    (pr-review-fixture-with-environment
+      (pr-review-notes-write
+       (pr-review-git-dir worktree)
+       (list :next-id 2
+             :notes (list (pr-review-magit-test-sent 1 1 1 "2026-12-16T09:05:00+01:00"
+                                                     "copied"))))
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto (car (oref (car (pr-review-magit-test-batches)) children)))
+      (pr-review-status-fixture-press "e")
+      (with-current-buffer pr-review-notes-compose-buffer-name
+        (pr-review-status-fixture-press "C-c C-k"))
+      (expect (plist-get (car (pr-review-magit-test-notes worktree)) :sent) :to-be-truthy)
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (pr-review-status-fixture-goto
+         (car (oref (car (pr-review-magit-test-batches)) children)))
+        (pr-review-status-fixture-press "e"))
+      (with-current-buffer pr-review-notes-compose-buffer-name
+        (delete-region pr-review-notes--compose-start (point-max)))
+      (pr-review-magit-test-compose "Not fixed yet.")
+      (let ((note (car (pr-review-magit-test-notes worktree))))
+        (expect (plist-get note :sent) :not :to-be-truthy)
+        (expect (plist-get note :instruction) :to-equal "Not fixed yet.")
+        (expect (plist-get note :commit) :to-equal "c1"))
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (expect (pr-review-status-fixture-section 'pr-review-sent-notes) :not :to-be-truthy)
+        (expect (pr-review-status-fixture-heading 'pr-review-notes)
+                :to-equal "Review notes (1)"))))
+
+  (it "visits and deletes a sent note with RET and k"
+    (pr-review-fixture-with-environment
+      (pr-review-notes-write
+       (pr-review-git-dir worktree)
+       (list :next-id 2
+             :notes (list (plist-put (pr-review-magit-test-sent
+                                      1 1 1 "2026-12-16T09:05:00+01:00" "copied")
+                                     :file "edited.txt"))))
+      (let ((status (pr-review-status-fixture-show worktree)))
+        (pr-review-status-fixture-goto
+         (car (oref (car (pr-review-magit-test-batches)) children)))
+        (pr-review-status-fixture-press "RET")
+        (expect buffer-file-name :to-equal (expand-file-name "edited.txt" worktree))
+        (set-buffer status)
+        (spy-on 'y-or-n-p :and-return-value t)
+        (pr-review-status-fixture-press "k")
+        (expect 'y-or-n-p :to-have-been-called)
+        (expect (pr-review-magit-test-notes worktree) :to-equal nil))))
+
+  (it "reopens the sent note at point with pr-review-note-reopen, r in the menu only"
+    (pr-review-fixture-with-environment
+      (pr-review-notes-write
+       (pr-review-git-dir worktree)
+       (list :next-id 3
+             :notes (list (pr-review-magit-test-sent 1 1 1 "2026-12-16T09:05:00+01:00" "copied")
+                          (pr-review-magit-test-sent 2 1 2 "2026-12-16T09:05:00+01:00"
+                                                     "copied"))))
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu "r")) :command)
+                :to-be 'pr-review-note-reopen)
+        (pr-review-status-fixture-goto
+         (cadr (oref (car (pr-review-magit-test-batches)) children)))
+        (expect (key-binding (kbd "r")) :not :to-be 'pr-review-note-reopen)
+        (spy-on 'pr-review-check-interrupted :and-call-through)
+        (call-interactively #'pr-review-note-reopen)
+        (expect 'pr-review-check-interrupted :to-have-been-called-with
+                (file-name-as-directory worktree)))
+      (expect (mapcar (lambda (note) (and (plist-get note :sent) t))
+                      (pr-review-magit-test-notes worktree))
+              :to-equal '(t nil))
+      (expect (plist-get (cadr (pr-review-magit-test-notes worktree)) :commit)
+              :to-equal "c1")
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (expect (pr-review-status-fixture-heading 'pr-review-sent-notes)
+                :to-equal "Sent notes (1)")
+        ;; Outside a sent note, it asks among the sent notes only.
+        (goto-char (point-min))
+        (spy-on 'completing-read :and-call-fake
+                (lambda (_prompt choices &rest _) (caar choices)))
+        (call-interactively #'pr-review-note-reopen)
+        (expect (pr-review-magit-test-notes worktree)
+                :to-equal (mapcar #'pr-review-notes-reopened
+                                  (list (pr-review-magit-test-sent
+                                         1 1 1 "2026-12-16T09:05:00+01:00" "copied")
+                                        (pr-review-magit-test-sent
+                                         2 1 2 "2026-12-16T09:05:00+01:00" "copied"))))
+        (expect (call-interactively #'pr-review-note-reopen)
+                :to-throw 'user-error '("This review has no sent notes")))))
+
+  (it "sends a reopened note alone in the next batch"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (dolist (entry '(("edited.txt" . "First.") ("other.txt" . "Second.")))
+        (pr-review-status-fixture-goto
+         (car (pr-review-status-fixture-hunks 'unstaged (car entry))))
+        (pr-review-status-fixture-press ".")
+        (pr-review-magit-test-compose (cdr entry))
+        (pr-review-status-fixture-show worktree)
+        (call-interactively #'pr-review-submit))
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (expect (mapcar (lambda (batch)
+                          (replace-regexp-in-string
+                           "[0-9][0-9]:[0-9][0-9]" "HH:MM"
+                           (pr-review-magit-test-section-heading batch)))
+                        (pr-review-magit-test-batches))
+                :to-equal '("Batch 2 · HH:MM · copied" "Batch 1 · HH:MM · copied"))
+        (pr-review-status-fixture-goto
+         (car (oref (cadr (pr-review-magit-test-batches)) children)))
+        (call-interactively #'pr-review-note-reopen))
+      (pr-review-status-fixture-show worktree)
+      (call-interactively #'pr-review-submit)
+      (expect (current-kill 0) :to-match "\n### 1\\. `edited\\.txt` L[0-9-]+\n\n")
+      (expect (current-kill 0) :not :to-match "### 2\\.")
+      (expect (mapcar (lambda (note) (plist-get (plist-get note :sent) :batch))
+                      (pr-review-magit-test-notes worktree))
+              :to-equal '(3 2)))))
+
 (provide 'pr-review-magit-test)
 ;;; pr-review-magit-test.el ends here

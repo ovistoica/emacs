@@ -306,6 +306,7 @@ Files switched to difftastic render with it; see
     pr-review-magit-insert-description
     pr-review-magit-insert-commits
     pr-review-magit-insert-notes
+    pr-review-magit-insert-sent-notes
     pr-review-magit-insert-to-review
     pr-review-magit-insert-reviewed)
   "Section inserters of the status buffer of a review worktree, in order.
@@ -710,6 +711,62 @@ nothing when the review has no unsent note."
                                            "\n")
                                 'font-lock-face 'shadow)
                     "\n"))))
+      (insert "\n"))))
+
+;;;; Sent notes
+
+(defun pr-review-magit--clock (time)
+  "Return the clock time HH:MM of TIME, an ISO 8601 string, as it was written.
+The sent mark holds the local time of the send, so its clock is shown
+as is."
+  (if (and time (string-match "T\\([0-9][0-9]:[0-9][0-9]\\)" time))
+      (match-string 1 time)
+    "--:--"))
+
+(defun pr-review-magit--insert-note-body (note)
+  "Insert the full instruction and the code of NOTE, indented."
+  (insert (mapconcat (lambda (line) (concat "    " line))
+                     (split-string (plist-get note :instruction) "\n")
+                     "\n")
+          "\n")
+  (when-let* ((code (plist-get note :code)))
+    (insert (propertize (mapconcat (lambda (line) (concat "    │ " line))
+                                   (split-string (string-trim-right code "\n+") "\n")
+                                   "\n")
+                        'font-lock-face 'shadow)
+            "\n")))
+
+(defun pr-review-magit-insert-sent-notes ()
+  "Insert the \"Sent notes (M)\" section: the sent notes, by batch.
+One child per batch, newest first, headed `Batch N · HH:MM · <target>';
+the newest batch starts open, the older ones collapsed.  Inside, the
+notes are in batch order, each with its number.  Insert nothing while no
+batch was sent."
+  (when-let* ((batches (pr-review-notes-sent-batches (pr-review-notes-read (magit-gitdir)))))
+    (magit-insert-section (pr-review-sent-notes)
+      (magit-insert-heading
+        (propertize (format "Sent notes (%d)"
+                            (apply #'+ (mapcar (lambda (batch)
+                                                 (length (plist-get batch :notes)))
+                                               batches)))
+                    'font-lock-face 'magit-section-heading))
+      (let ((newest t))
+        (dolist (batch batches)
+          (magit-insert-section (pr-review-sent-batch (plist-get batch :batch) (not newest))
+            (magit-insert-heading
+              (format "Batch %s · %s · %s" (plist-get batch :batch)
+                      (pr-review-magit--clock (plist-get batch :time))
+                      (or (plist-get batch :target-title) (plist-get batch :target))))
+            (dolist (note (plist-get batch :notes))
+              (magit-insert-section (pr-review-magit-note-section (plist-get note :id) t)
+                (magit-insert-heading
+                  (concat (format "%s. " (or (plist-get (plist-get note :sent) :number) "?"))
+                          (propertize (pr-review-notes-place note)
+                                      'font-lock-face 'magit-filename)
+                          "  "
+                          (pr-review-magit--first-line (plist-get note :instruction))))
+                (pr-review-magit--insert-note-body note))))
+          (setq newest nil)))
       (insert "\n"))))
 
 (defun pr-review-magit-refresh-status (worktree)
