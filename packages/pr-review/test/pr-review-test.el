@@ -708,6 +708,8 @@ the full SHA of the commit in FIXTURE's origin."
         (expect (pr-review-undo-refresh)
                 :to-throw 'user-error '("#1: undo refused: local edits in other.txt"))
         (with-current-buffer (find-file-noselect (expand-file-name "edited.txt" worktree))
+          ;; The buffer opens read-only; the reviewer makes it writable first.
+          (read-only-mode -1)
           (insert "typed")
           (expect (pr-review-undo-refresh)
                   :to-throw 'user-error
