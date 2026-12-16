@@ -1038,5 +1038,30 @@ compose buffer."
                 nil t))
     compose))
 
+;;;; ECA workspace folders
+
+(declare-function eca--session-remove-workspace-folder "eca-util" (session folder))
+
+(defun pr-review-magit-eca-remove-folder (folder)
+  "Remove FOLDER from every ECA session that has it as a workspace folder.
+A review worktree should never get in (see
+`pr-review--editor-services-setup'); this cleans up at finish when it
+did.  ECA refuses to remove the last folder of a session: such a
+session is left as is, with a message.  Do nothing when ECA is not
+available (`pr-review-magit-eca-available-p')."
+  (when (pr-review-magit-eca-available-p)
+    ;; Names are compared after `file-truename': FOLDER may be gone already.
+    (let ((target (directory-file-name (file-truename folder))))
+      (dolist (session (eca-vals eca--sessions))
+        (let ((folders (eca--session-workspace-folders session)))
+          (dolist (found (seq-filter (lambda (it)
+                                       (string= (directory-file-name (file-truename it))
+                                                target))
+                                     folders))
+            (if (cdr folders)
+                (eca--session-remove-workspace-folder session found)
+              (message "ECA session %s has only %s as folder; it stays until eca-stop"
+                       (pr-review-magit--eca-session-name session) found))))))))
+
 (provide 'pr-review-magit)
 ;;; pr-review-magit.el ends here

@@ -23,6 +23,22 @@ loaded its own `find-file-hook' entry takes over."
       (require 'pr-review)
       (pr-review-source-maybe-enable))))
 
+(declare-function pr-review-prepare-editor-services "pr-review" ())
+
+(defun my/pr-review-prepare-editor-services ()
+  "Load pr-review when this file's major mode is set up in a review worktree.
+Then let it prepare LSP for the file.  `lsp' starts from major-mode hooks
+and `hack-local-variables-hook', before `find-file-hook', so the first
+review file of a session needs pr-review loaded this early.  Once
+pr-review is loaded its own `change-major-mode-after-body-hook' entry
+takes over."
+  (unless (featurep 'pr-review)
+    (when buffer-file-name
+      (require 'pr-review-git)
+      (when (pr-review-git-review-worktree-root (file-name-directory buffer-file-name))
+        (require 'pr-review)
+        (pr-review-prepare-editor-services)))))
+
 (use-package pr-review
   :ensure nil ; local package; `use-package-always-ensure' would try ELPA
   :load-path "packages/pr-review"
@@ -33,7 +49,9 @@ loaded its own `find-file-hook' entry takes over."
   :init
   ;; Depth -50, as pr-review's own entry: before clj-refactor's
   ;; `cljr--add-ns-if-blank-clj-file' (depth 0) writes into an empty file.
-  (add-hook 'find-file-hook #'my/pr-review-source-maybe-enable -50))
+  (add-hook 'find-file-hook #'my/pr-review-source-maybe-enable -50)
+  ;; Before the mode hooks that start `lsp', so lsp-mode knows the root.
+  (add-hook 'change-major-mode-after-body-hook #'my/pr-review-prepare-editor-services))
 
 (provide 'setup-pr-review)
 ;;; setup-pr-review.el ends here

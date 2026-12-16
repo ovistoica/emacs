@@ -29,4 +29,7 @@
  (depends-on "buttercup")
  (depends-on "markdown-mode")
  (depends-on "eca")
+ ;; The tests of the LSP root and of finish run the real session code,
+ ;; with `lsp-session-file' in a temp directory; no server starts.
+ (depends-on "lsp-mode")
  (depends-on "magit-difftastic" :repo "rschmukler/magit-difftastic" :fetcher 'github))
