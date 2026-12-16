@@ -646,15 +646,89 @@ Return non-nil when there was an interrupted refresh."
 
 (defun pr-review--status-check-interrupted ()
   "Offer to complete or undo an interrupted refresh in a new review status buffer.
-On `magit-status-mode-hook', after `pr-review-status-maybe-enable'.  An
-error or a quit is shown as a message, so the buffer still opens; the
-offer comes again next time."
+On `pr-review-status-mode-hook', so it runs when
+`pr-review-status-maybe-enable' turns the mode on, before the first
+redraw.  An error or a quit is shown as a message, so the buffer still
+opens; the offer comes again next time."
   (when (bound-and-true-p pr-review-status-mode)
     (condition-case err
         (pr-review-check-interrupted (magit-toplevel) t)
       ((error quit) (message "%s" (error-message-string err))))))
 
-(add-hook 'magit-status-mode-hook #'pr-review--status-check-interrupted 90)
+;; Not on `magit-status-mode-hook': the config loads pr-review from that
+;; hook for the first status buffer of a session, and a function added to
+;; a hook while it runs is not called in that run.  The mode hook runs
+;; after the load, from `pr-review-status-maybe-enable'.
+(add-hook 'pr-review-status-mode-hook #'pr-review--status-check-interrupted)
+
+;;;; Background check
+
+(defcustom pr-review-background-check t
+  "Whether to ask Bitbucket about the pull request of a new review status buffer.
+When non-nil, each time a review status buffer is created the pull
+request is read in the background, and one echo-area line says when it
+has new commits or was merged or declined."
+  :type 'boolean
+  :group 'pr-review)
+
+(defun pr-review-background-check-text (id reviewed result error)
+  "Return the echo-area line of the background check, or nil.
+ID is the pull request, REVIEWED the full SHA of the reviewed commit.
+RESULT and ERROR are what `pr-review-bitbucket--api' passes its
+callback: the pull request API object and nil, or nil and an error
+plist.  Nil means there is nothing to say: the pull request is open
+and its source commit is the reviewed commit."
+  (if error
+      (format "#%s: could not reach Bitbucket" id)
+    (let* ((state (alist-get 'state result))
+           (hash (alist-get 'hash (alist-get 'commit (alist-get 'source result))))
+           (newer (not (and (stringp hash) (stringp reviewed)
+                            (string-prefix-p hash reviewed))))
+           (name (alist-get 'display_name (alist-get 'closed_by result))))
+      (if (member state pr-review--closed-states)
+          (concat (format "#%s was %s" id (downcase state))
+                  (when name (format " by %s" name))
+                  "."
+                  (when newer " Type R for its final version, C-c r f to finish."))
+        (when newer
+          (format "#%s has new commits. Type R to refresh." id))))))
+
+(defun pr-review--background-check (worktree)
+  "Ask Bitbucket in the background about the pull request of WORKTREE.
+When the answer comes, show the line of
+`pr-review-background-check-text', if any.  Nothing is refreshed or
+finished.  Return the process, or nil when nothing was asked."
+  (let* ((state (pr-review-git-read-state (pr-review-git-state-file worktree)))
+         (id (plist-get state :id))
+         (reviewed (pr-review--review-ref (list :worktree worktree) state "tip"))
+         (report (lambda (result error)
+                   (when-let* ((text (pr-review-background-check-text
+                                      id reviewed result error)))
+                     (message "%s" text)))))
+    (when reviewed
+      (condition-case err
+          (pr-review-bitbucket--api
+           (format "/repositories/%s/%s/pullrequests/%s"
+                   (plist-get state :workspace) (plist-get state :repo) id)
+           report)
+        (error (funcall report nil (list :kind 'other :err (error-message-string err)))
+               nil)))))
+
+(defun pr-review--status-background-check ()
+  "Run the background check when a review status buffer is created.
+On `magit-post-create-buffer-hook', which runs once per new buffer,
+after its first redraw, and not on `g'.  An error is shown as a message,
+so the buffer still opens."
+  (when (and pr-review-background-check
+             (derived-mode-p 'magit-status-mode)
+             (bound-and-true-p pr-review-status-mode))
+    (condition-case err
+        (pr-review--background-check (magit-toplevel))
+      (error (message "%s" (error-message-string err))))))
+
+;; A hook that runs after `magit-status-mode-hook', so pr-review is loaded
+;; by then even for the first status buffer of a session.
+(add-hook 'magit-post-create-buffer-hook #'pr-review--status-background-check)
 
 ;;;###autoload
 (defun pr-review-undo-refresh ()
