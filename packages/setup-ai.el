@@ -339,8 +339,113 @@ and returns the original propertized string."
 
 (my/eca-fix-autoloads)
 
+(defvar my/eca-anthropic-api-url nil
+  "Anthropic base URL for the ECA server of a project, or nil.
+Set it in a project's .dir-locals.el, e.g. to the course's request
+logger:  ((nil . ((my/eca-anthropic-api-url . \"http://localhost:8787\"))))
+See `my/eca-server-env-wrapper' for how it is used.")
+(put 'my/eca-anthropic-api-url 'safe-local-variable #'string-or-null-p)
+
+(defun my/eca--dir-local (root var)
+  "Return VAR's .dir-locals.el value for directory ROOT, or nil.
+Read for ROOT itself rather than the current buffer, because ECA may
+start its server from a chat buffer, which loads no dir-locals."
+  (with-temp-buffer
+    (setq default-directory (file-name-as-directory root))
+    (let ((enable-local-variables :safe))
+      (hack-dir-local-variables-non-file-buffer))
+    (and (local-variable-p var) (symbol-value var))))
+
+(require 'url-parse)
+
+(defun my/eca--listening-p (url)
+  "Return non-nil when something accepts connections at URL's host and port."
+  (let ((parsed (url-generic-parse-url url)))
+    (condition-case nil
+        (progn (delete-process
+                (open-network-stream "eca-url-probe" nil (url-host parsed)
+                                     (url-port parsed)))
+               t)
+      (error nil))))
+
+(defun my/eca-server-env-wrapper (command roots)
+  "Give the ECA server COMMAND the ANTHROPIC_API_URL its project asks for.
+Used as `eca-process-wrapper-function'.  The URL is
+`my/eca-anthropic-api-url' from the .dir-locals.el of the first
+workspace in ROOTS.  It is used only when something listens there at
+startup, so ECA still works with the logger off; run `eca-restart'
+after starting or stopping it.  Only the server gets the variable."
+  (let ((url (seq-some (lambda (root)
+                         (my/eca--dir-local root 'my/eca-anthropic-api-url))
+                       roots)))
+    (if (and url (my/eca--listening-p url))
+        (progn
+          (message "ECA: Anthropic traffic -> %s" url)
+          (append (list "env" (concat "ANTHROPIC_API_URL=" url)) command))
+      command)))
+
+;; TEMPORARY (2026-12-14): eca installs from the `emacs-config' branch of
+;; my fork, which is upstream master plus my unmerged fix rendering
+;; `ask_user' questions as Markdown:
+;;   https://github.com/editor-code-assistant/eca-emacs/pull/356
+;; To update eca meanwhile, run `my/eca-fork-sync!' instead of
+;; `package-vc-upgrade': it merges upstream into the branch, pushes it and
+;; upgrades, or tells when the PR is merged.  Then switch back:
+;;   1. :vc below -> "https://github.com/editor-code-assistant/eca-emacs"
+;;      :branch "master";
+;;   2. in elpa/eca: git remote set-url origin <upstream url> &&
+;;      git checkout -B master --track origin/master, then
+;;      M-x package-vc-rebuild eca (`use-package' never reinstalls an
+;;      installed package, so the :vc change alone does nothing);
+;;   3. delete `my/eca-fork-sync!' and this comment.
+(defconst my/eca-fork-pr 356
+  "Number of my open eca-emacs PR that the fork branch carries.")
+
+(defconst my/eca-fork-checkout
+  (expand-file-name "~/workspace/eca-emacs-worktrees/emacs-config/")
+  "Worktree of the `emacs-config' branch of my eca-emacs fork.
+Its remotes are `origin', my fork, and `upstream'.")
+
+(defun my/eca--fork-git (&rest args)
+  "Run git with ARGS in `my/eca-fork-checkout'.
+Return a cons of its exit code and its trimmed output."
+  (let ((default-directory my/eca-fork-checkout))
+    (with-temp-buffer
+      (cons (apply #'call-process "git" nil t nil args)
+            (string-trim (buffer-string))))))
+
+(defun my/eca-fork-sync! ()
+  "Update eca from my fork, with the changes of upstream merged in.
+When PR `my/eca-fork-pr' is merged, only say so: then eca should
+install from upstream again, see the comment above `use-package eca'.
+Otherwise merge upstream master and the PR branch into the
+`emacs-config' branch, push it to my fork and upgrade eca from it."
+  (interactive)
+  (let ((state (string-trim
+                (shell-command-to-string
+                 (format "gh pr view %d --repo editor-code-assistant/eca-emacs \
+--json state --jq .state" my/eca-fork-pr)))))
+    (if (equal state "MERGED")
+        (message "eca-emacs PR #%d is merged: switch eca back to upstream, \
+see setup-ai.el" my/eca-fork-pr)
+      (pcase-dolist (`(,step . ,args)
+                     '(("fetch" "fetch" "--multiple" "upstream" "origin")
+                       ("merge" "merge" "--no-edit" "upstream/master")
+                       ("merge" "merge" "--no-edit"
+                        "origin/fix/ask-question-markdown")
+                       ("push" "push" "origin" "HEAD:emacs-config")))
+        (pcase-let ((`(,exit . ,output) (apply #'my/eca--fork-git args)))
+          (unless (zerop exit)
+            (when (equal step "merge")
+              (my/eca--fork-git "merge" "--abort"))
+            (user-error "eca fork: git %s failed in %s: %s"
+                        step my/eca-fork-checkout output))))
+      (package-vc-upgrade (cadr (assq 'eca package-alist)))
+      (message "eca upgraded from my fork (PR #%d: %s); restart Emacs to load it"
+               my/eca-fork-pr (if (string-empty-p state) "state unknown" state)))))
+
 (use-package eca
-  :vc (:url "https://github.com/editor-code-assistant/eca-emacs" :branch "master" :rev :newest)
+  :vc (:url "https://github.com/ovistoica/eca-emacs" :branch "emacs-config" :rev :newest)
 
   :defines (eca-chat-focus-on-open
             eca-chat-mode-map)
@@ -349,7 +454,8 @@ and returns the original propertized string."
               eca-chat--display-buffer
               eca-chat-send-prompt
               eca-chat--expandable-content-toggle
-              eca-chat--add-expandable-content)
+              eca-chat--add-expandable-content
+              eca-chat-content-received)
   :preface
   (defun my/eca-send-prompt-from-minibuffer ()
     "Prompt for a message in the minibuffer and send it to the current ECA chat."
@@ -453,6 +559,98 @@ this buffer."
       (setq-local my/eca-auto-expand-blocks nil)
       (message "ECA: auto-expand disabled for this buffer")))
 
+  (defcustom my/eca-subagent-text-batch-interval 0.25
+    "Seconds to collect streamed subagent text before rendering it.
+ECA batches top-level assistant text, see
+`eca-chat-stream-flush-interval', but renders each subagent text
+chunk as soon as it arrives.  While the subagent block is open, every
+chunk refontifies the visible markdown, and Emacs lags while a
+subagent streams its report.  When nil, render each chunk at once."
+    :type '(choice (const :tag "Render each chunk" nil)
+                   (number :tag "Seconds"))
+    :group 'eca)
+
+  (defvar my/eca-subagent-text--pending nil
+    "Held subagent text, newest subagent first.
+Each entry is (SESSION PARAMS . CHUNKS), CHUNKS newest first.")
+
+  (defvar my/eca-subagent-text--timer nil
+    "Timer that renders `my/eca-subagent-text--pending'.")
+
+  (defvar my/eca-subagent-text--flushing nil
+    "Non-nil while held text renders, so it is not held again.")
+
+  (defun my/eca-subagent-text-p (params)
+    "Return non-nil when PARAMS carry streamed subagent assistant text."
+    (and (plist-get params :parentChatId)
+         (equal (plist-get params :role) "assistant")
+         (let ((content (plist-get params :content)))
+           (and (equal (plist-get content :type) "text")
+                (stringp (plist-get content :text))))))
+
+  (defun my/eca-subagent-text-flush! ()
+    "Render the held subagent text, one joined chunk per subagent."
+    (when (timerp my/eca-subagent-text--timer)
+      (cancel-timer my/eca-subagent-text--timer))
+    (setq my/eca-subagent-text--timer nil)
+    (let ((pending (reverse my/eca-subagent-text--pending))
+          (my/eca-subagent-text--flushing t))
+      (setq my/eca-subagent-text--pending nil)
+      (dolist (entry pending)
+        (let* ((params (cadr entry))
+               (text (apply #'concat (reverse (cddr entry))))
+               (content (plist-put (copy-sequence (plist-get params :content))
+                                   :text text)))
+          (condition-case err
+              (eca-chat-content-received
+               (car entry)
+               (plist-put (copy-sequence params) :content content))
+            (error (message "ECA: rendering subagent text failed: %S" err)))))))
+
+  (defun my/eca-subagent-text--on-timer ()
+    "Render the held subagent text from the batch timer.
+A timer can run during redisplay, where changing buffer text can
+crash Emacs, see `eca--text-change-unsafe-p'.  Then keep the text
+held and try again shortly, as ECA does for its own stream text."
+    (setq my/eca-subagent-text--timer nil)
+    (if (and (fboundp 'eca--text-change-unsafe-p)
+             (eca--text-change-unsafe-p))
+        (setq my/eca-subagent-text--timer
+              (run-with-timer 0.05 nil #'my/eca-subagent-text--on-timer))
+      (my/eca-subagent-text-flush!)))
+
+  (defun my/eca-batch-subagent-text (orig &rest args)
+    "Hold streamed subagent text and render it in batches.
+Around advice for `eca-chat-content-received' calling ORIG with ARGS,
+which are SESSION and PARAMS.  The text chunks of each subagent are
+joined and rendered every `my/eca-subagent-text-batch-interval'
+seconds.  Any other content renders the held text first, so the
+content keeps its order."
+    (let ((session (nth 0 args))
+          (params (nth 1 args)))
+      (cond
+       (my/eca-subagent-text--flushing
+        (apply orig args))
+       ((and my/eca-subagent-text-batch-interval
+             (my/eca-subagent-text-p params))
+        (let* ((chat-id (plist-get params :chatId))
+               (text (plist-get (plist-get params :content) :text))
+               (entry (seq-find (lambda (e)
+                                  (and (eq (car e) session)
+                                       (equal (plist-get (cadr e) :chatId) chat-id)))
+                                my/eca-subagent-text--pending)))
+          (if entry
+              (setcdr (cdr entry) (cons text (cddr entry)))
+            (push (cons session (cons params (list text)))
+                  my/eca-subagent-text--pending))
+          (unless (timerp my/eca-subagent-text--timer)
+            (setq my/eca-subagent-text--timer
+                  (run-with-timer my/eca-subagent-text-batch-interval nil
+                                  #'my/eca-subagent-text--on-timer)))))
+       (t
+        (when my/eca-subagent-text--pending
+          (my/eca-subagent-text-flush!))
+        (apply orig args)))))
 
   :hook ((eca-chat-mode . my/eca-chat-mode-hook)
          (eca-chat-mode . agent-chat-mode))
@@ -477,6 +675,11 @@ this buffer."
   ;; where my/eca-auto-expand-blocks is nil (the default).
   (advice-add 'eca-chat--add-expandable-content :after #'my/eca-auto-expand-block)
 
+  ;; Render streamed subagent text in batches: ECA renders each chunk on
+  ;; arrival, which lags Emacs while an open subagent block streams its
+  ;; report.  Drop this once eca-emacs batches subagent text itself.
+  (advice-add 'eca-chat-content-received :around #'my/eca-batch-subagent-text)
+
   ;; Fix @file completion with consult-completion-in-region (and any completing-read-based
   ;; UI).  Those UIs call completing-read and insert the returned string, which strips text
   ;; properties — including `eca-chat-completion-item' that exit functions need to resolve
@@ -494,6 +697,7 @@ this buffer."
   (setq eca-chat-hide-markdown-markup nil)
 
   :custom
+  (eca-process-wrapper-function #'my/eca-server-env-wrapper)
   (eca-chat-auto-add-repomap nil)
   ;; (eca-worktree-mode 'isolated)
   ;; Keep tool call blocks open after they complete — no manual tabbing needed.

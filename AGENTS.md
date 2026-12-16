@@ -19,4 +19,4 @@
 - **Keybindings:** Define via `:bind` / `:bind-keymap` inside `use-package`, or `global-set-key` in `settings/` files; use `[remap cmd]` for semantic rebinds; avoid shadowing standard defaults without a comment.
 - **Error handling:** Use `user-error` for interactive validation; wrap risky ops in `condition-case`; use `message` for informational logs; avoid broad `ignore-errors` except for non-critical UX paths.
 - **custom.el:** Never edit by hand — it is machine-written by the Emacs Custom system. Keep `(setq custom-file "custom.el")` in `init.el`.
-- **Committing:** Byte-compile before committing to catch warnings; when renaming a file update its `provide` symbol and all `require` call-sites. NEVER commit code. You can maximally suggest a commit message
+- **Committing:** Byte-compile before committing to catch warnings; when renaming a file update its `provide` symbol and all `require` call-sites.
