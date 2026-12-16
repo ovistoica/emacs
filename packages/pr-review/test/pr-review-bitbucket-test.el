@@ -38,6 +38,11 @@
                     "see https://bitbucket.org/ohanainc/kapital/pull-requests/14593"))
       (expect (pr-review-bitbucket-parse-link text) :to-be nil))))
 
+(describe "pr-review-bitbucket-link"
+  (it "returns the canonical link of a pull request"
+    (expect (pr-review-bitbucket-link "ohanainc" "kapital" 14593)
+            :to-equal "https://bitbucket.org/ohanainc/kapital/pull-requests/14593")))
+
 (describe "pr-review-bitbucket-choose-clones"
   (it "matches an SSH origin"
     (expect (pr-review-bitbucket-choose-clones

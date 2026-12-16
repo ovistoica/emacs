@@ -55,7 +55,7 @@
         (expect 'pr-review-magit-show :to-have-been-called-with worktree)
         (expect (pr-review-git-read-state (pr-review-git-state-file worktree))
                 :to-equal
-                `(:link ,(concat (pr-review-fixture-link fixture) "/diff")
+                `(:link "https://bitbucket.org/fixture/repo/pull-requests/1"
                   :workspace "fixture" :repo "repo" :id 1 :clone ,clone
                   :source "feature/the-pr" :destination "main"
                   :title "The fixture pull request" :author "Agent"
@@ -432,7 +432,25 @@
                 '("#1: refresh refused: local edits in other.txt")))
       (expect (spy-calls-args-for 'yes-or-no-p 0)
               :to-equal '("#1: local edits in other.txt. Discard them and refresh? "))
+      (expect 'pr-review-bitbucket--api :not :to-have-been-called)
       (expect (pr-review-fixture-git worktree "diff" "--name-only") :not :to-match "added")))
+
+  (it "asks about local edits before it reads the pull request again"
+    (pr-review-fixture-with-environment
+      (pr-review-fixture-agent-push fixture 'local-edit)
+      (pr-review-fixture-change-line (expand-file-name "other.txt" worktree) "other" 1 "TYPED")
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let (api-calls-when-asked)
+        (spy-on 'yes-or-no-p
+                :and-call-fake (lambda (&rest _)
+                                 (setq api-calls-when-asked
+                                       (spy-calls-count 'pr-review-bitbucket--api))
+                                 t))
+        (let ((default-directory worktree))
+          (pr-review-refresh))
+        (expect api-calls-when-asked :to-equal 0)
+        (expect 'pr-review-bitbucket--api :to-have-been-called))))
 
   (it "discards local edits on yes, then refreshes"
     (pr-review-fixture-with-environment

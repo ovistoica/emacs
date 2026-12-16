@@ -46,6 +46,27 @@
              "CHM-513" pr-review-chat-test--link)
             :not :to-be-truthy))
 
+  (it "matches the link with a path, a query or a fragment after it, either side"
+    (dolist (text (list (concat pr-review-chat-test--link "/diff")
+                        (concat pr-review-chat-test--link "?tab=diff")
+                        (concat "see " pr-review-chat-test--link "#comment-1 there")))
+      (expect (pr-review-chat-match-p
+               (pr-review-chat-test--record "a" :title "CHM-513 work" :text text)
+               "CHM-513" pr-review-chat-test--link)
+              :to-be-truthy))
+    (expect (pr-review-chat-match-p
+             (pr-review-chat-test--record "a" :title "CHM-513 work"
+                                          :text pr-review-chat-test--link)
+             "CHM-513" (concat pr-review-chat-test--link "/diff?x=1#y"))
+            :to-be-truthy))
+
+  (it "does not match the link of another pull request whose id starts the same"
+    (expect (pr-review-chat-match-p
+             (pr-review-chat-test--record
+              "a" :title "CHM-513 work" :text (concat pr-review-chat-test--link "0"))
+             "CHM-513" pr-review-chat-test--link)
+            :not :to-be-truthy))
+
   (it "never matches when the source branch has no Jira key"
     (expect (pr-review-chat-match-p
              (pr-review-chat-test--record "a" :title "fix things"

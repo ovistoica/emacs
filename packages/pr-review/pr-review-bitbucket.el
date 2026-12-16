@@ -29,6 +29,12 @@ number, or nil when TEXT is not such a link."
             :repo (match-string 2 text)
             :id (string-to-number (match-string 3 text))))))
 
+(defun pr-review-bitbucket-link (workspace repo id)
+  "Return the canonical link of pull request ID of WORKSPACE/REPO.
+It is `https://bitbucket.org/<ws>/<repo>/pull-requests/<id>', with no
+path, query or fragment after the id."
+  (format "https://bitbucket.org/%s/%s/pull-requests/%s" workspace repo id))
+
 (defun pr-review-bitbucket-origin-names-p (url workspace repo)
   "Return non-nil when the remote URL names WORKSPACE/REPO.
 URL may be in SSH form (`git@host:ws/repo.git', `ssh://git@host/ws/repo')
