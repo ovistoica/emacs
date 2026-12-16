@@ -147,6 +147,28 @@
                         :destination-hash "ba9876543210"
                         :source-repository "ohanainc/kapital"))))
 
+(describe "pr-review-bitbucket-full-sha"
+  (it "expands a short hash through the commit endpoint of the repository"
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value
+            '((hash . "0123456789abcdef0123456789abcdef01234567") (type . "commit")))
+    (expect (pr-review-bitbucket-full-sha "ws" "repo" "0123456789ab")
+            :to-equal "0123456789abcdef0123456789abcdef01234567")
+    (expect 'pr-review-bitbucket--api
+            :to-have-been-called-with "/repositories/ws/repo/commit/0123456789ab"))
+
+  (it "returns a full SHA as it is, without a request"
+    (spy-on 'pr-review-bitbucket--api)
+    (expect (pr-review-bitbucket-full-sha "ws" "repo"
+                                          "0123456789abcdef0123456789abcdef01234567")
+            :to-equal "0123456789abcdef0123456789abcdef01234567")
+    (expect 'pr-review-bitbucket--api :not :to-have-been-called))
+
+  (it "signals a Bitbucket error when the answer has no full SHA"
+    (spy-on 'pr-review-bitbucket--api :and-return-value '((type . "error")))
+    (expect (pr-review-bitbucket-full-sha "ws" "repo" "0123456789ab")
+            :to-throw 'pr-review-bitbucket-error)))
+
 (describe "pr-review-bitbucket--api"
   :var (dir)
   (before-each

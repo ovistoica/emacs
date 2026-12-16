@@ -227,6 +227,45 @@ FACTS are its facts, see `pr-review-bitbucket-pull-request-facts'."
                                id source-repository
                                (format "pr-review reviews only branches of %s." full-name))))))
 
+;;;; Merged and declined pull requests
+
+;; An open pull request is fetched by its branch names.  A merged or
+;; declined one is fetched by the full SHAs of the two commits Bitbucket
+;; kept: its source branch may be deleted (`close_source_branch') or may
+;; have moved on, and Bitbucket serves any commit by its full SHA.
+;;
+;; Open check 4, `SUPERSEDED': the fourth state of the API, a pull request
+;; closed because a newer one replaced it; kapital has none.  It is
+;; closed like a declined one and its object has the same
+;; `.source.commit.hash' and `.destination.commit.hash', and Bitbucket
+;; serves any commit by full SHA (facts.md), so this SHA fetch would
+;; serve it with no extra code.  Not tried on Bitbucket (no such pull
+;; request to try); the spec refuses it anyway, in `pr-review--check-state'.
+
+(defconst pr-review--closed-states '("MERGED" "DECLINED")
+  "States of a pull request that is fetched by full SHA.")
+
+(defun pr-review--fetch-facts (workspace repo id facts)
+  "Return FACTS of pull request ID of WORKSPACE/REPO, ready for the fetch.
+For a merged or declined pull request, add :fetch-source and
+:fetch-destination, the full SHAs of :source-hash and :destination-hash
+\(see `pr-review-bitbucket-full-sha').  Other FACTS are returned as they
+are.  A failed expansion is a `user-error' that names the hash."
+  (if (not (member (plist-get facts :state) pr-review--closed-states))
+      facts
+    (let ((expand
+           (lambda (hash)
+             (condition-case err
+                 (pr-review-bitbucket-full-sha workspace repo hash)
+               (pr-review-bitbucket-error
+                (user-error "#%s: cannot expand commit %s to a full SHA: %s"
+                            id hash (or (car (split-string (or (plist-get (cdr err) :err) "")
+                                                           "\n" t "[ \t]+"))
+                                        "no error output")))))))
+      (append (list :fetch-source (funcall expand (plist-get facts :source-hash))
+                    :fetch-destination (funcall expand (plist-get facts :destination-hash)))
+              facts))))
+
 ;;;###autoload
 (defun pr-review-open (link)
   "Open a new review of the Bitbucket pull request at LINK, or return to one.
@@ -263,10 +302,8 @@ remote-tracking ref of the clone moves."
   (let* ((clone (pr-review-find-clone workspace repo))
          (facts (pr-review--read-pull-request workspace repo id)))
     (pr-review--check-not-fork workspace repo id facts)
-    ;; Merged and declined pull requests come with a later version.
-    (unless (equal (plist-get facts :state) "OPEN")
-      (user-error "%s" (format "#%s is %s. pr-review reviews only open pull requests."
-                               id (plist-get facts :state))))
+    (pr-review--check-state id facts)
+    (setq facts (pr-review--fetch-facts workspace repo id facts))
     (let* ((state (list :link (string-trim link)
                         :workspace workspace :repo repo :id id :clone clone
                         :source (plist-get facts :source)
@@ -277,7 +314,8 @@ remote-tracking ref of the clone moves."
                         :state (plist-get facts :state)))
            (worktree
             (condition-case err
-                (pr-review-git-open state)
+                (pr-review-git-open state (plist-get facts :fetch-source)
+                                    (plist-get facts :fetch-destination))
               (pr-review-git-error
                (user-error "%s" (pr-review-bitbucket-error-message
                                  id (pr-review--git-step-name (plist-get (cdr err) :args))
@@ -374,6 +412,8 @@ local edits, offer to discard them.  One message says what changed."
            (_ (progn (pr-review--check-not-fork (plist-get state :workspace)
                                                 (plist-get state :repo) id facts)
                      (pr-review--check-state id facts)))
+           (facts (pr-review--fetch-facts (plist-get state :workspace)
+                                          (plist-get state :repo) id facts))
            (result
             (condition-case err
                 (pr-review--refresh-or-discard worktree id facts)

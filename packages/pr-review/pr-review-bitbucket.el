@@ -246,5 +246,24 @@ error output go to `*pr-review-log*'."
         (signal 'pr-review-bitbucket-error (cadr outcome)))
       (car outcome))))
 
+;;;; Full SHA
+
+(defun pr-review-bitbucket-full-sha (workspace repo hash)
+  "Return the full SHA of the commit HASH in WORKSPACE/REPO.
+The API gives 12-character hashes, and git fetches a commit only by its
+full SHA.  Ask `/repositories/<ws>/<repo>/commit/<hash>', whose `.hash'
+is the full SHA.  A HASH of 40 hex digits is returned as it is, with no
+request.  A failed request, or an answer with no full SHA, signals
+`pr-review-bitbucket-error'."
+  (if (string-match-p "\\`[0-9a-f]\\{40\\}\\'" hash)
+      hash
+    (let* ((path (format "/repositories/%s/%s/commit/%s" workspace repo hash))
+           (full (alist-get 'hash (pr-review-bitbucket--api path))))
+      (unless (and (stringp full) (string-match-p "\\`[0-9a-f]\\{40\\}\\'" full))
+        (signal 'pr-review-bitbucket-error
+                (list :kind 'other :err (format "no full SHA for %s in the answer\n" hash)
+                      :path path)))
+      full)))
+
 (provide 'pr-review-bitbucket)
 ;;; pr-review-bitbucket.el ends here
