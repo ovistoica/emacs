@@ -470,7 +470,7 @@ It is `refs/pr-review/<id>/tip'.  Return nil when it cannot be read."
 See `pr-review-notes-location'."
   (if (derived-mode-p 'magit-mode)
       (pr-review-magit-note-source)
-    (user-error "Write a note from the review status buffer")))
+    (pr-review--source-note-source (plist-get (pr-review--current-review) :worktree))))
 
 (defun pr-review--note-label (note)
   "Return NOTE as `<id>  <place>  <first line of the instruction>'."
@@ -480,10 +480,13 @@ See `pr-review-notes-location'."
 (defun pr-review--choose-note (review)
   "Return the unsent note at point in REVIEW, or ask for one.
 REVIEW is a plist of `pr-review--current-review'.  The note at point is
-the note section at point in the status buffer.  Signal a `user-error'
-when the review has no unsent note."
+the note section at point in the status buffer, or the note shown under
+the code at point in a source file (see `pr-review--source-note-at-point').
+Signal a `user-error' when the review has no unsent note."
   (let* ((git-dir (plist-get review :git-dir))
-         (id (and (derived-mode-p 'magit-mode) (pr-review-magit-note-at-point))))
+         (id (if (derived-mode-p 'magit-mode)
+                 (pr-review-magit-note-at-point)
+               (pr-review--source-note-at-point git-dir))))
     (or (and id (pr-review-notes-get git-dir id))
         (let ((choices (mapcar (lambda (note) (cons (pr-review--note-label note) note))
                                (pr-review-notes-unsent (pr-review-notes-read git-dir)))))
@@ -495,9 +498,10 @@ when the review has no unsent note."
 (defun pr-review-note-new ()
   "Write a review note on the hunk, the file heading or the region at point.
 The note points at the hunk's new-side lines, the selected lines, or the
-whole file.  A selection of only removed lines, and a deleted file, give
-a note on the old side.  Type the instruction for the agent in the
-compose buffer that opens."
+whole file.  In a source file of the review worktree it points at the
+lines of the region, or at the current line.  A selection of only
+removed lines, and a deleted file, give a note on the old side.  Type
+the instruction for the agent in the compose buffer that opens."
   (interactive)
   (let* ((review (pr-review--current-review))
          (_ (pr-review-check-interrupted (plist-get review :worktree)))
@@ -915,6 +919,114 @@ which would otherwise insert an `ns' form into an empty new `.clj' file."
     (pr-review-source-mode 1)))
 
 (add-hook 'find-file-hook #'pr-review-source-maybe-enable -50)
+
+;;;; Notes from source files and under the code
+
+(defun pr-review--source-note-source (worktree)
+  "Return (ORIGIN . DATA) for a note on this source file of WORKTREE.
+With an active region the origin is `source-region', else
+`source-line'.  See `pr-review-notes--source-location'."
+  (unless (and buffer-file-name (file-in-directory-p buffer-file-name worktree))
+    (user-error "Write a note from the review status buffer or a file of the review worktree"))
+  (let* ((file (file-relative-name buffer-file-name worktree))
+         (status (pr-review-git-file-status worktree file))
+         (region (use-region-p))
+         (start (if region (region-beginning) (point)))
+         (end (if region (region-end) (point))))
+    (cons (if region 'source-region 'source-line)
+          (list :file file
+                :old-file (cdr status)
+                :status (car status)
+                :first-line (line-number-at-pos start t)
+                :last-line (line-number-at-pos end t)
+                :end-bol (and region (save-excursion (goto-char end) (bolp)))))))
+
+(defun pr-review--source-note-at-point (git-dir)
+  "Return the id of the unsent note shown under the code at point, or nil.
+GIT-DIR is the git directory of the review.  Notes show under the code
+only when `pr-review-show-notes-under-code' is non-nil.  When several
+notes are shown on the line at point, ask which."
+  (let ((ids (pr-review-notes-ids-at-line)))
+    (if (cdr ids)
+        (let ((choices (mapcar (lambda (id)
+                                 (let ((note (pr-review-notes-get git-dir id)))
+                                   (cons (pr-review--note-label note) id)))
+                               ids)))
+          (cdr (assoc (completing-read "Note: " choices nil t) choices)))
+      (car ids))))
+
+(defvar-local pr-review--source-git-dir nil
+  "Git directory of the review worktree of this source buffer, once known.")
+
+(defun pr-review--source-buffer-git-dir ()
+  "Return the git directory of the review worktree of this source buffer, or nil."
+  (or pr-review--source-git-dir
+      (setq pr-review--source-git-dir
+            (when-let* ((root (pr-review-git-review-worktree-root default-directory)))
+              (ignore-errors (pr-review-git-dir root))))))
+
+(defun pr-review--draw-source-notes ()
+  "Show the unsent new-side notes of this source file under their lines.
+Do it only when `pr-review-show-notes-under-code' is non-nil; else
+remove what was shown."
+  (pr-review-notes-clear-overlays)
+  (when-let* ((_ pr-review-show-notes-under-code)
+              (_ pr-review-source-mode)
+              (_ buffer-file-name)
+              (git-dir (pr-review--source-buffer-git-dir))
+              (root (pr-review-git-review-worktree-root default-directory))
+              (file (file-relative-name buffer-file-name root)))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (let ((count (count-lines (point-min) (point-max))))
+          (dolist (note (pr-review-notes-unsent (pr-review-notes-read git-dir)))
+            (let ((lines (plist-get note :lines)))
+              (when (and lines
+                         (eq (plist-get note :side) 'new)
+                         (equal (plist-get note :file) file)
+                         (<= (car lines) (max count 1)))
+                (goto-char (point-min))
+                (forward-line (1- (car lines)))
+                (let ((start (point)))
+                  (forward-line (- (min (cdr lines) count) (car lines)))
+                  (pr-review-notes-add-overlays start (line-end-position) note))))))))))
+
+(defun pr-review--source-notes-setup ()
+  "Show the notes under the code when `pr-review-source-mode' turns on.
+Remove them when it turns off.  On `pr-review-source-mode-hook'."
+  (if pr-review-source-mode
+      (progn
+        ;; A revert replaces the text, so the notes are drawn again after it.
+        (add-hook 'after-revert-hook #'pr-review--draw-source-notes nil t)
+        (pr-review--draw-source-notes))
+    (remove-hook 'after-revert-hook #'pr-review--draw-source-notes t)
+    (pr-review-notes-clear-overlays)))
+
+(add-hook 'pr-review-source-mode-hook #'pr-review--source-notes-setup)
+
+(defun pr-review-redraw-notes-under-code (&optional git-dir)
+  "Redraw the notes under the code of the review GIT-DIR, or of every review.
+It redraws the source buffers of the review worktree and its review
+status buffer, with or without `pr-review-show-notes-under-code'.  It is
+on `pr-review-notes-change-functions', so every change of a notes file
+calls it: a new, edited, deleted, sent or reopened note."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (cond
+       ((bound-and-true-p pr-review-source-mode)
+        (when (or (not git-dir)
+                  (when-let* ((own (pr-review--source-buffer-git-dir)))
+                    (file-equal-p own git-dir)))
+          (pr-review--draw-source-notes)))
+       ((and (bound-and-true-p pr-review-status-mode)
+             (derived-mode-p 'magit-status-mode))
+        (when (or (not git-dir)
+                  (when-let* ((own (magit-gitdir)))
+                    (file-equal-p own git-dir)))
+          (pr-review-magit-draw-notes)))))))
+
+(add-hook 'pr-review-notes-change-functions #'pr-review-redraw-notes-under-code)
 
 (provide 'pr-review)
 ;;; pr-review.el ends here

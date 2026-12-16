@@ -902,5 +902,33 @@ not count.  Nothing is fetched and `@{u}' is not used."
                                            "--untracked-files=no"
                                            "--ignore-submodules=untracked")))))
 
+;;;; Status of a file in the pull request
+
+(defun pr-review-git-file-status (worktree file)
+  "Return the status of FILE in the diff of the review WORKTREE.
+FILE is repository-relative, its path in the worktree.  The diff is
+`git diff -M HEAD', from the merge-base to the files, reviewed or not.
+The value is (STATUS . OLD-FILE): STATUS is `new', `deleted', `renamed'
+or `modified', OLD-FILE the old path of a renamed file, else nil.  A
+file that the pull request does not change counts as `modified'."
+  (let ((items (split-string (pr-review-git-string worktree "diff" "-M" "--name-status"
+                                                   "-z" "HEAD")
+                             "\0" t))
+        found)
+    ;; Each entry is a status, then one path, or two for a rename or copy.
+    (while (and items (not found))
+      (let ((status (pop items)))
+        (if (string-match-p "\\`[RC]" status)
+            (let ((old (pop items))
+                  (new (pop items)))
+              (when (equal new file)
+                (setq found (if (string-prefix-p "R" status)
+                                (cons 'renamed old)
+                              (cons 'new nil)))))
+          (when (equal (pop items) file)
+            (setq found (cons (pcase (aref status 0) (?A 'new) (?D 'deleted) (_ 'modified))
+                              nil))))))
+    (or found (cons 'modified nil))))
+
 (provide 'pr-review-git)
 ;;; pr-review-git.el ends here

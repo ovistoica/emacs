@@ -44,9 +44,19 @@ does not exist."
         (pr-review-git-read-state file)
       (list :next-id 1 :notes nil))))
 
+(defvar pr-review-notes-change-functions nil
+  "Functions called after the notes of a review changed.
+Each is called with the git directory of the review, or with nil when
+every review may show its notes differently (the option
+`pr-review-show-notes-under-code' changed).  Every write of a notes
+file runs them, so a new, edited, deleted, sent or reopened note is
+seen by each.")
+
 (defun pr-review-notes-write (git-dir notes)
-  "Write NOTES, a plist as `pr-review-notes-read' returns, for GIT-DIR."
-  (pr-review-git-write-state (pr-review-notes-file git-dir) notes))
+  "Write NOTES, a plist as `pr-review-notes-read' returns, for GIT-DIR.
+Then run `pr-review-notes-change-functions' with GIT-DIR."
+  (pr-review-git-write-state (pr-review-notes-file git-dir) notes)
+  (run-hook-with-args 'pr-review-notes-change-functions git-dir))
 
 (defun pr-review-notes-update (git-dir function)
   "Replace the notes of GIT-DIR by what FUNCTION returns for them.
@@ -293,6 +303,89 @@ See `pr-review-notes--difftastic-location'."
 See `pr-review-notes--difftastic-location'."
   (pr-review-notes--difftastic-location 'difftastic-region data))
 
+(defun pr-review-notes--source-location (origin data)
+  "Return the place of a note of ORIGIN on lines of a source file.
+DATA has, besides the common keys of `pr-review-notes-location',
+:first-line and :last-line, the lines where the region (or point)
+starts and ends, and :end-bol, non-nil when the region ends at the
+start of :last-line, so that line is not part of it.  A source file is
+the file of the review worktree, so the lines are on the new side, as
+in the worktree."
+  (let* ((first (plist-get data :first-line))
+         (last (if (and (plist-get data :end-bol) (> (plist-get data :last-line) first))
+                   (1- (plist-get data :last-line))
+                 (plist-get data :last-line))))
+    (list :origin origin
+          :side 'new
+          :file (plist-get data :file)
+          :old-file (plist-get data :old-file)
+          :status (plist-get data :status)
+          :lines (cons first last)
+          :diff nil)))
+
+(cl-defmethod pr-review-notes-location ((_origin (eql source-region)) data)
+  "Return the place of a note on the region's lines in a source file.
+See `pr-review-notes--source-location' for DATA."
+  (pr-review-notes--source-location 'source-region data))
+
+(cl-defmethod pr-review-notes-location ((_origin (eql source-line)) data)
+  "Return the place of a note on the current line of a source file.
+See `pr-review-notes--source-location' for DATA."
+  (pr-review-notes--source-location 'source-line data))
+
+(defun pr-review-notes-hunk-lines (notes data)
+  "Return which body lines of a stock hunk each of NOTES points at.
+DATA is the data of the hunk, as for `pr-review-notes--stock-location'
+\(:selected is ignored).  The value is a list of (ID FIRST LAST), one per
+note that points at a line of the hunk, in the order of NOTES: ID is
+the note's id, FIRST and LAST the 0-based indexes in :body of its first
+and last line there.  A new-side note matches the new lines of the file
+:file, an old-side note the old lines of :old-file (or :file).  Note
+lines count as in the worktree (new side) or `HEAD' (old side), so the
+hunk's index line numbers are mapped as for a note written on it.  Notes
+on the whole file match no line.  This function is pure."
+  (let* ((staged (eq (plist-get data :section) 'staged))
+         (old (plist-get data :from-start))
+         (new (plist-get data :to-start))
+         (index 0)
+         rows)
+    ;; Each row is (INDEX OLD-LINE NEW-LINE), nil for a side it is not on.
+    (dolist (line (plist-get data :body))
+      (let ((mark (and (> (length line) 0) (aref line 0))))
+        (when (memq mark '(?\s ?- ?+))
+          (push (list index
+                      (when (memq mark '(?\s ?-))
+                        (if staged
+                            old
+                          (pr-review-notes--map-line (plist-get data :staged-hunks) old t)))
+                      (when (memq mark '(?\s ?+))
+                        (if staged
+                            (pr-review-notes--map-line (plist-get data :unstaged-hunks) new)
+                          new)))
+                rows))
+        (when (memq mark '(?\s ?-)) (cl-incf old))
+        (when (memq mark '(?\s ?+)) (cl-incf new)))
+      (cl-incf index))
+    (setq rows (nreverse rows))
+    (delq nil
+          (mapcar
+           (lambda (note)
+             (let* ((lines (plist-get note :lines))
+                    (old-side (eq (plist-get note :side) 'old))
+                    (file (if old-side
+                              (or (plist-get data :old-file) (plist-get data :file))
+                            (plist-get data :file)))
+                    (hits (and lines
+                               (equal (plist-get note :file) file)
+                               (seq-filter
+                                (lambda (row)
+                                  (let ((number (if old-side (nth 1 row) (nth 2 row))))
+                                    (and number (<= (car lines) number (cdr lines)))))
+                                rows))))
+               (when hits
+                 (list (plist-get note :id) (caar hits) (car (car (last hits)))))))
+           notes))))
+
 (defun pr-review-notes-place (note)
   "Return a short label of the place NOTE points at, as `a.clj:3-7'."
   (let ((lines (plist-get note :lines)))
@@ -337,6 +430,73 @@ merge-base.  Return nil for a whole-file note."
              (insert-file-contents (expand-file-name file worktree)))
            (buffer-string)))
        range))))
+
+;;;; Notes under the code
+
+(defun pr-review-notes--set-show-under-code (symbol value)
+  "Set SYMBOL to VALUE and redraw the notes under the code of every review."
+  (set-default symbol value)
+  (run-hook-with-args 'pr-review-notes-change-functions nil))
+
+(defcustom pr-review-show-notes-under-code nil
+  "Whether the unsent review notes show under the code they apply to.
+When non-nil, the lines of each unsent note are highlighted and its
+instruction shows under them, in stock diff hunks of the review status
+buffer and in source files of the review worktree.  In a source file,
+`C-c r e' and `C-c r k' then act on the note under point.
+Set it with `customize-set-variable' or `setopt', so open buffers follow."
+  :type 'boolean
+  :group 'pr-review
+  :initialize #'custom-initialize-default
+  :set #'pr-review-notes--set-show-under-code)
+
+(defface pr-review-note-lines
+  '((t :inherit highlight :extend t))
+  "Face of the lines that an unsent review note points at."
+  :group 'pr-review)
+
+(defface pr-review-note-text
+  '((t :inherit font-lock-doc-face :slant italic))
+  "Face of the instruction of a review note shown under its lines."
+  :group 'pr-review)
+
+(defvar-local pr-review-notes--overlays nil
+  "Overlays of the review notes shown under the code in this buffer.")
+
+(defun pr-review-notes-clear-overlays ()
+  "Remove the review notes shown under the code in this buffer."
+  (mapc #'delete-overlay pr-review-notes--overlays)
+  (setq pr-review-notes--overlays nil))
+
+(defun pr-review-notes-under-text (note)
+  "Return the text shown under the lines of NOTE: its instruction, indented."
+  (concat (propertize "\n" 'face 'pr-review-note-lines)
+          (propertize (concat "  ✎ "
+                              (string-join (split-string (string-trim-right
+                                                          (plist-get note :instruction))
+                                                         "\n")
+                                           "\n    "))
+                      'face 'pr-review-note-text)))
+
+(defun pr-review-notes-add-overlays (start end note)
+  "Highlight START to END in this buffer for NOTE and show it under END.
+END is the end of the last line of NOTE.  Both overlays have the
+property `pr-review-note', the id of NOTE."
+  (let ((lines (make-overlay start end nil nil t))
+        (text (make-overlay end end)))
+    (overlay-put lines 'face 'pr-review-note-lines)
+    (overlay-put lines 'pr-review-note (plist-get note :id))
+    (overlay-put text 'pr-review-note (plist-get note :id))
+    (overlay-put text 'after-string (pr-review-notes-under-text note))
+    (push lines pr-review-notes--overlays)
+    (push text pr-review-notes--overlays)))
+
+(defun pr-review-notes-ids-at-line ()
+  "Return the ids of the notes shown under the code on the line at point."
+  (delete-dups
+   (delq nil (mapcar (lambda (overlay) (overlay-get overlay 'pr-review-note))
+                     (overlays-in (line-beginning-position)
+                                  (min (point-max) (1+ (line-end-position))))))))
 
 ;;;; The compose buffer
 
