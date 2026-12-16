@@ -679,6 +679,65 @@ edits of the review worktree."
           (pr-review--redraw worktree)
           (message "#%s: the last refresh is undone" id))))))
 
+;;;; Submit
+
+(defun pr-review--review-ref (review state name)
+  "Return the commit of the private ref NAME of REVIEW, or nil.
+REVIEW is a plist of `pr-review--current-review', STATE its
+`pr-review.eld'."
+  (let ((result (pr-review-git-run (plist-get review :worktree) "rev-parse" "--verify"
+                                   (concat (pr-review-git-ref (plist-get state :id) name)
+                                           "^{commit}"))))
+    (when (eql 0 (plist-get result :exit))
+      (string-trim (plist-get result :out)))))
+
+(defun pr-review--batch (review)
+  "Return the batch of the unsent notes of REVIEW, as (:text TEXT :ids IDS).
+REVIEW is a plist of `pr-review--current-review'.  TEXT is the batch
+text of `pr-review-notes-batch-text'; IDS are the note ids in batch
+order, for `pr-review-notes-mark-sent'.  Signal a `user-error' when
+there is no unsent note."
+  (let* ((git-dir (plist-get review :git-dir))
+         (notes (pr-review-notes-batch-sort
+                 (pr-review-notes-unsent (pr-review-notes-read git-dir)))))
+    (unless notes
+      (user-error "No unsent review notes"))
+    (let ((state (pr-review-git-read-state
+                  (expand-file-name pr-review-git-state-file-name git-dir))))
+      (list :text (pr-review-notes-batch-text
+                   (list :id (plist-get state :id)
+                         :title (plist-get state :title)
+                         :link (plist-get state :link)
+                         :source (plist-get state :source)
+                         :commit (pr-review--review-ref review state "tip")
+                         :merge-base (pr-review--review-ref review state "base"))
+                   notes)
+            :ids (mapcar (lambda (note) (plist-get note :id)) notes)))))
+
+(defun pr-review--copy-batch (review batch)
+  "Put the text of BATCH in the kill ring and mark its notes as sent.
+BATCH is a plist of `pr-review--batch' for REVIEW.  The notes get the
+target `copied'.  Return the batch number."
+  (kill-new (plist-get batch :text))
+  (let ((number (pr-review-notes-mark-sent (plist-get review :git-dir)
+                                           (plist-get batch :ids) 'copied "copied")))
+    (pr-review-magit-refresh-status (plist-get review :worktree))
+    (message "Batch %d copied as Markdown: %d %s" number (length (plist-get batch :ids))
+             (if (cdr (plist-get batch :ids)) "notes" "note"))
+    number))
+
+;;;###autoload
+(defun pr-review-submit ()
+  "Send the unsent review notes of this review as one batch.
+The batch is plain Markdown; it is copied to the kill ring, ready to
+paste into any chat, and its notes become sent notes.  The next batch
+holds only notes written or reopened after it."
+  (interactive)
+  (let ((review (pr-review--current-review)))
+    ;; Ticket 31 chooses a target chat here and copies only for the
+    ;; Copy as Markdown entry.
+    (pr-review--copy-batch review (pr-review--batch review))))
+
 ;;;; Menu
 
 ;;;###autoload (autoload 'pr-review-menu "pr-review" nil t)
@@ -695,6 +754,8 @@ suffix to the Notes or the Review group."
     ("o" "Open a review" pr-review-open)
     ("g" "Refresh" pr-review-refresh)
     ("u" "Undo the last refresh" pr-review-undo-refresh)]])
+
+(transient-append-suffix 'pr-review-menu "g" '("s" "Submit notes" pr-review-submit))
 
 (provide 'pr-review)
 ;;; pr-review.el ends here
