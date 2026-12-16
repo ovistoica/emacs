@@ -1474,9 +1474,14 @@ copy or discard them first.  See `pr-review-finish-review'."
 REVIEW is a review candidate of `pr-review-list-reviews' whose worktree
 directory is gone.  Restore brings the directory back with its reviewed
 hunks and notes (`pr-review-git-restore') and shows its status buffer.
-Finish is `pr-review-finish-review', with its offer for unsent notes."
+Finish is `pr-review-finish-review', with its offer for unsent notes.
+When git lost the worktree's place, it is where the open step puts it,
+as for the restore, so the finish functions get that directory."
   (let* ((id (plist-get review :id))
-         (worktree (or (plist-get review :worktree) (plist-get review :git-dir)))
+         (worktree (file-name-as-directory
+                    (or (plist-get review :worktree)
+                        (pr-review-git-worktree-directory (plist-get review :clone) id))))
+         (review (plist-put (copy-sequence review) :worktree worktree))
          (choice (completing-read
                   (format "#%s: the review worktree %s is missing. %s"
                           id (abbreviate-file-name worktree)

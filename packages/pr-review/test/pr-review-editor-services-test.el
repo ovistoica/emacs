@@ -238,4 +238,66 @@
               :to-be-truthy))
     (expect (file-exists-p worktree) :not :to-be-truthy)))
 
+(describe "Finish of a review whose worktree is gone, from the Restore or Finish offer"
+  :var (fixture clone worktree session)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (require 'pr-review)
+    (pr-review-editor-services-test--reset-lsp)
+    (setq fixture (pr-review-fixture-create)
+          clone (plist-get fixture :clone))
+    (pr-review-fixture-with-environment
+      (setq worktree (file-name-as-directory (pr-review-status-fixture-open fixture)))
+      ;; Puts the review worktree into the LSP session.
+      (pr-review-editor-services-test--visit worktree "edited.txt"))
+    (setq eca--sessions nil
+          session (make-eca--session :id 1 :status 'started
+                                     :workspace-folders
+                                     (list (directory-file-name clone)
+                                           (directory-file-name worktree))))
+    (setq eca--sessions (list (cons 1 session)))
+    (spy-on 'eca-api-notify)
+    (spy-on 'yes-or-no-p :and-return-value t)
+    (spy-on 'completing-read :and-return-value "Finish")
+    (spy-on 'message :and-call-through))
+  (after-each
+    (setq eca--sessions nil)
+    (pr-review-status-fixture-kill-buffers)
+    (when fixture (pr-review-fixture-delete fixture))
+    (pr-review-editor-services-test--reset-lsp))
+
+  (defun pr-review-editor-services-test--finish-missing (clone)
+    "Finish the only review of CLONE through the offer for a missing worktree."
+    (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
+      (pr-review--open-missing (car (pr-review-list-reviews)))))
+
+  (defun pr-review-editor-services-test--finish-errors ()
+    "Return the messages of finish functions that failed."
+    (seq-filter (lambda (args) (equal (car args) "pr-review-finish-functions: %s"))
+                (spy-calls-all-args 'message)))
+
+  (it "removes the review worktree from the LSP and ECA sessions"
+    (delete-directory worktree t)
+    (pr-review-fixture-with-environment
+      (expect (pr-review-editor-services-test--finish-missing clone) :to-equal worktree))
+    (expect (pr-review-editor-services-test--finish-errors) :to-equal nil)
+    (expect (lsp-session-folders (lsp-session)) :to-equal nil)
+    (expect (pr-review-editor-services-test--session-file)
+            :not :to-match (regexp-quote "review-1"))
+    (expect (eca--session-workspace-folders session)
+            :to-equal (list (directory-file-name clone)))
+    (expect (pr-review-git-reviews clone) :to-equal nil))
+
+  (it "removes it also when git lost the worktree's place"
+    (let ((git-dir (pr-review-git-dir worktree)))
+      (delete-directory worktree t)
+      (delete-file (expand-file-name "gitdir" git-dir)))
+    (pr-review-fixture-with-environment
+      (expect (pr-review-editor-services-test--finish-missing clone) :to-equal worktree))
+    (expect (pr-review-editor-services-test--finish-errors) :to-equal nil)
+    (expect (lsp-session-folders (lsp-session)) :to-equal nil)
+    (expect (eca--session-workspace-folders session)
+            :to-equal (list (directory-file-name clone)))
+    (expect (pr-review-git-reviews clone) :to-equal nil)))
+
 ;;; pr-review-editor-services-test.el ends here
