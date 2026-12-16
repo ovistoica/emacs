@@ -776,6 +776,78 @@ batch was sent."
       (with-current-buffer buffer
         (magit-refresh-buffer)))))
 
+;;;; Notes under the code
+
+(defun pr-review-magit--hunk-body (hunk)
+  "Return the diff lines of the stock HUNK, each without its newline."
+  (let ((body (split-string (buffer-substring-no-properties (oref hunk content) (oref hunk end))
+                            "\n")))
+    (if (equal (car (last body)) "") (butlast body) body)))
+
+(defun pr-review-magit--draw-hunk-notes (hunk notes cache)
+  "Show the NOTES that point at lines of the stock HUNK under those lines.
+CACHE is a hash table that keeps the file data of each file section
+during one redraw.  See `pr-review-notes-hunk-lines'."
+  (let* ((file-section (oref hunk parent))
+         (key (cons (oref file-section value) (magit-diff-type hunk)))
+         (common
+          (or (gethash key cache)
+              (puthash key
+                       (let* ((data (pr-review-magit--file-data file-section))
+                              (file (plist-get data :file)))
+                         (append data
+                                 (list :staged-hunks
+                                       (pr-review-magit--hunks
+                                        t (or (plist-get data :old-file) file) file)
+                                       :unstaged-hunks (pr-review-magit--hunks nil file))))
+                       cache)))
+         (data (append (list :section (magit-diff-type hunk)
+                             :from-start (car (oref hunk from-range))
+                             :to-start (car (oref hunk to-range))
+                             :body (pr-review-magit--hunk-body hunk))
+                       common)))
+    (pcase-dolist (`(,id ,first ,last) (pr-review-notes-hunk-lines notes data))
+      (save-excursion
+        (goto-char (oref hunk content))
+        (forward-line first)
+        (let ((start (point)))
+          (forward-line (- last first))
+          (pr-review-notes-add-overlays
+           start (line-end-position)
+           (seq-find (lambda (note) (eql (plist-get note :id) id)) notes)))))))
+
+(defun pr-review-magit-draw-notes ()
+  "Show the unsent notes under the stock hunks of this review status buffer.
+Do it only when `pr-review-show-notes-under-code' is non-nil; else
+remove what was shown.  Only files that a note names are looked at."
+  (pr-review-notes-clear-overlays)
+  (when-let* ((_ pr-review-show-notes-under-code)
+              (_ magit-root-section)
+              (gitdir (magit-gitdir))
+              (notes (seq-filter (lambda (note) (plist-get note :lines))
+                                 (pr-review-notes-unsent (pr-review-notes-read gitdir)))))
+    (let ((files (delq nil (mapcan (lambda (note)
+                                     (list (plist-get note :file) (plist-get note :old-file)))
+                                   notes)))
+          (cache (make-hash-table :test #'equal)))
+      (magit-map-sections
+       (lambda (section)
+         (when (and (eq (oref section type) 'hunk)
+                    (oref section to-range)
+                    (memq (magit-diff-type section) '(unstaged staged)))
+           (let ((file-section (oref section parent)))
+             (when (or (member (oref file-section value) files)
+                       (member (oref file-section source) files))
+               (pr-review-magit--draw-hunk-notes section notes cache)))))))))
+
+(defun pr-review-magit--draw-notes-after-refresh ()
+  "Show the notes under the hunks after each redraw of a review status buffer.
+On `magit-refresh-buffer-hook'."
+  (when (bound-and-true-p pr-review-status-mode)
+    (pr-review-magit-draw-notes)))
+
+(add-hook 'magit-refresh-buffer-hook #'pr-review-magit--draw-notes-after-refresh)
+
 ;;;; The mode
 
 (defvar-keymap pr-review-status-mode-map

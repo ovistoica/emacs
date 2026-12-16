@@ -300,6 +300,96 @@ The chunk shows old lines 4 to 7 and new lines 4 to 8."
     (expect (pr-review-notes-place '(:file "a.clj" :side new :lines nil))
             :to-equal "a.clj (whole file)")))
 
+(defun pr-review-notes-test-source (&rest fields)
+  "Return the data of a note from src/a.clj, a source file, with FIELDS over it."
+  (let ((data (list :file "src/a.clj" :old-file nil :status 'modified)))
+    (while fields
+      (setq data (plist-put data (pop fields) (pop fields))))
+    data))
+
+(describe "pr-review-notes-location of a source file"
+  (it "puts a note from point at the current line, on the new side"
+    (expect (pr-review-notes-location
+             'source-line (pr-review-notes-test-source :first-line 7 :last-line 7))
+            :to-equal '(:origin source-line :side new :file "src/a.clj" :old-file nil
+                        :status modified :lines (7 . 7) :diff nil)))
+
+  (it "puts a note from a region at the region's lines"
+    (expect (pr-review-notes-location
+             'source-region (pr-review-notes-test-source :first-line 3 :last-line 5))
+            :to-equal '(:origin source-region :side new :file "src/a.clj" :old-file nil
+                        :status modified :lines (3 . 5) :diff nil)))
+
+  (it "leaves out the line where a region ends at its start"
+    (expect (plist-get (pr-review-notes-location
+                        'source-region
+                        (pr-review-notes-test-source :first-line 3 :last-line 6 :end-bol t))
+                       :lines)
+            :to-equal '(3 . 5))
+    (expect (plist-get (pr-review-notes-location
+                        'source-region
+                        (pr-review-notes-test-source :first-line 3 :last-line 3 :end-bol t))
+                       :lines)
+            :to-equal '(3 . 3)))
+
+  (it "keeps the status and the old path of the file in the diff"
+    (expect (pr-review-notes-location
+             'source-line
+             (pr-review-notes-test-source :file "new.clj" :old-file "old.clj"
+                                          :status 'renamed :first-line 2 :last-line 2))
+            :to-equal '(:origin source-line :side new :file "new.clj" :old-file "old.clj"
+                        :status renamed :lines (2 . 2) :diff nil))))
+
+(describe "pr-review-notes-hunk-lines"
+  (it "finds the body lines of a hunk that a new-side note points at"
+    (expect (pr-review-notes-hunk-lines
+             '((:id 1 :side new :file "src/a.clj" :lines (5 . 6)))
+             (pr-review-notes-test-stock))
+            :to-equal '((1 3 4))))
+
+  (it "finds the body lines of a hunk that an old-side note points at"
+    (expect (pr-review-notes-hunk-lines
+             '((:id 2 :side old :file "src/a.clj" :lines (5 . 6)))
+             (pr-review-notes-test-stock))
+            :to-equal '((2 1 2))))
+
+  (it "keeps the part of a note inside the hunk"
+    (expect (pr-review-notes-hunk-lines
+             '((:id 3 :side new :file "src/a.clj" :lines (1 . 4))
+               (:id 4 :side new :file "src/a.clj" :lines (8 . 20)))
+             (pr-review-notes-test-stock))
+            :to-equal '((3 0 0) (4 6 6))))
+
+  (it "skips notes on other files, other lines, and whole files"
+    (expect (pr-review-notes-hunk-lines
+             '((:id 1 :side new :file "src/b.clj" :lines (5 . 6))
+               (:id 2 :side new :file "src/a.clj" :lines (20 . 30))
+               (:id 3 :side new :file "src/a.clj" :lines nil))
+             (pr-review-notes-test-stock))
+            :to-equal nil))
+
+  (it "maps index lines of \"Reviewed\" to the worktree lines of a note"
+    ;; To review: 2 lines removed at index lines 1-2, so index line 5 is worktree line 3.
+    (expect (pr-review-notes-hunk-lines
+             '((:id 1 :side new :file "src/a.clj" :lines (3 . 3)))
+             (pr-review-notes-test-stock :section 'staged :unstaged-hunks '((1 2 0 0))))
+            :to-equal '((1 3 3))))
+
+  (it "maps index lines of \"To review\" to the HEAD lines of an old-side note"
+    ;; Reviewed: 3 lines added at HEAD line 1, so index line 5 is HEAD line 2.
+    (expect (pr-review-notes-hunk-lines
+             '((:id 1 :side old :file "src/a.clj" :lines (2 . 2)))
+             (pr-review-notes-test-stock :staged-hunks '((1 0 2 3))))
+            :to-equal '((1 1 1))))
+
+  (it "matches an old-side note of a renamed file by its old path"
+    (expect (pr-review-notes-hunk-lines
+             '((:id 1 :side old :file "old.clj" :lines (5 . 5))
+               (:id 2 :side new :file "old.clj" :lines (5 . 5)))
+             (pr-review-notes-test-stock :file "new.clj" :old-file "old.clj"
+                                         :status 'renamed))
+            :to-equal '((1 1 1)))))
+
 (defun pr-review-notes-test-press (key)
   "Run the command that KEY runs in the current buffer."
   (call-interactively (key-binding (kbd key))))
