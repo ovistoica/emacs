@@ -1,0 +1,151 @@
+;;; pr-review-bitbucket-test.el --- Pure tests of the Bitbucket module -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Link parsing, the choice of the clone, the facts of a pull request and the
+;; sorting of `bkt' and fetch errors.  No git, no network, no buffers.
+
+;;; Code:
+
+(require 'buttercup)
+(require 'pr-review-bitbucket)
+
+(describe "pr-review-bitbucket-parse-link"
+  (it "reads the workspace, repository and id of a pull request link"
+    (expect (pr-review-bitbucket-parse-link
+             "https://bitbucket.org/ohanainc/kapital/pull-requests/14593")
+            :to-equal '(:workspace "ohanainc" :repo "kapital" :id 14593)))
+
+  (it "accepts a trailing path, query or fragment"
+    (dolist (link '("https://bitbucket.org/ohanainc/kapital/pull-requests/14593/diff"
+                    "https://bitbucket.org/ohanainc/kapital/pull-requests/14593/overview"
+                    "https://bitbucket.org/ohanainc/kapital/pull-requests/14593/"
+                    "https://bitbucket.org/ohanainc/kapital/pull-requests/14593?w=1"
+                    "https://bitbucket.org/ohanainc/kapital/pull-requests/14593#comment-9"
+                    "  https://bitbucket.org/ohanainc/kapital/pull-requests/14593\n"))
+      (expect (pr-review-bitbucket-parse-link link)
+              :to-equal '(:workspace "ohanainc" :repo "kapital" :id 14593))))
+
+  (it "returns nil for anything else"
+    (dolist (text '(""
+                    "14593"
+                    "https://bitbucket.org/ohanainc/kapital"
+                    "https://bitbucket.org/ohanainc/kapital/pull-requests/"
+                    "https://bitbucket.org/ohanainc/kapital/pull-requests/abc"
+                    "https://bitbucket.org/ohanainc/kapital/pull-requests/14593abc"
+                    "https://github.com/ohanainc/kapital/pull/14593"
+                    "https://bitbucket.org.evil.com/ohanainc/kapital/pull-requests/1"
+                    "see https://bitbucket.org/ohanainc/kapital/pull-requests/14593"))
+      (expect (pr-review-bitbucket-parse-link text) :to-be nil))))
+
+(describe "pr-review-bitbucket-choose-clones"
+  (it "matches an SSH origin"
+    (expect (pr-review-bitbucket-choose-clones
+             '(("~/workspace/kapital/" . "git@ssh.bitbucket.org:ohanainc/kapital.git")
+               ("~/workspace/other/" . "git@bitbucket.org:ohanainc/other.git"))
+             "ohanainc" "kapital")
+            :to-equal '("~/workspace/kapital/")))
+
+  (it "matches an HTTPS origin, with or without user and .git"
+    (expect (pr-review-bitbucket-choose-clones
+             '(("/a/" . "https://ovi@bitbucket.org/ohanainc/kapital.git")
+               ("/b/" . "https://bitbucket.org/ohanainc/kapital")
+               ("/c/" . "ssh://git@bitbucket.org/ohanainc/kapital.git/"))
+             "ohanainc" "kapital")
+            :to-equal '("/a/" "/b/" "/c/")))
+
+  (it "returns nil when no origin names the repository"
+    (expect (pr-review-bitbucket-choose-clones
+             '(("/a/" . "git@bitbucket.org:ohanainc/kapital-old.git")
+               ("/b/" . "git@bitbucket.org:other/kapital.git")
+               ("/c/" . "git@bitbucket.org:xohanainc/kapital.git")
+               ("/d/" . nil))
+             "ohanainc" "kapital")
+            :to-be nil))
+
+  (it "lets the override alist win over the match"
+    (expect (pr-review-bitbucket-choose-clones
+             '(("/a/" . "git@bitbucket.org:ohanainc/kapital.git"))
+             "ohanainc" "kapital"
+             '(("ohanainc/other" . "/x/") ("ohanainc/kapital" . "/y/")))
+            :to-equal '("/y/"))))
+
+(defconst pr-review-bitbucket-test--ssh-stderr
+  (concat "ssh: Could not resolve hostname bitbucket.org: Name or service not known\n"
+          "fatal: Could not read from remote repository.\n\n"
+          "Please make sure you have the correct access rights\n"
+          "and the repository exists.\n")
+  "Stderr of `git fetch' without network.")
+
+(describe "pr-review-bitbucket-error-kind"
+  (it "sorts each stderr into its kind"
+    (dolist (case
+             `((not-found . ,(concat "Error: GET https://api.bitbucket.org/2.0/repositories/"
+                                     "ohanainc/kapital/pullrequests/999999: 404 Not Found"))
+               (no-access . ,(concat "Error: GET https://api.bitbucket.org/2.0/repositories/"
+                                     "ohanainc/secret/pullrequests/1: 404 Not Found\n"
+                                     "Repository ohanainc/secret not found"))
+               (no-access . "Error: 403 Forbidden")
+               (timeout . "bkt timed out after 15 s")
+               (source-branch-gone . "fatal: couldn't find remote ref refs/heads/CHM-881-fix\n")
+               (network . ,pr-review-bitbucket-test--ssh-stderr)
+               (network . ,(concat "ssh: connect to host bitbucket.org port 22: "
+                                   "Connection timed out\n"))
+               (network . "Error: dial tcp: lookup api.bitbucket.org: no such host")
+               (other . "fatal: bad object 1234\n")
+               (other . "")))
+      (expect (cons (pr-review-bitbucket-error-kind (cdr case)) (cdr case))
+              :to-equal case))))
+
+(describe "pr-review-bitbucket-error-message"
+  (it "names the pull request, what failed and the first error line"
+    (expect (pr-review-bitbucket-error-message
+             14593 "fetch" pr-review-bitbucket-test--ssh-stderr)
+            :to-equal (concat "#14593: fetch failed: ssh: Could not resolve hostname "
+                              "bitbucket.org: Name or service not known")))
+
+  (it "names the branch that is gone"
+    (expect (pr-review-bitbucket-error-message
+             14593 "fetch" "fatal: couldn't find remote ref refs/heads/CHM-881-fix\n")
+            :to-equal "#14593: source branch CHM-881-fix is gone from Bitbucket"))
+
+  (it "words each other kind"
+    (expect (pr-review-bitbucket-error-message
+             7 "Bitbucket request" "\nError: GET /x: 404 Not Found\n")
+            :to-equal "#7: pull request not found on Bitbucket: Error: GET /x: 404 Not Found")
+    (expect (pr-review-bitbucket-error-message 7 "Bitbucket request" "Error: 403 Forbidden")
+            :to-equal "#7: no access to the repository on Bitbucket: Error: 403 Forbidden")
+    (expect (pr-review-bitbucket-error-message
+             7 "Bitbucket request" "bkt timed out after 15 s")
+            :to-equal "#7: Bitbucket request timed out: bkt timed out after 15 s")
+    (expect (pr-review-bitbucket-error-message 7 "fetch" "fatal: bad object 1234\n")
+            :to-equal "#7: fetch failed: fatal: bad object 1234")
+    (expect (pr-review-bitbucket-error-message 7 "fetch" "")
+            :to-equal "#7: fetch failed: no error output")))
+
+(describe "pr-review-bitbucket-pull-request-facts"
+  (it "maps the fields of a pull request to a plist"
+    (expect (pr-review-bitbucket-pull-request-facts
+             '((id . 14593)
+               (title . "Change report part currencies")
+               (description . "Line one\nLine two")
+               (state . "OPEN")
+               (author (display_name . "Ovi Stoica") (uuid . "{x}"))
+               (source (branch (name . "CHM-881-currencies"))
+                       (commit (hash . "0123456789ab"))
+                       (repository (full_name . "ohanainc/kapital")))
+               (destination (branch (name . "main"))
+                            (commit (hash . "ba9876543210"))
+                            (repository (full_name . "ohanainc/kapital")))))
+            :to-equal '(:title "Change report part currencies"
+                        :author "Ovi Stoica"
+                        :description "Line one\nLine two"
+                        :state "OPEN"
+                        :source "CHM-881-currencies"
+                        :destination "main"
+                        :source-hash "0123456789ab"
+                        :destination-hash "ba9876543210"
+                        :source-repository "ohanainc/kapital"))))
+
+(provide 'pr-review-bitbucket-test)
+;;; pr-review-bitbucket-test.el ends here
