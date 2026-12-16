@@ -208,8 +208,7 @@ See `pr-review-bitbucket-pull-request-facts'.  A failed request becomes
 a `user-error' that names its kind."
   (condition-case err
       (pr-review-bitbucket-pull-request-facts
-       (pr-review-bitbucket--api
-        (format "/repositories/%s/%s/pullrequests/%s" workspace repo id)))
+       (pr-review-bitbucket-pull-request workspace repo id))
     (pr-review-bitbucket-error
      (user-error "%s" (pr-review-bitbucket-error-message
                        id "Bitbucket request" (plist-get (cdr err) :err))))))
@@ -739,7 +738,7 @@ has new commits or was merged or declined."
 (defun pr-review-background-check-text (id reviewed result error)
   "Return the echo-area line of the background check, or nil.
 ID is the pull request, REVIEWED the full SHA of the reviewed commit.
-RESULT and ERROR are what `pr-review-bitbucket--api' passes its
+RESULT and ERROR are what `pr-review-bitbucket-pull-request' passes its
 callback: the pull request API object and nil, or nil and an error
 plist.  Nil means there is nothing to say: the pull request is open
 and its source commit is the reviewed commit."
@@ -772,10 +771,8 @@ finished.  Return the process, or nil when nothing was asked."
                      (message "%s" text)))))
     (when reviewed
       (condition-case err
-          (pr-review-bitbucket--api
-           (format "/repositories/%s/%s/pullrequests/%s"
-                   (plist-get state :workspace) (plist-get state :repo) id)
-           report)
+          (pr-review-bitbucket-pull-request (plist-get state :workspace)
+                                            (plist-get state :repo) id report)
         (error (funcall report nil (list :kind 'other :err (error-message-string err)))
                nil)))))
 
@@ -1542,7 +1539,7 @@ as for the restore, so the finish functions get that directory."
 (defun pr-review--source-note-source (worktree)
   "Return (ORIGIN . DATA) for a note on this source file of WORKTREE.
 With an active region the origin is `source-region', else
-`source-line'.  See `pr-review-notes--source-location'."
+`source-line'.  See those methods of `pr-review-notes-location'."
   (unless (and buffer-file-name (file-in-directory-p buffer-file-name worktree))
     (user-error "Write a note from the review status buffer or a file of the review worktree"))
   (let* ((file (file-relative-name buffer-file-name worktree))

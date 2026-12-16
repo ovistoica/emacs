@@ -252,6 +252,20 @@ error output go to `*pr-review-log*'."
         (signal 'pr-review-bitbucket-error (cadr outcome)))
       (car outcome))))
 
+;;;; Pull request
+
+(defun pr-review-bitbucket-pull-request (workspace repo id &optional callback)
+  "Read pull request ID of WORKSPACE/REPO from the Bitbucket API.
+Return its API object, the JSON of
+`/repositories/<ws>/<repo>/pullrequests/<id>'; see
+`pr-review-bitbucket-pull-request-facts' for its facts.  With CALLBACK,
+run asynchronously and return the process.  Errors and CALLBACK are as
+in `pr-review-bitbucket--api'."
+  (let ((path (format "/repositories/%s/%s/pullrequests/%s" workspace repo id)))
+    (if callback
+        (pr-review-bitbucket--api path callback)
+      (pr-review-bitbucket--api path))))
+
 ;;;; Full SHA
 
 (defun pr-review-bitbucket-full-sha (workspace repo hash)

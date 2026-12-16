@@ -619,7 +619,8 @@ See `pr-review-notes-location'."
 
 (defun pr-review-magit--hunk-data (hunk)
   "Return the note data of the stock HUNK, and of the region in it.
-See `pr-review-notes--stock-location'."
+Its keys are those of the `stock-hunk' and `stock-region' methods of
+`pr-review-notes-location'."
   (let* ((data (pr-review-magit--file-data (oref hunk parent)))
          (file (plist-get data :file))
          (old-file (or (plist-get data :old-file) file))
