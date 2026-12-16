@@ -148,6 +148,37 @@ Signal `pr-review-git-error' when git fails.  Its data is the plist
   (file-attribute-modification-time
    (file-attributes (expand-file-name ".git/FETCH_HEAD" clone))))
 
+(defun pr-review-git--admin-worktree (git-dir)
+  "Return the worktree directory that the admin directory GIT-DIR records.
+Git keeps it in the `gitdir' file as the path of the worktree's `.git'
+file.  Return nil when that file is missing."
+  (let ((file (expand-file-name "gitdir" git-dir)))
+    (when (file-readable-p file)
+      (file-name-directory
+       (string-trim (with-temp-buffer (insert-file-contents file) (buffer-string)))))))
+
+(defun pr-review-git-reviews (clone)
+  "Return the reviews of the main clone CLONE, as a list of plists.
+A review is a worktree of CLONE whose git directory
+`<CLONE>/.git/worktrees/<name>/' holds `pr-review.eld'.  Each plist has
+:state (the plist of `pr-review.eld'), :git-dir, :worktree and :missing,
+non-nil when the worktree directory is gone.  The list is sorted by the
+name of the git directory."
+  (let ((admin (expand-file-name ".git/worktrees" clone)))
+    (when (file-directory-p admin)
+      (delq nil
+            (mapcar
+             (lambda (git-dir)
+               (let ((git-dir (file-name-as-directory git-dir)))
+                 (when (file-exists-p (expand-file-name pr-review-git-state-file-name git-dir))
+                   (let ((worktree (pr-review-git--admin-worktree git-dir)))
+                     (list :state (pr-review-git-read-state
+                                   (expand-file-name pr-review-git-state-file-name git-dir))
+                           :git-dir git-dir
+                           :worktree worktree
+                           :missing (not (and worktree (file-directory-p worktree))))))))
+             (directory-files admin t directory-files-no-dot-files-regexp))))))
+
 (defun pr-review-git-worktree-directory (clone id)
   "Return the review worktree directory of pull request ID in CLONE.
 It is `<parent of CLONE>/<CLONE name>-worktrees/review-<ID>'."

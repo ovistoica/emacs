@@ -16,6 +16,23 @@
 
 (defvar projectile-known-projects)
 
+(describe "pr-review-candidate-text"
+  (it "names the id, the title, the repository and the unsent notes"
+    (expect (pr-review-candidate-text
+             '(:id 14593 :title "Change report part currencies" :repo "kapital" :notes 3))
+            :to-equal "#14593 · Change report part currencies · kapital · 3 notes"))
+
+  (it "counts one note in the singular and no notes as 0"
+    (expect (pr-review-candidate-text '(:id 7 :title "T" :repo "r" :notes 1))
+            :to-equal "#7 · T · r · 1 note")
+    (expect (pr-review-candidate-text '(:id 7 :title "T" :repo "r" :notes 0))
+            :to-equal "#7 · T · r · 0 notes"))
+
+  (it "says when the worktree is missing"
+    (expect (pr-review-candidate-text
+             '(:id 7 :title "T" :repo "r" :notes 2 :missing t))
+            :to-equal "#7 · T · r · 2 notes · worktree missing")))
+
 (describe "pr-review-open"
   :var (fixture clone)
   (before-each
@@ -104,6 +121,119 @@
               :to-throw 'user-error
               '("No local clone of fixture/repo among Projectile projects"))
       (expect 'pr-review-bitbucket--api :not :to-have-been-called))))
+
+(describe "pr-review-open on a review that exists"
+  :var (fixture clone worktree link)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (file-name-as-directory (plist-get fixture :clone))
+          worktree (pr-review-git-worktree-directory clone 1)
+          link (pr-review-fixture-link fixture))
+    (spy-on 'pr-review-magit-show))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "opens a second time without a fetch, leaving the index as it is"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
+        (pr-review-open link)
+        ;; The reviewer marks a file reviewed; the agent pushes again.
+        (pr-review-fixture-git worktree "add" "new-file.txt")
+        (let ((agent (plist-get fixture :agent)))
+          (pr-review-fixture-change-line (expand-file-name "other.txt" agent)
+                                         "other" 40 "PUSHED LATER")
+          (pr-review-fixture-git agent "commit" "-q" "-am" "pr: later")
+          (pr-review-fixture-git agent "push" "-q" "origin" "feature/the-pr"))
+        (let ((index (pr-review-fixture-git worktree "ls-files" "--stage"))
+              (refs (pr-review-fixture-git clone "for-each-ref" "refs/pr-review")))
+          (spy-calls-reset 'pr-review-bitbucket--api)
+          (spy-calls-reset 'pr-review-magit-show)
+          (spy-on 'message)
+          (pr-review-open (concat link "/overview"))
+          (expect 'pr-review-bitbucket--api :not :to-have-been-called)
+          (expect 'pr-review-magit-show :to-have-been-called-with
+                  (file-name-as-directory worktree))
+          (expect (apply #'format (spy-calls-args-for 'message 0))
+                  :to-equal "#1: the review exists. R in its status buffer refreshes it.")
+          (expect (pr-review-fixture-git worktree "ls-files" "--stage") :to-equal index)
+          (expect (pr-review-fixture-git worktree "diff" "--cached" "--name-only")
+                  :to-equal "new-file.txt")
+          (expect (pr-review-fixture-git clone "for-each-ref" "refs/pr-review")
+                  :to-equal refs)))))
+
+  (it "lists the reviews of every clone in one prompt, and returns to the chosen one"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let ((pr-review-clone-directories nil)
+            (projectile-known-projects (list clone (plist-get fixture :agent)))
+            (kill-ring nil)
+            offered)
+        (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
+          (pr-review-open link))
+        (spy-calls-reset 'pr-review-bitbucket--api)
+        (spy-on 'completing-read
+                :and-call-fake (lambda (_prompt collection &rest _)
+                                 (setq offered (all-completions "" collection))
+                                 (car offered)))
+        (with-temp-buffer
+          (call-interactively #'pr-review-open))
+        (expect offered :to-equal '("#1 · The fixture pull request · repo · 0 notes"))
+        (expect 'pr-review-bitbucket--api :not :to-have-been-called)
+        (expect 'pr-review-magit-show :to-have-been-called-with
+                (file-name-as-directory worktree)))))
+
+  (it "refuses a review whose worktree is missing"
+    (pr-review-fixture-with-environment
+      (spy-on 'pr-review-bitbucket--api
+              :and-return-value (pr-review-fixture-pull-request fixture))
+      (let ((pr-review-clone-directories `(("fixture/repo" . ,clone))))
+        (pr-review-open link)
+        (delete-directory worktree t)
+        (spy-calls-reset 'pr-review-magit-show)
+        (expect (pr-review-open link)
+                :to-throw 'user-error
+                (list (format "#1: the review worktree %s is missing"
+                              (abbreviate-file-name (file-name-as-directory worktree)))))
+        (expect 'pr-review-magit-show :not :to-have-been-called)))))
+
+(describe "The default of the pr-review-open prompt"
+  :var (default)
+  (before-each
+    (setq default 'unset)
+    (spy-on 'completing-read
+            :and-call-fake (lambda (_prompt _collection _predicate _require-match
+                                            _initial _history def &rest _)
+                             (setq default def)
+                             "not a link"))
+    (spy-on 'pr-review-list-reviews :and-return-value nil))
+
+  (it "is the pull request link at point"
+    (let ((kill-ring '("https://bitbucket.org/ws/repo/pull-requests/2")))
+      (with-temp-buffer
+        (insert "See https://bitbucket.org/ws/repo/pull-requests/14593/diff for it.")
+        (goto-char 20)
+        (expect (call-interactively #'pr-review-open) :to-throw 'user-error))
+      (expect default :to-equal "https://bitbucket.org/ws/repo/pull-requests/14593/diff")))
+
+  (it "is else the newest pull request link in the kill ring"
+    (let ((kill-ring '("some text"
+                       "open https://bitbucket.org/ws/repo/pull-requests/2 please"
+                       "https://bitbucket.org/ws/repo/pull-requests/1")))
+      (with-temp-buffer
+        (insert "https://bitbucket.org/ws/repo")
+        (goto-char 5)
+        (expect (call-interactively #'pr-review-open) :to-throw 'user-error))
+      (expect default :to-equal "https://bitbucket.org/ws/repo/pull-requests/2")))
+
+  (it "is nil when there is no link"
+    (let ((kill-ring '("some text")))
+      (with-temp-buffer
+        (expect (call-interactively #'pr-review-open) :to-throw 'user-error))
+      (expect default :to-equal nil))))
 
 (describe "Finding the clone among Projectile projects"
   :var (root)
