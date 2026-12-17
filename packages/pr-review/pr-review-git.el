@@ -381,34 +381,49 @@ ref of the review moved; after it, the worktree and its refs are removed."
 
 (define-error 'pr-review-git-refresh-failed "The refresh cannot keep the reviewed hunks")
 
-;; The notes are carried by `pr-review-notes', which requires this module,
-;; so it is loaded when a refresh first needs it.
-(declare-function pr-review-notes-places "pr-review-notes" (git-dir tip))
-(declare-function pr-review-notes-carry "pr-review-notes" (git-dir directory tip base1 base2))
-(declare-function pr-review-notes-outdated-report "pr-review-notes" (count))
-(declare-function pr-review-notes-restore-places "pr-review-notes" (git-dir places))
+;; The review notes are carried by `pr-review-notes', which requires this
+;; module.  It plugs its functions into the three variables below when it
+;; loads; without it, a refresh carries no notes.
+
+(defvar pr-review-git-note-places-function #'ignore
+  "Function that returns the places of the notes that a carry changes.
+It is called with the git directory of a review worktree and the new
+reviewed commit, before the refresh moves anything.  The value is
+stored as `:previous-note-places', for undo.  `pr-review-notes' sets
+it to `pr-review-notes-places'.")
+
+(defvar pr-review-git-carry-notes-function #'ignore
+  "Function that carries the unsent notes of a review to a new reviewed commit.
+It is called with the git directory of the review worktree, the
+worktree, the new reviewed commit, and the old and the new merge-base.
+It returns the part of the refresh report about the notes, such as
+`; 2 notes outdated', or nil.  `pr-review-notes' sets it to
+`pr-review-notes-carry-report'.")
+
+(defvar pr-review-git-restore-note-places-function #'ignore
+  "Function that puts the notes of a review back to their stored places.
+It is called with the git directory of the review worktree and the
+places of `pr-review-git-note-places-function'.  `pr-review-notes' sets
+it to `pr-review-notes-restore-places'.")
 
 (defun pr-review-git--note-places (worktree tip)
   "Return the places of the notes of WORKTREE that a carry to TIP changes.
-See `pr-review-notes-places'."
-  (require 'pr-review-notes)
-  (pr-review-notes-places (pr-review-git-dir worktree) tip))
+See `pr-review-git-note-places-function'."
+  (funcall pr-review-git-note-places-function (pr-review-git-dir worktree) tip))
 
 (defun pr-review-git--carry-notes (worktree tip base1 base2)
   "Carry the unsent notes of WORKTREE to the reviewed commit TIP.
 BASE1 and BASE2 are the old and the new merge-base.  See
-`pr-review-notes-carry'.  Return the part of the report that counts
-the notes that became outdated, as `; 2 notes outdated', or the empty
-string."
-  (require 'pr-review-notes)
-  (pr-review-notes-outdated-report
-   (pr-review-notes-carry (pr-review-git-dir worktree) worktree tip base1 base2)))
+`pr-review-git-carry-notes-function'.  Return the part of the report
+about the notes, or the empty string."
+  (or (funcall pr-review-git-carry-notes-function
+               (pr-review-git-dir worktree) worktree tip base1 base2)
+      ""))
 
 (defun pr-review-git--restore-note-places (worktree places)
   "Put the notes of WORKTREE back to PLACES.
-See `pr-review-notes-restore-places'."
-  (require 'pr-review-notes)
-  (pr-review-notes-restore-places (pr-review-git-dir worktree) places))
+See `pr-review-git-restore-note-places-function'."
+  (funcall pr-review-git-restore-note-places-function (pr-review-git-dir worktree) places))
 
 (defconst pr-review-git-fact-keys
   '(:title :author :description :state :source :destination)

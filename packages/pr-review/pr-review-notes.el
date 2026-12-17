@@ -1242,6 +1242,13 @@ It is `; 2 notes outdated', or the empty string when COUNT is 0 or nil."
       (format "; %d note%s outdated" count (if (= count 1) "" "s"))
     ""))
 
+(defun pr-review-notes-carry-report (git-dir directory tip base1 base2)
+  "Carry the notes of GIT-DIR to TIP and return the part of the refresh report.
+DIRECTORY, TIP, BASE1 and BASE2 are as in `pr-review-notes-carry'.
+The part is that of `pr-review-notes-outdated-report'."
+  (pr-review-notes-outdated-report
+   (pr-review-notes-carry git-dir directory tip base1 base2)))
+
 (defun pr-review-notes-restore-places (git-dir places)
   "Put the notes of GIT-DIR back to PLACES, as `pr-review-notes-places' returns.
 A note that is gone stays gone, and a note without a place in PLACES
@@ -1267,6 +1274,12 @@ stays as it is.  A nil field is removed from the note."
                         result)
                     note))
                 (plist-get notes :notes)))))))
+
+;; A refresh, a restart and undo in `pr-review-git' carry the notes
+;; through these.
+(setq pr-review-git-note-places-function #'pr-review-notes-places
+      pr-review-git-carry-notes-function #'pr-review-notes-carry-report
+      pr-review-git-restore-note-places-function #'pr-review-notes-restore-places)
 
 (provide 'pr-review-notes)
 ;;; pr-review-notes.el ends here
