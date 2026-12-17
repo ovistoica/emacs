@@ -22,6 +22,8 @@
 
 (require 'transient)
 (require 'pr-review-git)
+(require 'pr-review-host)
+;; The Bitbucket adapter: its methods of the generics of `pr-review-host'.
 (require 'pr-review-bitbucket)
 (require 'pr-review-notes)
 (require 'pr-review-magit)
@@ -43,10 +45,11 @@ An entry here wins over the search among Projectile's known projects."
       (float-time time)
     0))
 
-(defun pr-review-find-clone (workspace repo)
-  "Return the directory of the main clone of WORKSPACE/REPO.
-Use `pr-review-clone-directories' when it names the repository.  Else
-look among Projectile's known projects for main clones whose
+(defun pr-review-find-clone (workspace repo &optional host)
+  "Return the directory of the main clone of WORKSPACE/REPO on HOST.
+HOST is a code host symbol, `bitbucket' when nil.  Use
+`pr-review-clone-directories' when it names the repository.  Else look
+among Projectile's known projects for main clones whose
 `remote.origin.url' names WORKSPACE/REPO.  When several match, ask with
 `completing-read', the clone fetched most recently first.  Signal a
 `user-error' when none matches."
@@ -57,7 +60,8 @@ look among Projectile's known projects for main clones whose
             (mapcar (lambda (project) (cons project (pr-review-git-origin-url project)))
                     (seq-filter #'pr-review-git-main-clone-p projects))))
          (clones (seq-sort-by #'pr-review--fetch-time-key #'>
-                              (pr-review-bitbucket-choose-clones
+                              (pr-review-host-choose-clones
+                               (or host (pr-review-host-of nil))
                                candidates workspace repo pr-review-clone-directories))))
     (pcase clones
       ('() (user-error "No local clone of %s/%s among Projectile projects" workspace repo))
@@ -147,20 +151,14 @@ or to finish the review; see `pr-review--open-missing'."
 (defvar pr-review-open-history nil
   "History of the `pr-review-open' prompt.")
 
-(defconst pr-review--link-regexp
-  (rx "https://bitbucket.org/"
-      (+ (not (in "/?#" space))) "/" (+ (not (in "/?#" space)))
-      "/pull-requests/" (+ digit)
-      (? (in "/?#") (* (not (in space "\"'<>()[]{}`")))))
-  "Regexp that matches a pull request link inside a text.")
-
 (declare-function markdown-link-url "markdown-mode" ())
 
 (defun pr-review--link-at-point ()
   "Return the pull request link at point, or nil.
 Look at the URL at point, then, in Markdown buffers such as ECA chats,
-at the URL of the Markdown link at point."
-  (seq-find (lambda (url) (and (stringp url) (pr-review-bitbucket-parse-link url)))
+at the URL of the Markdown link at point.  A link is one that a host of
+`pr-review-hosts' parses."
+  (seq-find (lambda (url) (and (stringp url) (pr-review-host-read-link url)))
             (list (thing-at-point 'url t)
                   (and (derived-mode-p 'markdown-mode)
                        (fboundp 'markdown-link-url)
@@ -168,11 +166,9 @@ at the URL of the Markdown link at point."
                   (get-text-property (point) 'shr-url))))
 
 (defun pr-review--link-in-kill-ring ()
-  "Return the newest pull request link in the kill ring, or nil."
-  (seq-some (lambda (text)
-              (let ((text (substring-no-properties text)))
-                (when (string-match pr-review--link-regexp text)
-                  (match-string 0 text))))
+  "Return the newest pull request link in the kill ring, or nil.
+See `pr-review-host-find-link'."
+  (seq-some (lambda (text) (pr-review-host-find-link (substring-no-properties text)))
             kill-ring))
 
 (defun pr-review--read-review ()
@@ -202,66 +198,32 @@ the newest one in the kill ring."
       "fetch"
     (concat "git " (car args))))
 
-(defun pr-review--read-pull-request (workspace repo id)
-  "Return the facts of pull request ID of WORKSPACE/REPO from Bitbucket.
-See `pr-review-bitbucket-pull-request-facts'.  A failed request becomes
-a `user-error' that names its kind."
+(defun pr-review--host-error (host id what text)
+  "Signal the `user-error' of HOST for pull request ID when WHAT failed with TEXT.
+See `pr-review-host-error-message'."
+  (user-error "%s" (pr-review-host-error-message host id what text)))
+
+(defun pr-review--read-pull-request (host workspace repo id)
+  "Return the facts of pull request ID of WORKSPACE/REPO from the code HOST.
+See `pr-review-host-pull-request'.  A failed request becomes a
+`user-error' that names its kind."
   (condition-case err
-      (pr-review-bitbucket-pull-request-facts
-       (pr-review-bitbucket-pull-request workspace repo id))
-    (pr-review-bitbucket-error
-     (user-error "%s" (pr-review-bitbucket-error-message
-                       id "Bitbucket request" (plist-get (cdr err) :err))))))
+      (pr-review-host-pull-request host workspace repo id)
+    (pr-review-host-error
+     (pr-review--host-error host id (concat (pr-review-host-name host) " request")
+                            (plist-get (cdr err) :err)))))
 
-(defun pr-review--check-not-fork (workspace repo id facts)
-  "Signal a `user-error' when pull request ID of WORKSPACE/REPO is from a fork.
-FACTS are its facts, see `pr-review-bitbucket-pull-request-facts'."
-  (let ((full-name (concat workspace "/" repo))
-        (source-repository (plist-get facts :source-repository)))
-    ;; These texts end with a period, so they go through "%s".
-    (when (and source-repository (not (string= source-repository full-name)))
-      (user-error "%s" (format "#%s comes from the fork %s. %s"
-                               id source-repository
-                               (format "pr-review reviews only branches of %s." full-name))))))
-
-;;;; Merged and declined pull requests
-
-;; An open pull request is fetched by its branch names.  A merged or
-;; declined one is fetched by the full SHAs of the two commits Bitbucket
-;; kept: its source branch may be deleted (`close_source_branch') or may
-;; have moved on, and Bitbucket serves any commit by its full SHA.
-;;
-;; Open check 4, `SUPERSEDED': the fourth state of the API, a pull request
-;; closed because a newer one replaced it; kapital has none.  It is
-;; closed like a declined one and its object has the same
-;; `.source.commit.hash' and `.destination.commit.hash', and Bitbucket
-;; serves any commit by full SHA (facts.md), so this SHA fetch would
-;; serve it with no extra code.  Not tried on Bitbucket (no such pull
-;; request to try); the spec refuses it anyway, in `pr-review--check-state'.
-
+;; Pull requests in a state that is not open, such as merged or declined,
+;; are read and fetched too; how is the host's, in
+;; `pr-review-host-fetch-refspecs'.
 (defconst pr-review--closed-states '("MERGED" "DECLINED")
-  "States of a pull request that is fetched by full SHA.")
+  "States of the facts of a pull request that is closed.")
 
-(defun pr-review--fetch-facts (workspace repo id facts)
+(defun pr-review--fetch-facts (host workspace repo id facts)
   "Return FACTS of pull request ID of WORKSPACE/REPO, ready for the fetch.
-For a merged or declined pull request, add :fetch-source and
-:fetch-destination, the full SHAs of :source-hash and :destination-hash
-\(see `pr-review-bitbucket-full-sha').  Other FACTS are returned as they
-are.  A failed expansion is a `user-error' that names the hash."
-  (if (not (member (plist-get facts :state) pr-review--closed-states))
-      facts
-    (let ((expand
-           (lambda (hash)
-             (condition-case err
-                 (pr-review-bitbucket-full-sha workspace repo hash)
-               (pr-review-bitbucket-error
-                (user-error "#%s: cannot expand commit %s to a full SHA: %s"
-                            id hash (or (car (split-string (or (plist-get (cdr err) :err) "")
-                                                           "\n" t "[ \t]+"))
-                                        "no error output")))))))
-      (append (list :fetch-source (funcall expand (plist-get facts :source-hash))
-                    :fetch-destination (funcall expand (plist-get facts :destination-hash)))
-              facts))))
+Add the :fetch-source and :fetch-destination of the code HOST, if any;
+see `pr-review-host-fetch-refspecs'."
+  (append (pr-review-host-fetch-refspecs host workspace repo id facts) facts))
 
 ;;;###autoload
 (defun pr-review-open (link)
@@ -282,29 +244,33 @@ remote-tracking ref of the clone moves."
     (pr-review--open-link link)))
 
 (defun pr-review--open-link (link)
-  "Open the review of the pull request at LINK, new or existing."
-  (let* ((parsed (or (pr-review-bitbucket-parse-link link)
-                     (user-error "Not a Bitbucket pull request link: %s" (string-trim link))))
+  "Open the review of the pull request at LINK, new or existing.
+The host of `pr-review-hosts' that parses LINK owns it."
+  (let* ((parsed (or (pr-review-host-read-link link)
+                     (user-error "Not a %s pull request link: %s"
+                                 (mapconcat #'pr-review-host-name pr-review-hosts " or ")
+                                 (string-trim link))))
+         (host (plist-get parsed :host))
          (workspace (plist-get parsed :workspace))
          (repo (plist-get parsed :repo))
          (id (plist-get parsed :id)))
     (if-let* ((review (pr-review--find-review workspace repo id)))
         (pr-review--open-existing review)
-      (pr-review--open-new workspace repo id))))
+      (pr-review--open-new host workspace repo id))))
 
-(defun pr-review--open-new (workspace repo id)
-  "Open a new review of pull request ID of WORKSPACE/REPO.
-The review stores the canonical link of the pull request (see
-`pr-review-bitbucket-link'), whatever path, query or fragment the link
-typed by the user had."
+(defun pr-review--open-new (host workspace repo id)
+  "Open a new review of pull request ID of WORKSPACE/REPO on the code HOST.
+The review stores HOST as :host, and the canonical link of the pull
+request (see `pr-review-host-link'), whatever path, query or fragment
+the link typed by the user had."
   (pr-review-git-check-version)
   (pr-review-magit-check-internals)
-  (let* ((clone (pr-review-find-clone workspace repo))
-         (facts (pr-review--read-pull-request workspace repo id)))
-    (pr-review--check-not-fork workspace repo id facts)
-    (pr-review--check-state id facts)
-    (setq facts (pr-review--fetch-facts workspace repo id facts))
-    (let* ((state (list :link (pr-review-bitbucket-link workspace repo id)
+  (let* ((clone (pr-review-find-clone workspace repo host))
+         (facts (pr-review--read-pull-request host workspace repo id)))
+    (pr-review-host-check host workspace repo id facts)
+    (setq facts (pr-review--fetch-facts host workspace repo id facts))
+    (let* ((state (list :link (pr-review-host-link host workspace repo id)
+                        :host host
                         :workspace workspace :repo repo :id id :clone clone
                         :source (plist-get facts :source)
                         :destination (plist-get facts :destination)
@@ -317,9 +283,9 @@ typed by the user had."
                 (pr-review-git-open state (plist-get facts :fetch-source)
                                     (plist-get facts :fetch-destination))
               (pr-review-git-error
-               (user-error "%s" (pr-review-bitbucket-error-message
-                                 id (pr-review--git-step-name (plist-get (cdr err) :args))
-                                 (plist-get (cdr err) :err)))))))
+               (pr-review--host-error host id
+                                      (pr-review--git-step-name (plist-get (cdr err) :args))
+                                      (plist-get (cdr err) :err))))))
       (pr-review-magit-show worktree)
       (message "#%s: review opened in %s" id (abbreviate-file-name worktree))
       ;; After the message above, so that its text stays in the echo area.
@@ -356,14 +322,6 @@ It is a file name, without a final slash.  Signal a `user-error' when
                        (buffer-modified-p buffer)
                        (file-in-directory-p file worktree))))
               (buffer-list)))
-
-(defun pr-review--check-state (id facts)
-  "Signal a `user-error' when pull request ID is in no state pr-review knows.
-FACTS are its facts."
-  (let ((state (plist-get facts :state)))
-    (unless (member state '("OPEN" "MERGED" "DECLINED"))
-      (user-error "%s" (format "#%s is %s. pr-review knows only open, merged and declined %s"
-                               id state "pull requests.")))))
 
 (defun pr-review--discard-local-edits-or-refuse (worktree id)
   "Ask whether to discard the local edits of WORKTREE, review of pull request ID.
@@ -414,8 +372,8 @@ review worktree; RESULT the plist of `pr-review-git-refresh'."
 Reviewed hunks stay staged and only new changes are unstaged; changes
 that came from the destination branch after a rebase appear in neither
 list.  A reviewed hunk that the agent changed stays staged, with the new
-edit unstaged.  The pull request is read again from Bitbucket, and a
-changed destination branch is followed.
+edit unstaged.  The pull request is read again from its code host, and
+a changed destination branch is followed.
 
 Refuse while a buffer of the review worktree has unsaved changes.  On
 local edits, offer to discard them.  When the refresh cannot keep the
@@ -424,6 +382,7 @@ reviewed hunks, offer a restart.  One message says what changed."
   (let* ((worktree (pr-review--current-worktree))
          (_ (pr-review-check-interrupted worktree))
          (state (pr-review-git-read-state (pr-review-git-state-file worktree)))
+         (host (pr-review-host-of state))
          (id (plist-get state :id)))
     (when-let* ((buffers (pr-review--unsaved-buffers worktree)))
       (user-error "%s" (format "#%s: %s %s unsaved changes. Save or revert %s before a refresh."
@@ -431,22 +390,21 @@ reviewed hunks, offer a restart.  One message says what changed."
                                (if (cdr buffers) "have" "has")
                                (if (cdr buffers) "them" "it"))))
     (pr-review-git-check-version)
-    ;; Step 0 of the spec: both guards come before Bitbucket is asked.
+    ;; Step 0 of the spec: both guards come before the code host is asked.
     (pr-review--discard-local-edits-or-refuse worktree id)
-    (let* ((facts (pr-review--read-pull-request (plist-get state :workspace)
+    (let* ((facts (pr-review--read-pull-request host (plist-get state :workspace)
                                                 (plist-get state :repo) id))
-           (_ (progn (pr-review--check-not-fork (plist-get state :workspace)
-                                                (plist-get state :repo) id facts)
-                     (pr-review--check-state id facts)))
-           (facts (pr-review--fetch-facts (plist-get state :workspace)
+           (_ (pr-review-host-check host (plist-get state :workspace)
+                                    (plist-get state :repo) id facts))
+           (facts (pr-review--fetch-facts host (plist-get state :workspace)
                                           (plist-get state :repo) id facts))
            (result
             (condition-case err
                 (pr-review--refresh-or-discard worktree id facts)
               (pr-review-git-error
-               (user-error "%s" (pr-review-bitbucket-error-message
-                                 id (pr-review--git-step-name (plist-get (cdr err) :args))
-                                 (plist-get (cdr err) :err))))
+               (pr-review--host-error host id
+                                      (pr-review--git-step-name (plist-get (cdr err) :args))
+                                      (plist-get (cdr err) :err)))
               (pr-review-git-refresh-failed
                (pr-review--offer-restart worktree id facts (plist-get (cdr err) :error)))))
            (mismatch (plist-get result :mismatch)))
@@ -689,9 +647,10 @@ and return its result; on no, signal a `user-error' with ERROR."
   (condition-case err
       (pr-review-git-restart worktree facts)
     (pr-review-git-error
-     (user-error "%s" (pr-review-bitbucket-error-message
-                       id (pr-review--git-step-name (plist-get (cdr err) :args))
-                       (plist-get (cdr err) :err))))))
+     (pr-review--host-error (pr-review-host-of (pr-review-git-read-state
+                                                (pr-review-git-state-file worktree)))
+                            id (pr-review--git-step-name (plist-get (cdr err) :args))
+                            (plist-get (cdr err) :err)))))
 
 (defun pr-review--complete-interrupted (worktree id)
   "Complete the interrupted refresh of WORKTREE, for pull request ID.
@@ -751,27 +710,29 @@ opens; the offer comes again next time."
 ;;;; Background check
 
 (defcustom pr-review-background-check t
-  "Whether to ask Bitbucket about the pull request of a new review status buffer.
+  "Whether to ask the code host about the pull request of a new review buffer.
 When non-nil, each time a review status buffer is created the pull
 request is read in the background, and one echo-area line says when it
 has new commits or was merged or declined."
   :type 'boolean
   :group 'pr-review)
 
-(defun pr-review-background-check-text (id reviewed result error)
+(defun pr-review-background-check-text (id reviewed facts error &optional host)
   "Return the echo-area line of the background check, or nil.
 ID is the pull request, REVIEWED the full SHA of the reviewed commit.
-RESULT and ERROR are what `pr-review-bitbucket-pull-request' passes its
-callback: the pull request API object and nil, or nil and an error
-plist.  Nil means there is nothing to say: the pull request is open
-and its source commit is the reviewed commit."
+FACTS and ERROR are what `pr-review-host-pull-request' passes its
+callback: the facts of the pull request and nil, or nil and an error
+plist.  HOST is the code host, `bitbucket' when nil.  Nil means there
+is nothing to say: the pull request is open and its source commit is
+the reviewed commit."
   (if error
-      (format "#%s: could not reach Bitbucket" id)
-    (let* ((state (alist-get 'state result))
-           (hash (alist-get 'hash (alist-get 'commit (alist-get 'source result))))
+      (format "#%s: could not reach %s" id
+              (pr-review-host-name (or host (pr-review-host-of nil))))
+    (let* ((state (plist-get facts :state))
+           (hash (plist-get facts :source-hash))
            (newer (not (and (stringp hash) (stringp reviewed)
                             (string-prefix-p hash reviewed))))
-           (name (alist-get 'display_name (alist-get 'closed_by result))))
+           (name (plist-get facts :closed-by)))
       (if (member state pr-review--closed-states)
           (concat (format "#%s was %s" id (downcase state))
                   (when name (format " by %s" name))
@@ -781,21 +742,22 @@ and its source commit is the reviewed commit."
           (format "#%s has new commits. Type R to refresh." id))))))
 
 (defun pr-review--background-check (worktree)
-  "Ask Bitbucket in the background about the pull request of WORKTREE.
+  "Ask the code host in the background about the pull request of WORKTREE.
 When the answer comes, show the line of
 `pr-review-background-check-text', if any.  Nothing is refreshed or
 finished.  Return the process, or nil when nothing was asked."
   (let* ((state (pr-review-git-read-state (pr-review-git-state-file worktree)))
+         (host (pr-review-host-of state))
          (id (plist-get state :id))
          (reviewed (pr-review--review-ref (list :worktree worktree) state "tip"))
-         (report (lambda (result error)
+         (report (lambda (facts error)
                    (when-let* ((text (pr-review-background-check-text
-                                      id reviewed result error)))
+                                      id reviewed facts error host)))
                      (message "%s" text)))))
     (when reviewed
       (condition-case err
-          (pr-review-bitbucket-pull-request (plist-get state :workspace)
-                                            (plist-get state :repo) id report)
+          (pr-review-host-pull-request host (plist-get state :workspace)
+                                       (plist-get state :repo) id report)
         (error (funcall report nil (list :kind 'other :err (error-message-string err)))
                nil)))))
 
@@ -921,34 +883,38 @@ once.  The next batch holds only notes written or reopened after it."
 ;; session that owns the clone.  `pr-review-magit-eca-chats' collects
 ;; them; the functions here never read ECA.
 
-(defun pr-review-chat-match-p (record key link)
+(defun pr-review-chat-match-p (record key link &optional host)
   "Return non-nil when the chat RECORD belongs to the pull request.
 That is when its title contains the Jira KEY of the source branch and
 its text contains the pull request LINK.  A nil KEY never matches.
-LINK and the links in the text are compared by their canonical part,
+LINK and the links in the text are compared by their canonical part on
+the code HOST of the review (see `pr-review-host-link'), such as
 `https://bitbucket.org/<ws>/<repo>/pull-requests/<id>': a path, a query
-or a fragment after the id does not matter, another id does."
+or a fragment after the id does not matter, another id does.  HOST is
+`bitbucket' when nil."
   (when-let* ((key key)
               (link link)
-              (parsed (pr-review-bitbucket-parse-link link))
-              (canonical (pr-review-bitbucket-link (plist-get parsed :workspace)
-                                                   (plist-get parsed :repo)
-                                                   (plist-get parsed :id))))
+              (host (or host (pr-review-host-of nil)))
+              (parsed (pr-review-host-parse-link host link))
+              (canonical (pr-review-host-link host
+                                              (plist-get parsed :workspace)
+                                              (plist-get parsed :repo)
+                                              (plist-get parsed :id))))
     (and (string-search key (plist-get record :title))
          (string-match-p (concat (regexp-quote canonical) "\\(?:[^0-9]\\|\\'\\)")
                          (plist-get record :text))
          t)))
 
-(defun pr-review-chat-order (records target key link)
+(defun pr-review-chat-order (records target key link &optional host)
   "Return the chat RECORDS in the order of the chat list.
 First the chat whose id is TARGET, then the chats that match KEY and
-LINK (see `pr-review-chat-match-p'), then the other chats of the
+LINK on HOST (see `pr-review-chat-match-p'), then the other chats of the
 session that owns the clone, then the rest.  The newest chat comes
 first within a group."
   (let ((groups (make-vector 4 nil)))
     (dolist (record records)
       (let ((group (cond ((and target (equal (plist-get record :id) target)) 0)
-                         ((pr-review-chat-match-p record key link) 1)
+                         ((pr-review-chat-match-p record key link host) 1)
                          ((plist-get record :owner) 2)
                          (t 3))))
         (push record (aref groups group))))
@@ -960,14 +926,14 @@ first within a group."
 (defconst pr-review-chat-copy-entry "Copy as Markdown"
   "The entry of the chat list that copies the batch instead.")
 
-(defun pr-review-chat-choices (records target key link copy)
+(defun pr-review-chat-choices (records target key link copy &optional host)
   "Return the chat list as an alist of (TEXT . RECORD).
-RECORDS are ordered by `pr-review-chat-order' with TARGET, KEY and
-LINK.  TEXT reads `title · session · status'; a text that repeats gets
+RECORDS are ordered by `pr-review-chat-order' with TARGET, KEY, LINK
+and HOST.  TEXT reads `title · session · status'; a text that repeats gets
 ` · <chat id>'.  When COPY is non-nil, the last entry is
 \(\"Copy as Markdown\" . copy)."
   (let (seen choices)
-    (dolist (record (pr-review-chat-order records target key link))
+    (dolist (record (pr-review-chat-order records target key link host))
       (let ((text (format "%s · %s · %s" (plist-get record :title)
                           (plist-get record :session) (plist-get record :status))))
         (when (member text seen)
@@ -996,7 +962,8 @@ chosen record, or `copy'."
          (source (plist-get state :source))
          (choices (pr-review-chat-choices records (plist-get state :target-chat)
                                           (and source (pr-review-git-jira-key source))
-                                          (plist-get state :link) copy))
+                                          (plist-get state :link) copy
+                                          (pr-review-host-of state)))
          (default (caar choices))
          (table (lambda (string predicate action)
                   (if (eq action 'metadata)

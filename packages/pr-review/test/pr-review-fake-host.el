@@ -1,0 +1,120 @@
+;;; pr-review-fake-host.el --- A fake code host for pr-review tests -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; The code host `fake': `(eql fake)' methods of the generics of
+;; `pr-review-host' over the in-memory plist `pr-review-fake-host'.  Its
+;; links read `fake:<ws>/<repo>/<id>'.  Its pull request points at the git
+;; fixture's `origin', so tests of shared code open, refresh and check a
+;; review without `bkt'.  Add `fake' to `pr-review-hosts' to use it.
+
+;;; Code:
+
+(require 'pr-review-host)
+(require 'pr-review-fixture
+         (expand-file-name "pr-review-fixture"
+                           (file-name-directory (or load-file-name buffer-file-name))))
+
+(defvar pr-review-fake-host nil
+  "The state of the fake code host, a plist.
+:origin is the remote URL that names the fake repository, :facts the
+facts plist of its pull request, :user the id of the current user and
+:fail a list of the operations that fail: `pull-request' and
+`current-user'.")
+
+(define-error 'pr-review-fake-host-error "Fake code host request failed"
+              'pr-review-host-error)
+
+(defun pr-review-fake-host-setup (fixture &rest fields)
+  "Make the fake host serve FIXTURE's pull request, and return its state.
+FIELDS is a plist that replaces keys of the state; see
+`pr-review-fake-host'.  The facts are those of FIXTURE's pull request,
+opened by the user `{agent}'; the current user is `{agent}' too."
+  (setq pr-review-fake-host
+        (list :origin (plist-get fixture :origin)
+              :facts (list :title "The fixture pull request"
+                           :author "Agent"
+                           :author-id "{agent}"
+                           :description "Changes for the fixture."
+                           :state "OPEN"
+                           :source (plist-get fixture :source)
+                           :destination (plist-get fixture :destination)
+                           :source-hash (substring (pr-review-fixture-git
+                                                    (plist-get fixture :agent) "rev-parse"
+                                                    (plist-get fixture :source))
+                                                   0 12)
+                           :destination-hash "000000000000")
+              :user "{agent}"
+              :fail nil))
+  (while fields
+    (setq pr-review-fake-host
+          (plist-put pr-review-fake-host (pop fields) (pop fields))))
+  pr-review-fake-host)
+
+(defun pr-review-fake-host-link (fixture)
+  "Return the fake link of FIXTURE's pull request, in workspace `fixture'."
+  (format "fake:fixture/repo/%d" (plist-get fixture :id)))
+
+(defun pr-review-fake-host--error (operation)
+  "Return the error data of a failed OPERATION of the fake host."
+  (list :kind 'other :err (format "fake %s failed\n" operation) :path (symbol-name operation)))
+
+(defun pr-review-fake-host--fails-p (operation)
+  "Return non-nil when OPERATION of the fake host is switched to fail."
+  (memq operation (plist-get pr-review-fake-host :fail)))
+
+(cl-defmethod pr-review-host-name ((_host (eql fake)))
+  "Return the name of the fake host."
+  "Fake")
+
+(cl-defmethod pr-review-host-parse-link ((_host (eql fake)) text)
+  "Parse TEXT as a fake link `fake:<ws>/<repo>/<id>'."
+  (let ((text (string-trim text)))
+    (when (string-match (rx bos "fake:" (group (+ (not (in "/" space)))) "/"
+                            (group (+ (not (in "/" space)))) "/" (group (+ digit)) eos)
+                        text)
+      (list :workspace (match-string 1 text) :repo (match-string 2 text)
+            :id (string-to-number (match-string 3 text))))))
+
+(cl-defmethod pr-review-host-link ((_host (eql fake)) workspace repo id)
+  "Return the fake link of pull request ID of WORKSPACE/REPO."
+  (format "fake:%s/%s/%s" workspace repo id))
+
+(cl-defmethod pr-review-host-origin-names-p ((_host (eql fake)) url _workspace _repo)
+  "Return non-nil when URL is the :origin of `pr-review-fake-host'."
+  (and (stringp url)
+       (equal (directory-file-name (expand-file-name url))
+              (directory-file-name (expand-file-name
+                                    (plist-get pr-review-fake-host :origin))))))
+
+(cl-defmethod pr-review-host-pull-request ((_host (eql fake)) _workspace _repo _id
+                                           &optional callback)
+  "Return the facts of `pr-review-fake-host', or pass them to CALLBACK."
+  (let ((error (and (pr-review-fake-host--fails-p 'pull-request)
+                    (pr-review-fake-host--error 'pull-request)))
+        (facts (copy-sequence (plist-get pr-review-fake-host :facts))))
+    (cond (callback (if error (funcall callback nil error) (funcall callback facts nil)) nil)
+          (error (signal 'pr-review-fake-host-error error))
+          (t facts))))
+
+(cl-defmethod pr-review-host-current-user ((_host (eql fake)))
+  "Return the :user of `pr-review-fake-host'."
+  (when (pr-review-fake-host--fails-p 'current-user)
+    (signal 'pr-review-fake-host-error (pr-review-fake-host--error 'current-user)))
+  (plist-get pr-review-fake-host :user))
+
+(cl-defmethod pr-review-host-check ((_host (eql fake)) _workspace _repo _id _facts)
+  "Accept every pull request of the fake host."
+  nil)
+
+(cl-defmethod pr-review-host-fetch-refspecs ((_host (eql fake)) _workspace _repo _id _facts)
+  "Fetch the fake pull request by its branch names."
+  nil)
+
+(cl-defmethod pr-review-host-error-message ((_host (eql fake)) id what stderr)
+  "Return the error text for pull request ID when WHAT failed with STDERR."
+  (format "#%s: %s failed on the fake host: %s" id what
+          (or (car (split-string stderr "\n" t)) "no error output")))
+
+(provide 'pr-review-fake-host)
+;;; pr-review-fake-host.el ends here
