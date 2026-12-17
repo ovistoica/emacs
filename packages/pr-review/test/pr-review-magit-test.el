@@ -167,6 +167,32 @@
                     :to-be-truthy)))
       (markdown-update-header-faces markdown-header-scaling)))
 
+  (it "lets no height through the inheritance of an anonymous face"
+    (require 'markdown-mode)
+    (unwind-protect
+        (progn
+          (markdown-update-header-faces t)
+          (let ((face (pr-review-magit--face-without-height
+                       '(:inherit (markdown-header-face-1 bold) :slant italic))))
+            (expect (plist-get face :height) :to-be nil)
+            (expect (plist-get face :slant) :to-be 'italic)
+            (expect (plist-get face :weight) :to-be 'bold)
+            (dolist (parent (ensure-list (plist-get face :inherit)))
+              (expect (face-attribute parent :height nil t) :to-equal 'unspecified)))
+          (expect (pr-review-magit--face-without-height '(:inherit bold :height 2.0))
+                  :to-equal '(:inherit bold)))
+      (markdown-update-header-faces markdown-header-scaling)))
+
+  (it "keeps an old-style face, alone or in a list"
+    (expect (pr-review-magit--face-without-height '(foreground-color . "red"))
+            :to-equal '(foreground-color . "red"))
+    (expect (pr-review-magit--face-without-height '(bold (background-color . "blue")))
+            :to-equal '(bold (background-color . "blue"))))
+
+  (it "does not fail on a face it cannot read"
+    (expect (pr-review-magit--face-without-height '(bold . italic)) :not :to-throw)
+    (expect (pr-review-magit--face-without-height '(:foreground . "red")) :not :to-throw))
+
   (it "does not wrap a fenced code block"
     (let ((code "(defn the-quick-brown-fox [jumps over the lazy dog] (str jumps over))"))
       (expect (substring-no-properties

@@ -378,26 +378,65 @@ Line ends `\\r\\n' become `\\n', and blank lines at the end go."
   (require 'markdown-mode nil t)
   (featurep 'markdown-mode))
 
-(defun pr-review-magit--face-without-height (face)
-  "Return FACE, a `face' property value, with no `:height' in it.
-A named face that has a height, itself or by inheritance, becomes the
-list of its other attributes.  An anonymous face loses its `:height'."
+(defun pr-review-magit--face-height-p (face)
+  "Return non-nil when the named FACE has a height, itself or by inheritance."
+  (and (symbolp face) (facep face)
+       (not (memq (face-attribute face :height nil t) '(nil unspecified)))))
+
+(defun pr-review-magit--face-attributes (face)
+  "Return the attributes of the named FACE as a plist, inheritance resolved.
+The plist has neither `:height' nor `:inherit'."
+  (cl-loop for (attribute . _) in face-attribute-name-alist
+           for value = (face-attribute face attribute nil t)
+           unless (or (memq attribute '(:height :inherit))
+                      (eq value 'unspecified))
+           append (list attribute value)))
+
+(defun pr-review-magit--plist-face-without-height (face)
+  "Return the anonymous FACE, a plist, with no height by any path.
+It loses its `:height'.  When a face it inherits from has a height,
+the attributes of the inherited faces are merged in under its own,
+and its `:inherit' goes."
+  (let* ((own (cl-loop for (attribute value) on face by #'cddr
+                       unless (eq attribute :height)
+                       append (list attribute value)))
+         (parents (ensure-list (plist-get own :inherit))))
+    (if (not (cl-some #'pr-review-magit--face-height-p parents))
+        own
+      (let ((merged (cl-loop for (attribute value) on own by #'cddr
+                             unless (eq attribute :inherit)
+                             append (list attribute value))))
+        (dolist (parent parents merged)
+          (when (facep parent)
+            (cl-loop for (attribute value)
+                     on (pr-review-magit--face-attributes parent) by #'cddr
+                     unless (plist-member merged attribute)
+                     do (setq merged (append merged (list attribute value))))))))))
+
+(defun pr-review-magit--face-without-height-1 (face)
+  "Return FACE with no height; see `pr-review-magit--face-without-height'."
   (cond
-   ((and face (symbolp face) (facep face))
-    (if (memq (face-attribute face :height nil t) '(nil unspecified))
-        face
-      (cl-loop for (attribute . _) in face-attribute-name-alist
-               for value = (face-attribute face attribute nil t)
-               unless (or (memq attribute '(:height :inherit))
-                          (eq value 'unspecified))
-               append (list attribute value))))
+   ((pr-review-magit--face-height-p face)
+    (pr-review-magit--face-attributes face))
    ((keywordp (car-safe face))
-    (cl-loop for (attribute value) on face by #'cddr
-             unless (eq attribute :height)
-             append (list attribute value)))
-   ((consp face)
-    (mapcar #'pr-review-magit--face-without-height face))
+    (pr-review-magit--plist-face-without-height face))
+   ;; An old-style face, `(foreground-color . COLOR)', has no height.
+   ((memq (car-safe face) '(foreground-color background-color))
+    face)
+   ((proper-list-p face)
+    (mapcar #'pr-review-magit--face-without-height-1 face))
    (t face)))
+
+(defun pr-review-magit--face-without-height (face)
+  "Return FACE, a `face' property value, with no height by any path.
+A named face that has a height, itself or by inheritance, becomes the
+plist of its other attributes.  An anonymous face loses its `:height',
+and its `:inherit' when an inherited face has a height.  An old-style
+face stays.  A face that cannot be read becomes nil, so that one odd
+face does not break the status buffer."
+  (condition-case nil
+      (pr-review-magit--face-without-height-1 face)
+    (error nil)))
 
 (defun pr-review-magit--fontify-markdown (text)
   "Return TEXT highlighted as GitHub Markdown, with only `font-lock-face'.
