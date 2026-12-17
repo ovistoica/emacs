@@ -375,6 +375,31 @@ ref of the review moved; after it, the worktree and its refs are removed."
 
 (define-error 'pr-review-git-refresh-failed "The refresh cannot keep the reviewed hunks")
 
+;; The notes are carried by `pr-review-notes', which requires this module,
+;; so it is loaded when a refresh first needs it.
+(declare-function pr-review-notes-places "pr-review-notes" (git-dir tip))
+(declare-function pr-review-notes-carry "pr-review-notes" (git-dir directory tip base1 base2))
+(declare-function pr-review-notes-restore-places "pr-review-notes" (git-dir places))
+
+(defun pr-review-git--note-places (worktree tip)
+  "Return the places of the notes of WORKTREE that a carry to TIP changes.
+See `pr-review-notes-places'."
+  (require 'pr-review-notes)
+  (pr-review-notes-places (pr-review-git-dir worktree) tip))
+
+(defun pr-review-git--carry-notes (worktree tip base1 base2)
+  "Carry the unsent notes of WORKTREE to the reviewed commit TIP.
+BASE1 and BASE2 are the old and the new merge-base.  See
+`pr-review-notes-carry'."
+  (require 'pr-review-notes)
+  (pr-review-notes-carry (pr-review-git-dir worktree) worktree tip base1 base2))
+
+(defun pr-review-git--restore-note-places (worktree places)
+  "Put the notes of WORKTREE back to PLACES.
+See `pr-review-notes-restore-places'."
+  (require 'pr-review-notes)
+  (pr-review-notes-restore-places (pr-review-git-dir worktree) places))
+
 (defconst pr-review-git-fact-keys
   '(:title :author :description :state :source :destination)
   "Keys of the facts of a pull request that `pr-review.eld' stores.")
@@ -681,7 +706,8 @@ them changes a file, an index entry or a ref of the review."
                         :t2 t2 :b2 b2 :dest2 dest2 :destination2 destination2
                         :new (plist-get carried :new)
                         :facts (pr-review-git--facts facts)
-                        :report report)))
+                        :report report)
+                  :previous-note-places (pr-review-git--note-places worktree t2)))
                 (setq done t)
                 (pr-review-git-refresh-apply worktree)))))
       (unless done
@@ -693,7 +719,9 @@ Every value comes from the marker in `pr-review.eld', so this completes
 an interrupted refresh too.  It never rewrites `refs/pr-review/<id>/reviewed'.
 The files move from T1 to T2 (only the paths that differ), `HEAD' to B2,
 the index to NEW, new files become intent-to-add again, the refs move,
-the transient refs go, and the marker is replaced by the facts,
+the transient refs go, the unsent notes are carried to T2 (see
+`pr-review-notes-carry'; a note already at T2 stays), and the marker is
+replaced by the facts,
 `:previous-destination' and `:last-refresh'.  It runs with `inhibit-quit'.
 Return (:report TEXT :changed PATHS :removed PATHS :mismatch PATHS)."
   (let* ((inhibit-quit t)
@@ -724,6 +752,7 @@ Return (:report TEXT :changed PATHS :removed PATHS :mismatch PATHS)."
                           (plist-get marker :dest2))
     (pr-review-git-string clone "update-ref" (pr-review-git-ref id "base") b2)
     (pr-review-git--delete-refs clone id '("new-tip" "new-dest"))
+    (pr-review-git--carry-notes worktree t2 (plist-get marker :b1) b2)
     (pr-review-git-write-state
      state-file
      (apply #'pr-review-git--plist-put
@@ -787,7 +816,8 @@ The state comes from `refs/pr-review/<id>/reviewed': the files go back to
 the old tip, `HEAD' to the old merge-base, the index to the reviewed
 tree, new files become intent-to-add again, and `tip', `base' and `dest'
 and the destination branch go back.  The undo point is deleted: one
-level only.  Review notes are not touched.
+level only.  The notes that the refresh carried go back to the places
+in `:previous-note-places'; notes written since stay as they are.
 
 When `:refresh-in-progress' is present, the refresh was cut off; the old
 destination comes from that marker, and local edits are not checked.
@@ -823,12 +853,15 @@ undo.  Return (:changed PATHS :removed PATHS), see
       (when-let* ((dest (plist-get previous :commit)))
         (pr-review-git-string clone "update-ref" (pr-review-git-ref id "dest") dest))
       (pr-review-git--delete-refs clone id '("new-tip" "new-dest" "reviewed"))
+      (pr-review-git--restore-note-places worktree (plist-get state :previous-note-places))
       (pr-review-git-write-state
        state-file
        (apply #'pr-review-git--plist-put
               (pr-review-git--plist-remove
-               (pr-review-git--plist-remove state :refresh-in-progress)
-               :previous-destination)
+               (pr-review-git--plist-remove
+                (pr-review-git--plist-remove state :refresh-in-progress)
+                :previous-destination)
+               :previous-note-places)
               (when-let* ((branch (plist-get previous :branch)))
                 (list :destination branch))))
       moved)))
@@ -851,7 +884,8 @@ without FACTS, the source and destination of `pr-review.eld').  The files
 move to the new tip, `HEAD' to the new merge-base with every change
 unstaged, the entries of new submodules are removed, and `tip', `base'
 and `dest' move.  A stray new file is removed.  `:refresh-in-progress'
-goes; FACTS are stored.  Review notes and the undo point are kept.
+goes; FACTS are stored.  Review notes are kept and carried to the new
+tip (see `pr-review-notes-carry'); the undo point is kept.
 
 A failed fetch signals `pr-review-git-error'; a destination that shares
 no history with the pull request, a `user-error'.  Return (:report TEXT
@@ -861,7 +895,9 @@ no history with the pull request, a `user-error'.  Return (:report TEXT
          (clone (plist-get state :clone))
          (id (plist-get state :id))
          (destination (or (plist-get facts :destination) (plist-get state :destination)))
-         (source (or (plist-get facts :source) (plist-get state :source))))
+         (source (or (plist-get facts :source) (plist-get state :source)))
+         (b1 (pr-review-git-string-or-nil clone "rev-parse" "--verify" "--quiet"
+                                          (concat (pr-review-git-ref id "base") "^{commit}"))))
     (unwind-protect
         (progn
           (pr-review-git-fetch clone id
@@ -883,6 +919,7 @@ no history with the pull request, a `user-error'.  Return (:report TEXT
             (pr-review-git-string clone "update-ref" (pr-review-git-ref id "tip") t2)
             (pr-review-git-string clone "update-ref" (pr-review-git-ref id "dest") dest2)
             (pr-review-git-string clone "update-ref" (pr-review-git-ref id "base") b2)
+            (pr-review-git--carry-notes worktree t2 b1 b2)
             (pr-review-git-write-state
              state-file
              (apply #'pr-review-git--plist-put
