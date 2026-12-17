@@ -1431,9 +1431,11 @@ signals a `user-error', so a caller such as the finish stops there."
                                        nil t nil nil default))
               (verdict (cdr (assoc answer pr-review-verdict-choices)))
               ;; The spec's wording asks first, then warns, so the
-              ;; prompt does not end with the question mark.
-              (decline-prompt (format "Decline #%s? %s may not let it be reopened. "
-                                      id (pr-review-host-name host))))
+              ;; prompt does not end with the question mark.  Bitbucket
+              ;; Cloud has no way to reopen a declined pull request.
+              (decline-prompt
+               (format "Decline #%s? %s cannot reopen a declined pull request. "
+                       id (pr-review-host-name host))))
          (cond ((or (eq verdict 'none)
                     (and (eq verdict 'decline) (not (yes-or-no-p decline-prompt))))
                 (message "#%s: no verdict" id)

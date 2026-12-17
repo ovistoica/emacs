@@ -137,7 +137,7 @@ FIELDS go to `pr-review-fake-host-setup'."
             answers '("Decline"))
       (pr-review-verdict-test--run worktree)
       (expect 'yes-or-no-p :to-have-been-called-with
-              "Decline #1? Fake may not let it be reopened. ")
+              "Decline #1? Fake cannot reopen a declined pull request. ")
       (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(decline))
       (expect (car messages) :to-equal "#1 declined")))
 
