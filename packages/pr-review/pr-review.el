@@ -1844,12 +1844,16 @@ Return nil, so that `run-hook-wrapped' goes on."
     (error (message "pr-review-finish-functions: %s" (error-message-string err))))
   nil)
 
-(defun pr-review--finish-unsent-choice (id count missing)
+(defun pr-review--finish-unsent-choice (id count missing peer)
   "Ask what to do with the COUNT unsent notes of review ID before a finish.
 MISSING is non-nil when the worktree directory is gone: submit then
 needs the worktree, so it is not offered, and the default is Cancel.
-Return one of `pr-review--finish-choices'."
-  (let* ((choices (if missing (cdr pr-review--finish-choices) pr-review--finish-choices))
+PEER is non-nil in a peer review: its first entry is `Post first'
+instead of `Submit first'.  Return the chosen entry."
+  (let* ((all (if peer
+                  (cons "Post first" (cdr pr-review--finish-choices))
+                pr-review--finish-choices))
+         (choices (if missing (cdr all) all))
          (default (if missing "Cancel" (car choices))))
     (completing-read (concat (format "#%s has %d unsent review %s. " id count
                                      (if (= count 1) "note" "notes"))
@@ -1864,20 +1868,27 @@ candidate of `pr-review-list-reviews' gives.  The worktree directory may
 be gone.  Ask first.  When unsent notes remain, offer to submit them
 first (which cancels the finish), copy them as Markdown and finish,
 discard them and finish, or cancel.  Sent notes go without a question.
-Then call `pr-review-finish-functions' and kill the buffers.  Nothing
-happens on Bitbucket.  Return the removed worktree, or nil when the
+Then call `pr-review-finish-functions' and kill the buffers.
+
+In a peer review, the first offer is to post the notes, with the
+choice of `pr-review-post-batch', and then to go on with the finish.
+For an open pull request, the verdict comes next, as
+`pr-review-verdict-flow'.  A failed post or verdict signals a
+`user-error' and removes nothing, so the reviewer can retry.  The
+finish never merges.  Return the removed worktree, or nil when the
 finish did not happen."
   (let* ((git-dir (file-name-as-directory (plist-get review :git-dir)))
          (worktree (file-name-as-directory (plist-get review :worktree)))
          (state (pr-review-git-read-state
                  (pr-review-git-state-file-in git-dir)))
          (id (plist-get state :id))
+         (peer (eq (pr-review-git-kind state) 'peer))
          (missing (not (file-directory-p worktree)))
          (unsent (pr-review-notes-unsent-count git-dir)))
     (when (yes-or-no-p (format "Finish review #%s and remove its worktree? " id))
       (pcase (if (zerop unsent)
                  "Discard and finish"
-               (pr-review--finish-unsent-choice id unsent missing))
+               (pr-review--finish-unsent-choice id unsent missing peer))
         ("Submit first"
          (let ((default-directory worktree))
            (call-interactively #'pr-review-submit))
@@ -1886,12 +1897,17 @@ finish did not happen."
          (message "#%s: the review is not finished" id)
          nil)
         (choice
-         (when (equal choice "Copy as Markdown, then finish")
-           ;; The refs are shared, so the clone reads them when the
-           ;; worktree is gone.
-           (let ((review (list :git-dir git-dir
-                               :worktree (if missing (plist-get state :clone) worktree))))
-             (pr-review--copy-batch review (pr-review--unsent-batch review))))
+         (pcase choice
+           ("Post first"
+            (pr-review-post-batch (list :git-dir git-dir :worktree worktree)))
+           ("Copy as Markdown, then finish"
+            ;; The refs are shared, so the clone reads them when the
+            ;; worktree is gone.
+            (let ((review (list :git-dir git-dir
+                                :worktree (if missing (plist-get state :clone) worktree))))
+              (pr-review--copy-batch review (pr-review--unsent-batch review)))))
+         (when (and peer (not (member (plist-get state :state) pr-review--closed-states)))
+           (pr-review-verdict-flow (list :git-dir git-dir :worktree worktree)))
          (condition-case err
              (pr-review-git-finish git-dir)
            (pr-review-git-error
@@ -1909,8 +1925,10 @@ finish did not happen."
 (defun pr-review-finish ()
   "Finish the review of the current review worktree.
 Remove the review worktree, its private refs and its buffers, so nothing
-is left behind.  Unsent review notes are never lost by accident: submit,
-copy or discard them first.  See `pr-review-finish-review'."
+is left behind.  Unsent review notes are never lost by accident: submit
+(post, in a peer review), copy or discard them first.  A peer review
+of an open pull request asks for the verdict before the worktree goes.
+See `pr-review-finish-review'."
   (interactive)
   (let ((review (pr-review--current-review)))
     (pr-review-check-interrupted (plist-get review :worktree))
