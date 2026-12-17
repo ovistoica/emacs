@@ -1369,7 +1369,7 @@ Return its chunk sections."
     (require 'pr-review)
     (expect (pr-review-magit-test-menu-layout)
             :to-equal '("Notes" "n" "N" "e" "k" "v" "r"
-                        "Review" "g" "u" "t" "i" "a" "s" "o" "f"))))
+                        "Review" "g" "u" "t" "i" "a" "s" "V" "o" "f"))))
 
 (defun pr-review-magit-test-menu-layout ()
   "Return the group names and keys of `pr-review-menu', in menu order."

@@ -87,6 +87,17 @@ sees until it is published on the host.  Return (:id ID :link LINK
 whether it is still a draft.  A failure signals a
 `pr-review-host-error' with the data (:kind KIND :err TEXT :path WHAT).")
 
+(cl-defgeneric pr-review-host-verdict (host workspace repo id verdict)
+  "Give VERDICT on pull request ID of WORKSPACE/REPO on HOST.
+VERDICT is `approve', `request-changes' or `decline'.  The value is
+not used.  A failure signals a `pr-review-host-error' with the data
+\(:kind KIND :err TEXT :path WHAT).")
+
+(cl-defgeneric pr-review-host-capabilities (host)
+  "Return the capabilities of HOST, a plist of flags.
+:publish-drafts non-nil means that a verdict publishes the reviewer's
+draft comments; without it, drafts wait for the host's browser.")
+
 (cl-defgeneric pr-review-host-error-message (host id what text)
   "Return the `user-error' text for pull request ID when WHAT failed on HOST.
 WHAT names the step, such as \"fetch\" or \"Bitbucket request\".  TEXT is

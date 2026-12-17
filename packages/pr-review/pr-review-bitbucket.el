@@ -397,6 +397,23 @@ synchronous.  A failure signals `pr-review-bitbucket-error'."
           :link (pr-review-bitbucket--get json 'links 'html 'href)
           :pending (and (pr-review-bitbucket--get json 'pending) t))))
 
+;;;; Verdict
+
+(defun pr-review-bitbucket-verdict (workspace repo id verdict)
+  "Give VERDICT on pull request ID of WORKSPACE/REPO.
+VERDICT is `approve', `request-changes' or `decline'.  The call is
+`POST /repositories/<ws>/<repo>/pullrequests/<id>/<verdict>',
+synchronous, with no body.  A failure signals
+`pr-review-bitbucket-error'."
+  (pr-review-bitbucket--api
+   (format "/repositories/%s/%s/pullrequests/%s/%s" workspace repo id
+           (pcase verdict
+             ('approve "approve")
+             ('request-changes "request-changes")
+             ('decline "decline")
+             (_ (error "Unknown verdict: %S" verdict))))
+   nil "POST"))
+
 ;;;; The adapter
 
 (cl-defmethod pr-review-host-name ((_host (eql bitbucket)))
@@ -447,6 +464,17 @@ FACTS are its facts."
   "Post BODY at PLACE on pull request ID of WORKSPACE/REPO, as a draft with DRAFTS.
 See `pr-review-bitbucket-post-comment'."
   (pr-review-bitbucket-post-comment workspace repo id place body drafts))
+
+(cl-defmethod pr-review-host-verdict ((_host (eql bitbucket)) workspace repo id verdict)
+  "Give VERDICT on pull request ID of WORKSPACE/REPO.
+See `pr-review-bitbucket-verdict'."
+  (pr-review-bitbucket-verdict workspace repo id verdict))
+
+;; Open check 2 of the peer review spec: the public API has no call that
+;; publishes draft comments; "Finish review" in the browser does.
+(cl-defmethod pr-review-host-capabilities ((_host (eql bitbucket)))
+  "Return the capabilities of Bitbucket: a verdict does not publish drafts."
+  (list :publish-drafts nil))
 
 (cl-defmethod pr-review-host-error-message ((_host (eql bitbucket)) id what text)
   "Return `pr-review-bitbucket-error-message' of ID, WHAT and TEXT."
