@@ -27,8 +27,16 @@ A hunk that the reviewer staged in a **Review worktree** to mark it as read and 
 _Avoid_: approved hunk, staged hunk
 
 **Review note**:
-A hunk or line range together with the reviewer's instruction about it, written during a review and addressed to an agent.
+The reviewer's instruction, written during a review and addressed to an agent, together with the place in the pull request it is about: a hunk, a line range, a whole file, or a passage of the description. A **General note** has no place.
 _Avoid_: comment (reserved for Bitbucket comments), feedback
+
+**Description note**:
+A **Review note** about a passage of the pull request's description. It carries that passage as a quote, so it needs no file.
+_Avoid_: PR comment, description comment
+
+**General note**:
+A **Review note** with no place: it is about the pull request as a whole, such as its title.
+_Avoid_: empty note, PR note, free note
 
 **Batch**:
 The **Review notes** of one review that are sent together, as one message, to the **Target chat**, or copied as Markdown.

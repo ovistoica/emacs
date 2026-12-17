@@ -10,6 +10,10 @@
 ;; is cached: every command reads the file.  A note is a plist with
 ;; :id :origin :side :file :old-file :status :lines :code :diff
 ;; :instruction :commit :created, and :sent once its batch went out.
+;; A note without a file has no :side, :file, :old-file, :status or
+;; :lines: a Description note (origin `description') has :quote, the
+;; quoted passage of the description, and a General note (origin
+;; `general') has no place at all.
 ;;
 ;; `pr-review-notes-location' computes where a note points from the data
 ;; of the section it starts on.  It is a generic function on the origin;
@@ -169,10 +173,40 @@ repository-relative path on that side, :old-file the old path of a
 renamed file, :lines (FIRST . LAST) or nil for a whole file, and :diff
 the selected diff lines (stock origins only).
 
-DATA always has :file (the new path), :old-file (the old path of a
-renamed file, else nil) and :status (`modified', `new', `deleted' or
-`renamed').  The other keys depend on ORIGIN.  To add an origin, add a
-method with an (eql ORIGIN) specializer.  This function is pure.")
+For an origin on a file, DATA always has :file (the new path),
+:old-file (the old path of a renamed file, else nil) and :status
+\(`modified', `new', `deleted' or `renamed').  The other keys depend on
+ORIGIN.  The origins `description' and `general' give a note without a
+file; see their methods.  To add an origin, add a method with an (eql
+ORIGIN) specializer.  This function is pure.")
+
+(cl-defmethod pr-review-notes-location ((_origin (eql general)) _data)
+  "Return the place of a General note: none, only its origin.
+DATA is ignored."
+  (list :origin 'general))
+
+(cl-defmethod pr-review-notes-location ((_origin (eql description)) data)
+  "Return the place of a Description note: the quote that DATA has.
+DATA has :quote, the passage of the description, as Markdown."
+  (list :origin 'description :quote (plist-get data :quote)))
+
+(defun pr-review-notes-kind (note)
+  "Return the kind of NOTE: `general', `description' or `file'.
+A note of the origin `general' or `description' has no file; any other
+note is on a file."
+  (pcase (plist-get note :origin)
+    ('general 'general)
+    ('description 'description)
+    (_ 'file)))
+
+(defun pr-review-notes-on-file-p (note)
+  "Return non-nil when NOTE is on a file: not a General or Description note."
+  (eq (pr-review-notes-kind note) 'file))
+
+(defun pr-review-notes-quote (note)
+  "Return the quote of NOTE when it is a Description note, else nil."
+  (and (eq (pr-review-notes-kind note) 'description)
+       (plist-get note :quote)))
 
 (cl-defmethod pr-review-notes-location ((_origin (eql file)) data)
   "Return the place of a note on the whole file of DATA.
@@ -387,16 +421,31 @@ on the whole file match no line.  This function is pure."
            notes))))
 
 (defun pr-review-notes-place (note)
-  "Return a short label of the place NOTE points at, as `a.clj:3-7'."
+  "Return a short label of the place NOTE points at, as `a.clj:3-7'.
+A General note gives `Pull request', a Description note `Description'."
   (let ((lines (plist-get note :lines)))
-    (if (not lines)
-        (format "%s (whole file)" (plist-get note :file))
-      (format "%s:%s%s"
-              (plist-get note :file)
-              (if (eq (plist-get note :side) 'old) "old " "")
-              (if (= (car lines) (cdr lines))
-                  (car lines)
-                (format "%d-%d" (car lines) (cdr lines)))))))
+    (pcase (pr-review-notes-kind note)
+      ('general "Pull request")
+      ('description "Description")
+      (_ (if (not lines)
+             (format "%s (whole file)" (plist-get note :file))
+           (format "%s:%s%s"
+                   (plist-get note :file)
+                   (if (eq (plist-get note :side) 'old) "old " "")
+                   (if (= (car lines) (cdr lines))
+                       (car lines)
+                     (format "%d-%d" (car lines) (cdr lines)))))))))
+
+(defun pr-review-notes-quote-lines (quote prefix)
+  "Return the lines of QUOTE, each after PREFIX, joined by newlines.
+Newlines at the end of QUOTE go.  A blank line gets PREFIX without its
+trailing spaces, so no line ends in a space."
+  (mapconcat (lambda (line)
+               (if (string-empty-p line)
+                   (string-trim-right prefix)
+                 (concat prefix line)))
+             (split-string (string-trim-right quote "\n+") "\n")
+             "\n"))
 
 ;;;; The code of a note
 
@@ -604,6 +653,14 @@ It is a `format-spec' template: %b is the source branch, %n names the
 commit that line numbers belong to, and %c is that commit's short hash,
 or <commit> when the notes were written on different commits.")
 
+(defconst pr-review-notes-batch-without-file-instruction
+  (concat "A note headed \"Pull request\" or \"Description\" is about the pull request "
+          "itself, not a file: when it asks for a new title or description, give the new "
+          "text after your line for that note.")
+  "The sentence of the standing instruction for notes without a file.
+It follows `pr-review-notes-batch-instruction' only when the batch
+holds a General note or a Description note.")
+
 (defconst pr-review-notes-batch-fill-column 91
   "Width at which the standing instruction of a batch is wrapped.")
 
@@ -629,17 +686,24 @@ Git compares the bytes of the paths."
 
 (defun pr-review-notes-batch-sort (notes)
   "Return NOTES in the order of a batch.
-They are sorted by file in git's path order, then by first line, a note
-on the whole file first in its file.  Notes at the same place keep their
-order."
-  (seq-sort (lambda (a b)
-              (let ((file-a (plist-get a :file)) (file-b (plist-get b :file))
-                    (line-a (car (plist-get a :lines))) (line-b (car (plist-get b :lines))))
-                (cond ((not (equal file-a file-b)) (pr-review-notes--path< file-a file-b))
-                      ((not line-b) nil)
-                      ((not line-a) t)
-                      (t (< line-a line-b)))))
-            notes))
+General notes come first, then Description notes, each kind in the
+order it was written (by :id).  Notes on files follow, sorted by file
+in git's path order, then by first line, a note on the whole file first
+in its file.  Notes on files at the same place keep their order."
+  (let ((of-kind (lambda (kind)
+                   (seq-filter (lambda (note) (eq (pr-review-notes-kind note) kind)) notes)))
+        (by-id (lambda (a b) (< (plist-get a :id) (plist-get b :id)))))
+    (append
+     (seq-sort by-id (funcall of-kind 'general))
+     (seq-sort by-id (funcall of-kind 'description))
+     (seq-sort (lambda (a b)
+                 (let ((file-a (plist-get a :file)) (file-b (plist-get b :file))
+                       (line-a (car (plist-get a :lines))) (line-b (car (plist-get b :lines))))
+                   (cond ((not (equal file-a file-b)) (pr-review-notes--path< file-a file-b))
+                         ((not line-b) nil)
+                         ((not line-a) t)
+                         (t (< line-a line-b)))))
+               (funcall of-kind 'file)))))
 
 (defun pr-review-notes--wrap (text width)
   "Return TEXT, one paragraph, with its words wrapped at WIDTH columns."
@@ -652,19 +716,24 @@ order."
     (string-join (nreverse lines) "\n")))
 
 (defun pr-review-notes--mixed-commits-p (facts notes)
-  "Return non-nil when a note of NOTES was written on another commit.
+  "Return non-nil when a note on a file of NOTES was written on another commit.
 The other commit is one that is not :commit of FACTS, the reviewed
 commit.  A note without :commit counts as written on the reviewed
-commit."
+commit.  Notes without a file have no line numbers, so they do not
+count."
   (let ((commit (plist-get facts :commit)))
     (seq-some (lambda (note)
                 (let ((own (plist-get note :commit)))
-                  (and own (not (equal own commit)))))
+                  (and own
+                       (pr-review-notes-on-file-p note)
+                       (not (equal own commit)))))
               notes)))
 
-(defun pr-review-notes--batch-header (facts mixed)
+(defun pr-review-notes--batch-header (facts mixed without-file)
   "Return the header of a batch for the review FACTS.
-MIXED is non-nil when the notes were written on different commits."
+MIXED is non-nil when the notes were written on different commits.
+WITHOUT-FILE is non-nil when a note has no file: the standing
+instruction then ends with `pr-review-notes-batch-without-file-instruction'."
   (concat
    (format "## Review of PR #%s: %s\n\n%s\nBranch: `%s`\nReviewed commit: `%s`%s\n"
            (plist-get facts :id) (plist-get facts :title) (plist-get facts :link)
@@ -677,14 +746,17 @@ MIXED is non-nil when the notes were written on different commits."
      "Line numbers belong to the commit that each note names after \"@\".\n")
    "\n"
    (pr-review-notes--wrap
-    (format-spec pr-review-notes-batch-instruction
-                 `((?b . ,(plist-get facts :source))
-                   (?n . ,(if mixed
-                              "the commit named on each note"
-                            "the reviewed commit"))
-                   (?c . ,(if mixed
-                              "<commit>"
-                            (pr-review-notes--short-hash (plist-get facts :commit))))))
+    (concat
+     (format-spec pr-review-notes-batch-instruction
+                  `((?b . ,(plist-get facts :source))
+                    (?n . ,(if mixed
+                               "the commit named on each note"
+                             "the reviewed commit"))
+                    (?c . ,(if mixed
+                               "<commit>"
+                             (pr-review-notes--short-hash (plist-get facts :commit))))))
+     (when without-file
+       (concat " " pr-review-notes-batch-without-file-instruction)))
     pr-review-notes-batch-fill-column)
    "\n"))
 
@@ -699,21 +771,24 @@ MIXED is non-nil when the notes were written on different commits."
 
 (defun pr-review-notes--batch-heading (number note facts mixed)
   "Return the batch heading of NOTE, numbered NUMBER.
-FACTS are the review facts.  With MIXED, a note written on another
-commit than the reviewed one names its commit."
-  (let ((lines (plist-get note :lines))
-        (commit (or (plist-get note :commit) (plist-get facts :commit))))
-    (string-join
-     (delq nil
-           (list (format "### %d. `%s`" number (plist-get note :file))
-                 (when lines
-                   (if (= (car lines) (cdr lines))
-                       (format "L%d" (car lines))
-                     (format "L%d-%d" (car lines) (cdr lines))))
-                 (pr-review-notes--heading-suffix note)
-                 (when mixed
-                   (format "@ `%s`" (pr-review-notes--short-hash commit)))))
-     " ")))
+FACTS are the review facts.  With MIXED, a note on a file written on
+another commit than the reviewed one names its commit.  A note without
+a file is headed by its place alone (see `pr-review-notes-place')."
+  (if (not (pr-review-notes-on-file-p note))
+      (format "### %d. %s" number (pr-review-notes-place note))
+    (let ((lines (plist-get note :lines))
+          (commit (or (plist-get note :commit) (plist-get facts :commit))))
+      (string-join
+       (delq nil
+             (list (format "### %d. `%s`" number (plist-get note :file))
+                   (when lines
+                     (if (= (car lines) (cdr lines))
+                         (format "L%d" (car lines))
+                       (format "L%d-%d" (car lines) (cdr lines))))
+                   (pr-review-notes--heading-suffix note)
+                   (when mixed
+                     (format "@ `%s`" (pr-review-notes--short-hash commit)))))
+       " "))))
 
 (defun pr-review-notes--fence (code)
   "Return the fence for a code block of CODE: three backticks, or more.
@@ -744,23 +819,32 @@ fenced with the language of the file."
               code (if (string-suffix-p "\n" code) "" "\n")
               fence "\n"))))
 
+(defun pr-review-notes--quote-block (note)
+  "Return the quote of the Description NOTE as a Markdown block quote, or nil.
+Each line gets `> ', a blank line `>' alone."
+  (when-let* ((quote (pr-review-notes-quote note)))
+    (concat (pr-review-notes-quote-lines quote "> ") "\n")))
+
 (defun pr-review-notes-batch-text (facts notes)
   "Return the text of a batch of NOTES, as plain Markdown.
 FACTS is a plist of the review: :id, :title, :link, :source (the source
 branch), :commit (the reviewed commit) and :merge-base, full hashes.
 NOTES are note plists; they are put in the order of
-`pr-review-notes-batch-sort' and numbered from 1.  When a note was
-written on another commit than :commit, each heading names its
-commit.  Paths are repository-relative; no worktree path appears.
-This function is pure."
+`pr-review-notes-batch-sort' and numbered from 1.  When a note on a
+file was written on another commit than :commit, the heading of each
+note on a file names its commit.  A Description note quotes its
+passage before its instruction.  Paths are repository-relative; no
+worktree path appears.  This function is pure."
   (let ((mixed (pr-review-notes--mixed-commits-p facts notes))
+        (without-file (seq-remove #'pr-review-notes-on-file-p notes))
         (number 0))
     (concat
-     (pr-review-notes--batch-header facts mixed)
+     (pr-review-notes--batch-header facts mixed without-file)
      (mapconcat
       (lambda (note)
         (concat "\n" (pr-review-notes--batch-heading (cl-incf number) note facts mixed) "\n\n"
-                (when-let* ((block (pr-review-notes--code-block note)))
+                (when-let* ((block (or (pr-review-notes--quote-block note)
+                                       (pr-review-notes--code-block note))))
                   (concat block "\n"))
                 (string-trim-right (plist-get note :instruction) "\n+") "\n"))
       (pr-review-notes-batch-sort notes)

@@ -199,7 +199,86 @@ Check that nothing still requires this namespace.
       (expect text :not :to-match "worktrees")
       (expect text :not :to-match "/home/")
       (expect text :not :to-match "review-14593")
-      (expect text :to-match "^### 1\\. `src/a\\.clj` L1$"))))
+      (expect text :to-match "^### 1\\. `src/a\\.clj` L1$")))
+
+  (it "puts General notes first, then Description notes, then notes on files"
+    (let ((text (pr-review-notes-batch-text
+                 pr-review-notes-batch-test-facts
+                 (list (pr-review-notes-batch-test-note
+                        :id 1 :file "a.clj" :code "(a)\n" :instruction "Rename a.")
+                       (list :id 2 :origin 'description
+                             :quote "We keep the report currency for\n\n**legacy** reports only."
+                             :code nil :diff nil
+                             :instruction "Use the company default everywhere."
+                             :commit pr-review-notes-batch-test-tip)
+                       (list :id 3 :origin 'general :code nil :diff nil
+                             :instruction "Rename the title to say \"company currency\".\n"
+                             :commit pr-review-notes-batch-test-tip)))))
+      (expect text :to-match
+              (concat
+               (regexp-quote "### 1. Pull request
+
+Rename the title to say \"company currency\".
+
+### 2. Description
+
+> We keep the report currency for
+>
+> **legacy** reports only.
+
+Use the company default everywhere.
+
+### 3. `a.clj` L1
+
+```clojure
+(a)
+```
+
+Rename a.
+")
+               "\\'"))))
+
+  (it "keeps General and Description notes in the order they were written"
+    (expect
+     (pr-review-notes-batch-test-headings
+      (list (list :id 5 :origin 'description :quote "b" :instruction "B.")
+            (pr-review-notes-batch-test-note :id 1 :file "a.clj")
+            (list :id 4 :origin 'general :instruction "Second.")
+            (list :id 2 :origin 'description :quote "a" :instruction "A.")
+            (list :id 3 :origin 'general :instruction "First.")))
+     :to-equal
+     '("### 1. Pull request"
+       "### 2. Pull request"
+       "### 3. Description"
+       "### 4. Description"
+       "### 5. `a.clj` L1")))
+
+  (it "names no commit on General and Description notes written on an older commit"
+    (let* ((old "0123456789abcdef0123456789abcdef01234567")
+           (notes (list (list :id 1 :origin 'general :instruction "Title." :commit old)
+                        (list :id 2 :origin 'description :quote "x" :instruction "X."
+                              :commit old)
+                        (pr-review-notes-batch-test-note :id 3 :file "a.clj"))))
+      (expect (pr-review-notes-batch-test-headings notes)
+              :to-equal '("### 1. Pull request" "### 2. Description" "### 3. `a.clj` L1"))
+      (expect (pr-review-notes-batch-text pr-review-notes-batch-test-facts notes)
+              :not :to-match "@")))
+
+  (it "tells the agent what a note on the pull request asks, only when the batch has one"
+    (let ((sentence (concat "A note headed \"Pull request\" or \"Description\" is about the "
+                            "pull request itself, not a file: when it asks for a new title "
+                            "or description, give the new text after your line for that "
+                            "note.")))
+      (expect (replace-regexp-in-string
+               "\n" " " (pr-review-notes-batch-text
+                         pr-review-notes-batch-test-facts
+                         (list (list :id 1 :origin 'general :instruction "Title."))))
+              :to-match (regexp-quote sentence))
+      (expect (replace-regexp-in-string
+               "\n" " " (pr-review-notes-batch-text
+                         pr-review-notes-batch-test-facts
+                         (list (pr-review-notes-batch-test-note :id 1 :file "a.clj"))))
+              :not :to-match "note headed"))))
 
 (describe "pr-review-notes-mark-sent"
   :var (git-dir)

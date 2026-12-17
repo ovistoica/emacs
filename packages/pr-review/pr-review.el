@@ -507,30 +507,47 @@ is at point and the review has no unsent note."
             (user-error "This review has no notes"))
           (cdr (assoc (completing-read "Note: " choices nil t) choices))))))
 
+(defun pr-review--note-shown-text (note)
+  "Return what the compose buffer of NOTE shows under its place, or nil.
+It is the code of a note on lines, or the quote of a Description note.
+NOTE may be a location of `pr-review-notes-location' with its :code."
+  (or (plist-get note :code) (pr-review-notes-quote note)))
+
 ;;;###autoload
-(defun pr-review-note-new ()
+(defun pr-review-note-new (&optional general)
   "Write a review note on the hunk, the file heading or the region at point.
 The note points at the hunk's new-side lines, the selected lines, or the
 whole file.  In a source file of the review worktree it points at the
 lines of the region, or at the current line.  A selection of only
-removed lines, and a deleted file, give a note on the old side.  Type
-the instruction for the agent in the compose buffer that opens."
-  (interactive)
+removed lines, and a deleted file, give a note on the old side.
+
+In the review status buffer, on the description it is a Description
+note, which quotes the selected Markdown, or the lines around point;
+anywhere else without a file or a hunk it is a General note, about the
+pull request as a whole.  With GENERAL (\\[universal-argument]), it is a General
+note anywhere, and an active region stays as it is.
+
+Type the instruction for the agent in the compose buffer that opens."
+  (interactive "P")
   (let* ((review (pr-review--current-review))
          (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (worktree (plist-get review :worktree))
          (git-dir (plist-get review :git-dir))
-         (source (pr-review--note-source))
+         (source (if general (list 'general) (pr-review--note-source)))
          (location (pr-review-notes-location (car source) (cdr source)))
          (code (pr-review-notes-code worktree location))
          (commit (pr-review--reviewed-commit review)))
-    (deactivate-mark)
+    (unless general
+      (deactivate-mark))
     (pr-review-notes-compose
-     (pr-review-notes-place location) code nil
+     (pr-review-notes-place location)
+     (pr-review--note-shown-text (append (list :code code) location))
+     nil
      (lambda (instruction)
        (let ((note (pr-review-notes-add
                     git-dir
-                    (append (seq-take location 12)
+                    (append (cl-loop for (key value) on location by #'cddr
+                                     unless (eq key :diff) append (list key value))
                             (list :code code
                                   :diff (plist-get location :diff)
                                   :instruction instruction
@@ -538,6 +555,13 @@ the instruction for the agent in the compose buffer that opens."
                                   :created (format-time-string "%FT%T%:z"))))))
          (pr-review-magit-refresh-status worktree)
          (message "Note %d on %s saved" (plist-get note :id) (pr-review-notes-place note)))))))
+
+(defun pr-review-note-new-general ()
+  "Write a General note: a review note about the pull request as a whole.
+It has no place, such as a note on the title.  It works from the
+review status buffer and from a source file of the review worktree."
+  (interactive)
+  (pr-review-note-new t))
 
 (defun pr-review-note-edit ()
   "Edit the instruction of the review note at point, or of a chosen note.
@@ -549,7 +573,7 @@ again.  Cancelling leaves it sent."
          (note (pr-review--choose-note review))
          (id (plist-get note :id)))
     (pr-review-notes-compose
-     (pr-review-notes-place note) (plist-get note :code) (plist-get note :instruction)
+     (pr-review-notes-place note) (pr-review--note-shown-text note) (plist-get note :instruction)
      (lambda (instruction)
        (let ((stored (or (pr-review-notes-get (plist-get review :git-dir) id)
                          (user-error "Note %d was deleted meanwhile" id))))
@@ -573,21 +597,28 @@ again.  Cancelling leaves it sent."
       (message "Note %d deleted" (plist-get note :id)))))
 
 (defun pr-review-note-visit ()
-  "Visit the code of the review note at point, or of a chosen note.
+  "Visit the place of the review note at point, or of a chosen note.
 A note on the new side visits the file of the review worktree.  A note
-on the old side visits the file in `HEAD', the merge-base, read-only."
+on the old side visits the file in `HEAD', the merge-base, read-only.
+A General note visits the header of the review status buffer, a
+Description note its quote in the description there."
   (interactive)
   (let* ((review (pr-review--current-review))
          (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (note (pr-review--choose-note review))
          (lines (plist-get note :lines))
-         (default-directory (plist-get review :worktree)))
-    (if (eq (plist-get note :side) 'old)
-        (magit-find-file "HEAD" (plist-get note :file))
-      (find-file (expand-file-name (plist-get note :file))))
-    (when lines
-      (goto-char (point-min))
-      (forward-line (1- (car lines))))))
+         (worktree (plist-get review :worktree))
+         (default-directory worktree))
+    (pcase (pr-review-notes-kind note)
+      ('general (pr-review-magit-visit-header worktree))
+      ('description (pr-review-magit-visit-description worktree (plist-get note :quote)))
+      (_
+       (if (eq (plist-get note :side) 'old)
+           (magit-find-file "HEAD" (plist-get note :file))
+         (find-file (expand-file-name (plist-get note :file))))
+       (when lines
+         (goto-char (point-min))
+         (forward-line (1- (car lines))))))))
 
 ;;;; Reopening sent notes
 
@@ -1030,9 +1061,10 @@ sent; the next submit goes to that chat while it is open."
 suffix to the Notes or the Review group."
   [["Notes"
     ("n" "New note" pr-review-note-new)
+    ("N" "New general note" pr-review-note-new-general)
     ("e" "Edit note" pr-review-note-edit)
     ("k" "Delete note" pr-review-note-delete)
-    ("v" "Visit note's code" pr-review-note-visit)]
+    ("v" "Visit note" pr-review-note-visit)]
    ["Review"
     ("g" "Refresh" pr-review-refresh)
     ("u" "Undo the last refresh" pr-review-undo-refresh)

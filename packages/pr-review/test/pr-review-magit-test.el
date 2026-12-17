@@ -235,6 +235,86 @@
       (expect text :to-equal "  ## Heading\n\n  The **quick** brown\n  fox jumps")
       (expect (next-property-change 0 text) :to-be nil))))
 
+(defun pr-review-magit-test-rendered-quote (text width from to)
+  "Return the quote of a region in TEXT rendered at WIDTH columns.
+The region starts at the first match of the regexp FROM in the rendered
+text and ends at the end of the first match of the regexp TO after it."
+  (with-temp-buffer
+    (insert (pr-review-magit--render-description text width t))
+    (goto-char (point-min))
+    (let ((start (progn (re-search-forward from) (match-beginning 0)))
+          (end (progn (re-search-forward to) (match-end 0))))
+      (pr-review-magit--description-region-quote
+       start end (pr-review-magit--description-source text)))))
+
+(describe "Quoting a region of the description"
+  (it "gives the source text of a region across a wrapped line, without the added break"
+    (expect (pr-review-magit-test-rendered-quote
+             "- The quick brown fox jumps over the lazy dog." 20 "brown" "over")
+            :to-equal "brown fox jumps over"))
+
+  (it "starts a region that starts mid-word there"
+    (expect (pr-review-magit-test-rendered-quote
+             "The quick brown fox jumps." 40 "ick" "brown")
+            :to-equal "ick brown"))
+
+  (it "keeps the markup of a region that holds **bold**"
+    (expect (pr-review-magit-test-rendered-quote
+             "Keep **bold** and `code` and [a link](https://example.com)." 80
+             "\\*\\*bold" "example.com)")
+            :to-equal "**bold** and `code` and [a link](https://example.com)"))
+
+  (it "leaves out the indent and the continuation prefix, and reads CRLF as LF"
+    (expect (pr-review-magit-test-rendered-quote
+             "> The quick brown fox jumps\r\n> over the lazy dog." 20
+             "^  > The" "lazy")
+            :to-equal "> The quick brown fox jumps\n> over the lazy")))
+
+(describe "The lines of the description around a line"
+  :var (source)
+  (before-each
+    (setq source (mapconcat (lambda (n) (format "line %d" n)) (number-sequence 1 10) "\n")))
+
+  (it "is the line and the lines above and below it in the middle of a description"
+    (expect (pr-review-magit--description-lines-around source 5 2)
+            :to-equal "line 3\nline 4\nline 5\nline 6\nline 7"))
+
+  (it "is clipped at the start"
+    (expect (pr-review-magit--description-lines-around source 2 2)
+            :to-equal "line 1\nline 2\nline 3\nline 4"))
+
+  (it "is clipped at the end"
+    (expect (pr-review-magit--description-lines-around source 9 2)
+            :to-equal "line 7\nline 8\nline 9\nline 10"))
+
+  (it "is the first lines for line 1, the line of the heading"
+    (expect (pr-review-magit--description-lines-around source 1 2)
+            :to-equal "line 1\nline 2\nline 3"))
+
+  (it "leaves out blank lines at its start and end"
+    (expect (pr-review-magit--description-lines-around "One.\n\nTwo.\n\nThree.\n" 3 1)
+            :to-equal "Two.")
+    (expect (pr-review-magit--description-lines-around "One.\n\nTwo." 2 0)
+            :to-equal "")))
+
+(describe "The line of the description at a position"
+  (it "counts lines of the source, so a long wrapped paragraph is one line"
+    (with-temp-buffer
+      (let ((text "# Title\n\nThe quick brown fox jumps over the lazy dog.\n\nEnd."))
+        (insert (pr-review-magit--render-description text 20 t))
+        (goto-char (point-min))
+        (search-forward "lazy")
+        (expect (pr-review-magit--description-line (point)) :to-equal 3)
+        ;; The indent of a continuation line, the last part of the paragraph,
+        ;; and the blank line after it.
+        (expect (pr-review-magit--description-line (line-beginning-position)) :to-equal 3)
+        (forward-line 1)
+        (expect (pr-review-magit--description-line (point)) :to-equal 3)
+        (forward-line 1)
+        (expect (pr-review-magit--description-line (point)) :to-equal 4)
+        (goto-char (point-max))
+        (expect (pr-review-magit--description-line (point)) :to-equal 5)))))
+
 (describe "The wrap width of the description"
   (it "is the option when it is set"
     (let ((pr-review-description-fill-column 60))
@@ -748,6 +828,214 @@
                       (pr-review-magit-test-note-sections))
               :to-equal '(2)))))
 
+(defun pr-review-magit-test-set-description (worktree text)
+  "Make TEXT the description of the review WORKTREE in its state file."
+  (let* ((file (pr-review-git-state-file worktree))
+         (state (pr-review-git-read-state file)))
+    (pr-review-git-write-state file (plist-put state :description text))))
+
+(defun pr-review-magit-test-select (from to)
+  "Select from the start of the match of regexp FROM to the end of regexp TO.
+Both are searched from the start of the buffer; point ends at the end."
+  (transient-mark-mode 1)
+  (goto-char (point-min))
+  (re-search-forward from)
+  (set-mark (match-beginning 0))
+  (goto-char (point-min))
+  (re-search-forward to)
+  (activate-mark)
+  (magit-section-update-highlight))
+
+(defconst pr-review-magit-test-description
+  (concat "Line one.\r\n\r\nLine **two** is long enough to wrap twice here.\r\n"
+          "Line three.\r\nLine four.\r\nLine five.\r\nLine six.")
+  "A description of seven lines whose third line wraps at 20 columns.")
+
+(describe "Description notes and General notes in the review status buffer"
+  :var (fixture worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (require 'pr-review)
+    (setq fixture (pr-review-fixture-create))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-status-fixture-open fixture))
+      (pr-review-magit-test-set-description worktree pr-review-magit-test-description)))
+  (after-each
+    (when (get-buffer pr-review-notes-compose-buffer-name)
+      (kill-buffer pr-review-notes-compose-buffer-name))
+    (pr-review-status-fixture-kill-buffers)
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "starts a General note with . on the header, a commit and a section heading"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-goto (pr-review-status-fixture-section 'pr-review-header))
+      (pr-review-status-fixture-press ".")
+      (expect (pr-review-magit-test-compose-header)
+              :to-equal "Note on Pull request\n\nInstruction for the agent:\n")
+      (pr-review-magit-test-compose "Rename the title.")
+      (expect (seq-take (car (pr-review-magit-test-notes worktree)) 8)
+              :to-equal '(:id 1 :origin general :code nil :diff nil))
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (pr-review-status-fixture-goto
+         (car (oref (pr-review-status-fixture-section 'pr-review-commits) children)))
+        (pr-review-status-fixture-press ".")
+        (pr-review-magit-test-compose "Squash this.")
+        (pr-review-status-fixture-goto (pr-review-status-fixture-section 'unstaged))
+        (pr-review-status-fixture-press ".")
+        (pr-review-magit-test-compose "Split the pull request.")
+        (pr-review-status-fixture-goto (pr-review-status-fixture-section 'pr-review-notes))
+        (pr-review-status-fixture-press ".")
+        (pr-review-magit-test-compose "One more."))
+      (expect (mapcar (lambda (note) (plist-get note :origin))
+                      (pr-review-magit-test-notes worktree))
+              :to-equal '(general general general general))))
+
+  (it "starts a General note with C-u . on a hunk, leaving the region active"
+    (pr-review-fixture-with-environment
+      (let ((status (pr-review-status-fixture-show worktree)))
+        (pr-review-magit-test-select-line
+         (cadr (pr-review-status-fixture-hunks 'unstaged "edited.txt")) "^-edited line 30$")
+        (let ((current-prefix-arg '(4)))
+          (pr-review-status-fixture-press "."))
+        (expect (with-current-buffer status (region-active-p)) :to-be-truthy)
+        (expect (pr-review-magit-test-compose-header) :to-match "\\`Note on Pull request\n")
+        (pr-review-magit-test-compose "Why?")
+        (expect (plist-get (car (pr-review-magit-test-notes worktree)) :origin)
+                :to-be 'general))))
+
+  (it "starts a Description note on the lines around point with . on the description"
+    (pr-review-fixture-with-environment
+      (let ((pr-review-description-fill-column 20))
+        (pr-review-status-fixture-show worktree)
+        (let ((section (pr-review-status-fixture-section 'pr-review-description)))
+          (pr-review-status-fixture-goto section)
+          (magit-section-show section)
+          ;; Line 4 of the source, after the blank line 2 and the wrapped line 3.
+          (search-forward "three")
+          (pr-review-status-fixture-press ".")
+          (expect (pr-review-magit-test-compose-header)
+                  :to-match "\\`Note on Description\n  │ Line \\*\\*two\\*\\* is")
+          (pr-review-magit-test-compose "Say why.")
+          (expect (seq-take (car (pr-review-magit-test-notes worktree)) 6)
+                  :to-equal '(:id 1 :origin description
+                                  :quote "Line **two** is long enough to wrap twice here.
+Line three.
+Line four.
+Line five."))
+          ;; Point on the heading counts as line 1.
+          (pr-review-status-fixture-goto
+           (pr-review-status-fixture-section 'pr-review-description))
+          (pr-review-status-fixture-press ".")
+          (pr-review-magit-test-compose "Heading.")
+          (expect (plist-get (cadr (pr-review-magit-test-notes worktree)) :quote)
+                  :to-equal "Line one.\n\nLine **two** is long enough to wrap twice here.")))))
+
+  (it "quotes the selected Markdown of a region in the description"
+    (pr-review-fixture-with-environment
+      (let ((pr-review-description-fill-column 20))
+        (pr-review-status-fixture-show worktree)
+        (magit-section-show (pr-review-status-fixture-section 'pr-review-description))
+        (pr-review-magit-test-select "\\*\\*two" "twice")
+        (pr-review-status-fixture-press ".")
+        (pr-review-magit-test-compose "Shorter.")
+        (expect (plist-get (car (pr-review-magit-test-notes worktree)) :quote)
+                :to-equal "**two** is long enough to wrap twice"))))
+
+  (it "refuses a region that reaches from the description into the commits"
+    (pr-review-fixture-with-environment
+      (pr-review-status-fixture-show worktree)
+      (magit-section-show (pr-review-status-fixture-section 'pr-review-description))
+      (pr-review-magit-test-select "four" "Commits of the pull request")
+      (expect (pr-review-status-fixture-press ".")
+              :to-throw 'user-error '("Select text inside the description"))
+      (expect (get-buffer pr-review-notes-compose-buffer-name) :not :to-be-truthy)
+      (expect (pr-review-magit-test-notes worktree) :to-be nil)))
+
+  (it "shows both kinds in Review notes and Sent notes, and adds no overlays"
+    (pr-review-fixture-with-environment
+      (pr-review-notes-write
+       (pr-review-git-dir worktree)
+       (list :next-id 5
+             :notes (list (list :id 1 :origin 'general :code nil :diff nil
+                                :instruction "Rename the title.\nIt says too little.")
+                          (list :id 2 :origin 'description :quote "Line one.\n\nLine four."
+                                :code nil :diff nil :instruction "Use the default.")
+                          (list :id 3 :origin 'general :instruction "Sent title."
+                                :sent '(:batch 1 :number 1 :time "2026-12-17T10:00:00+01:00"
+                                               :target copied :target-title "copied"))
+                          (list :id 4 :origin 'description :quote "Line six."
+                                :instruction "Sent description."
+                                :sent '(:batch 1 :number 2 :time "2026-12-17T10:00:00+01:00"
+                                               :target copied :target-title "copied")))))
+      (let ((pr-review-show-notes-under-code t))
+        (with-current-buffer (pr-review-status-fixture-show worktree)
+          (let ((notes (pr-review-magit-test-note-sections)))
+            (expect (mapcar #'pr-review-magit-test-section-heading notes)
+                    :to-equal '("Pull request  Rename the title."
+                                "Description  Use the default."))
+            (expect (buffer-substring-no-properties (oref (car notes) content)
+                                                    (oref (car notes) end))
+                    :to-equal "    Rename the title.\n    It says too little.\n")
+            (expect (buffer-substring-no-properties (oref (cadr notes) content)
+                                                    (oref (cadr notes) end))
+                    :to-equal "    Use the default.\n    > Line one.\n    >\n    > Line four.\n"))
+          (expect (mapcar #'pr-review-magit-test-section-heading
+                          (oref (car (pr-review-magit-test-batches)) children))
+                  :to-equal '("1. Pull request  Sent title." "2. Description  Sent description."))
+          (expect pr-review-notes--overlays :to-be nil)
+          (expect (seq-some (lambda (overlay) (overlay-get overlay 'pr-review-note))
+                            (overlays-in (point-min) (point-max)))
+                  :not :to-be-truthy)))))
+
+  (it "visits the header for a General note and the quote for a Description note with RET"
+    (pr-review-fixture-with-environment
+      (pr-review-notes-write
+       (pr-review-git-dir worktree)
+       (list :next-id 4
+             :notes (list (list :id 1 :origin 'general :instruction "Title.")
+                          (list :id 2 :origin 'description
+                                :quote "two** is long enough to wrap"
+                                :instruction "Quote.")
+                          (list :id 3 :origin 'description :quote "Not in it."
+                                :instruction "Gone."))))
+      (let ((pr-review-description-fill-column 20))
+        (with-current-buffer (pr-review-status-fixture-show worktree)
+          (pr-review-status-fixture-goto (car (pr-review-magit-test-note-sections)))
+          (pr-review-status-fixture-press "RET")
+          (expect (point) :to-equal
+                  (marker-position
+                   (oref (pr-review-status-fixture-section 'pr-review-header) start)))
+          (pr-review-status-fixture-goto (cadr (pr-review-magit-test-note-sections)))
+          (pr-review-status-fixture-press "RET")
+          (let ((section (pr-review-status-fixture-section 'pr-review-description)))
+            (expect (oref section hidden) :not :to-be-truthy)
+            (expect (buffer-substring-no-properties (point) (line-end-position))
+                    :to-equal "two** is long"))
+          (pr-review-status-fixture-goto (caddr (pr-review-magit-test-note-sections)))
+          (pr-review-status-fixture-press "RET")
+          (expect (point) :to-equal
+                  (marker-position
+                   (oref (pr-review-status-fixture-section 'pr-review-description) start)))))))
+
+  (it "edits only the instruction of a Description note with e"
+    (pr-review-fixture-with-environment
+      (pr-review-notes-write
+       (pr-review-git-dir worktree)
+       (list :next-id 2 :notes (list (list :id 1 :origin 'description :quote "Line six."
+                                           :instruction "Old."))))
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (pr-review-status-fixture-goto (car (pr-review-magit-test-note-sections)))
+        (pr-review-status-fixture-press "e")
+        (expect (pr-review-magit-test-compose-header)
+                :to-equal "Note on Description\n  │ Line six.\n\nInstruction for the agent:\n")
+        (with-current-buffer pr-review-notes-compose-buffer-name
+          (delete-region pr-review-notes--compose-start (point-max)))
+        (pr-review-magit-test-compose "New.")
+        (expect (pr-review-magit-test-notes worktree)
+                :to-equal '((:id 1 :origin description :quote "Line six."
+                                 :instruction "New.")))))))
+
 (defun pr-review-magit-test-chunks (type file)
   "Return the difftastic chunk sections of FILE in the section of TYPE."
   (seq-filter (lambda (child) (eq (oref child type) 'magit-difftastic-hunk))
@@ -1069,15 +1357,17 @@ Return its chunk sections."
 
   (it "offers the note commands in its Notes group"
     (require 'pr-review)
-    (dolist (entry '(("n" . pr-review-note-new) ("e" . pr-review-note-edit)
-                     ("k" . pr-review-note-delete) ("v" . pr-review-note-visit)))
+    (dolist (entry '(("n" . pr-review-note-new) ("N" . pr-review-note-new-general)
+                     ("e" . pr-review-note-edit) ("k" . pr-review-note-delete)
+                     ("v" . pr-review-note-visit)))
       (expect (plist-get (cdr (transient-get-suffix 'pr-review-menu (car entry))) :command)
               :to-be (cdr entry))))
 
   (it "has the groups and keys of the spec, in its order"
     (require 'pr-review)
     (expect (pr-review-magit-test-menu-layout)
-            :to-equal '("Notes" "n" "e" "k" "v" "r" "Review" "g" "u" "i" "a" "s" "o" "f"))))
+            :to-equal '("Notes" "n" "N" "e" "k" "v" "r"
+                        "Review" "g" "u" "i" "a" "s" "o" "f"))))
 
 (defun pr-review-magit-test-menu-layout ()
   "Return the group names and keys of `pr-review-menu', in menu order."
