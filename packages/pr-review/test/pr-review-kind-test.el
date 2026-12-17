@@ -93,6 +93,30 @@ of `pr-review-open'."
       (expect (seq-find (lambda (text) (string-match-p "review opened in" text)) messages)
               :to-match "\\. Type C-c r t if this is a peer review\\'")))
 
+  (it "is agent with a hint when the current user is unknown"
+    (pr-review-fixture-with-environment
+      (dolist (user '(nil ""))
+        (pr-review-fixture-delete fixture)
+        (setq fixture (pr-review-fixture-create)
+              messages nil)
+        (expect (pr-review-kind-test--open fixture nil :user user) :to-be 'agent)
+        (expect (string-join messages "\n")
+                :to-match "\\. Type C-c r t if this is a peer review"))))
+
+  (it "is agent with a hint when the author is unknown"
+    (pr-review-fixture-with-environment
+      (dolist (author '(nil ""))
+        (pr-review-fixture-delete fixture)
+        (setq fixture (pr-review-fixture-create)
+              messages nil)
+        (let ((facts (plist-get (pr-review-fake-host-setup fixture) :facts)))
+          (expect (pr-review-kind-test--open fixture nil :user "{reviewer}"
+                                             :facts (plist-put (copy-sequence facts)
+                                                               :author-id author))
+                  :to-be 'agent))
+        (expect (string-join messages "\n")
+                :to-match "\\. Type C-c r t if this is a peer review"))))
+
   (it "is peer with C-u when the author is the current user"
     (pr-review-fixture-with-environment
       (expect (pr-review-kind-test--open fixture '(4) :user "{agent}") :to-be 'peer)))

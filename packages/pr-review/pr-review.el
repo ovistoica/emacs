@@ -268,13 +268,15 @@ prefix argument of `pr-review-open'."
   "Return the kind of a new review of the pull request with FACTS on HOST.
 It is `peer' when the :author-id of FACTS is not the current user of
 HOST (see `pr-review-host-current-user'), else `agent'.  When the
-current user cannot be read, return `unknown': the caller opens an agent
-review and says how to toggle it."
+current user cannot be read, or it or the author is nil or empty,
+return `unknown': the caller opens an agent review and says how to
+toggle it."
   (let ((user (condition-case nil
                   (pr-review-host-current-user host)
-                (pr-review-host-error nil))))
-    (cond ((not user) 'unknown)
-          ((equal user (plist-get facts :author-id)) 'agent)
+                (pr-review-host-error nil)))
+        (author (plist-get facts :author-id)))
+    (cond ((or (string-empty-p (or user "")) (string-empty-p (or author ""))) 'unknown)
+          ((equal user author) 'agent)
           (t 'peer))))
 
 (defun pr-review--open-new (host workspace repo id &optional flip)
