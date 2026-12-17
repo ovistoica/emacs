@@ -267,7 +267,8 @@ Rename a.
   (it "tells the agent what a note on the pull request asks, only when the batch has one"
     (let ((sentence (concat "A note headed \"Pull request\" or \"Description\" is about the "
                             "pull request itself, not a file: when it asks for a new title "
-                            "or description, reply with the new text.")))
+                            "or description, give the new text after your line for that "
+                            "note.")))
       (expect (replace-regexp-in-string
                "\n" " " (pr-review-notes-batch-text
                          pr-review-notes-batch-test-facts

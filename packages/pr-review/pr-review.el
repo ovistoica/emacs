@@ -509,8 +509,9 @@ is at point and the review has no unsent note."
 
 (defun pr-review--note-shown-text (note)
   "Return what the compose buffer of NOTE shows under its place, or nil.
-It is the code of a note on lines, or the quote of a Description note."
-  (or (plist-get note :code) (plist-get note :quote)))
+It is the code of a note on lines, or the quote of a Description note.
+NOTE may be a location of `pr-review-notes-location' with its :code."
+  (or (plist-get note :code) (pr-review-notes-quote note)))
 
 ;;;###autoload
 (defun pr-review-note-new (&optional general)
@@ -540,7 +541,7 @@ Type the instruction for the agent in the compose buffer that opens."
       (deactivate-mark))
     (pr-review-notes-compose
      (pr-review-notes-place location)
-     (or code (plist-get location :quote))
+     (pr-review--note-shown-text (append (list :code code) location))
      nil
      (lambda (instruction)
        (let ((note (pr-review-notes-add
@@ -596,7 +597,7 @@ again.  Cancelling leaves it sent."
       (message "Note %d deleted" (plist-get note :id)))))
 
 (defun pr-review-note-visit ()
-  "Visit the code of the review note at point, or of a chosen note.
+  "Visit the place of the review note at point, or of a chosen note.
 A note on the new side visits the file of the review worktree.  A note
 on the old side visits the file in `HEAD', the merge-base, read-only.
 A General note visits the header of the review status buffer, a
@@ -1063,7 +1064,7 @@ suffix to the Notes or the Review group."
     ("N" "New general note" pr-review-note-new-general)
     ("e" "Edit note" pr-review-note-edit)
     ("k" "Delete note" pr-review-note-delete)
-    ("v" "Visit note's code" pr-review-note-visit)]
+    ("v" "Visit note" pr-review-note-visit)]
    ["Review"
     ("g" "Refresh" pr-review-refresh)
     ("u" "Undo the last refresh" pr-review-undo-refresh)

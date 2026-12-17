@@ -270,30 +270,32 @@ text and ends at the end of the first match of the regexp TO after it."
              "^  > The" "lazy")
             :to-equal "> The quick brown fox jumps\n> over the lazy")))
 
-(describe "The window of the description around a line"
+(describe "The lines of the description around a line"
   :var (source)
   (before-each
     (setq source (mapconcat (lambda (n) (format "line %d" n)) (number-sequence 1 10) "\n")))
 
   (it "is the line and the lines above and below it in the middle of a description"
-    (expect (pr-review-magit--description-window source 5 2)
+    (expect (pr-review-magit--description-lines-around source 5 2)
             :to-equal "line 3\nline 4\nline 5\nline 6\nline 7"))
 
   (it "is clipped at the start"
-    (expect (pr-review-magit--description-window source 2 2)
+    (expect (pr-review-magit--description-lines-around source 2 2)
             :to-equal "line 1\nline 2\nline 3\nline 4"))
 
   (it "is clipped at the end"
-    (expect (pr-review-magit--description-window source 9 2)
+    (expect (pr-review-magit--description-lines-around source 9 2)
             :to-equal "line 7\nline 8\nline 9\nline 10"))
 
   (it "is the first lines for line 1, the line of the heading"
-    (expect (pr-review-magit--description-window source 1 2)
+    (expect (pr-review-magit--description-lines-around source 1 2)
             :to-equal "line 1\nline 2\nline 3"))
 
   (it "leaves out blank lines at its start and end"
-    (expect (pr-review-magit--description-window "One.\n\nTwo.\n\nThree.\n" 3 1)
-            :to-equal "Two.")))
+    (expect (pr-review-magit--description-lines-around "One.\n\nTwo.\n\nThree.\n" 3 1)
+            :to-equal "Two.")
+    (expect (pr-review-magit--description-lines-around "One.\n\nTwo." 2 0)
+            :to-equal "")))
 
 (describe "The line of the description at a position"
   (it "counts lines of the source, so a long wrapped paragraph is one line"

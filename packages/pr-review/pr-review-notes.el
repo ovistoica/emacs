@@ -199,6 +199,15 @@ note is on a file."
     ('description 'description)
     (_ 'file)))
 
+(defun pr-review-notes-on-file-p (note)
+  "Return non-nil when NOTE is on a file: not a General or Description note."
+  (eq (pr-review-notes-kind note) 'file))
+
+(defun pr-review-notes-quote (note)
+  "Return the quote of NOTE when it is a Description note, else nil."
+  (and (eq (pr-review-notes-kind note) 'description)
+       (plist-get note :quote)))
+
 (cl-defmethod pr-review-notes-location ((_origin (eql file)) data)
   "Return the place of a note on the whole file of DATA.
 A deleted file gives the old side."
@@ -644,10 +653,10 @@ It is a `format-spec' template: %b is the source branch, %n names the
 commit that line numbers belong to, and %c is that commit's short hash,
 or <commit> when the notes were written on different commits.")
 
-(defconst pr-review-notes-batch-pull-request-instruction
+(defconst pr-review-notes-batch-without-file-instruction
   (concat "A note headed \"Pull request\" or \"Description\" is about the pull request "
-          "itself, not a file: when it asks for a new title or description, reply with "
-          "the new text.")
+          "itself, not a file: when it asks for a new title or description, give the new "
+          "text after your line for that note.")
   "The sentence of the standing instruction for notes without a file.
 It follows `pr-review-notes-batch-instruction' only when the batch
 holds a General note or a Description note.")
@@ -716,15 +725,15 @@ count."
     (seq-some (lambda (note)
                 (let ((own (plist-get note :commit)))
                   (and own
-                       (eq (pr-review-notes-kind note) 'file)
+                       (pr-review-notes-on-file-p note)
                        (not (equal own commit)))))
               notes)))
 
-(defun pr-review-notes--batch-header (facts mixed pull-request)
+(defun pr-review-notes--batch-header (facts mixed without-file)
   "Return the header of a batch for the review FACTS.
 MIXED is non-nil when the notes were written on different commits.
-PULL-REQUEST is non-nil when a note has no file: the standing
-instruction then ends with `pr-review-notes-batch-pull-request-instruction'."
+WITHOUT-FILE is non-nil when a note has no file: the standing
+instruction then ends with `pr-review-notes-batch-without-file-instruction'."
   (concat
    (format "## Review of PR #%s: %s\n\n%s\nBranch: `%s`\nReviewed commit: `%s`%s\n"
            (plist-get facts :id) (plist-get facts :title) (plist-get facts :link)
@@ -746,8 +755,8 @@ instruction then ends with `pr-review-notes-batch-pull-request-instruction'."
                     (?c . ,(if mixed
                                "<commit>"
                              (pr-review-notes--short-hash (plist-get facts :commit))))))
-     (when pull-request
-       (concat " " pr-review-notes-batch-pull-request-instruction)))
+     (when without-file
+       (concat " " pr-review-notes-batch-without-file-instruction)))
     pr-review-notes-batch-fill-column)
    "\n"))
 
@@ -765,7 +774,7 @@ instruction then ends with `pr-review-notes-batch-pull-request-instruction'."
 FACTS are the review facts.  With MIXED, a note on a file written on
 another commit than the reviewed one names its commit.  A note without
 a file is headed by its place alone (see `pr-review-notes-place')."
-  (if (not (eq (pr-review-notes-kind note) 'file))
+  (if (not (pr-review-notes-on-file-p note))
       (format "### %d. %s" number (pr-review-notes-place note))
     (let ((lines (plist-get note :lines))
           (commit (or (plist-get note :commit) (plist-get facts :commit))))
@@ -813,8 +822,7 @@ fenced with the language of the file."
 (defun pr-review-notes--quote-block (note)
   "Return the quote of the Description NOTE as a Markdown block quote, or nil.
 Each line gets `> ', a blank line `>' alone."
-  (when-let* ((quote (plist-get note :quote))
-              ((eq (pr-review-notes-kind note) 'description)))
+  (when-let* ((quote (pr-review-notes-quote note)))
     (concat (pr-review-notes-quote-lines quote "> ") "\n")))
 
 (defun pr-review-notes-batch-text (facts notes)
@@ -828,11 +836,10 @@ note on a file names its commit.  A Description note quotes its
 passage before its instruction.  Paths are repository-relative; no
 worktree path appears.  This function is pure."
   (let ((mixed (pr-review-notes--mixed-commits-p facts notes))
-        (pull-request (seq-some (lambda (note) (not (eq (pr-review-notes-kind note) 'file)))
-                                notes))
+        (without-file (seq-remove #'pr-review-notes-on-file-p notes))
         (number 0))
     (concat
-     (pr-review-notes--batch-header facts mixed pull-request)
+     (pr-review-notes--batch-header facts mixed without-file)
      (mapconcat
       (lambda (note)
         (concat "\n" (pr-review-notes--batch-heading (cl-incf number) note facts mixed) "\n\n"

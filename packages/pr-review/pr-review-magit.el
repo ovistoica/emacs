@@ -289,7 +289,8 @@ markers, and nothing after it but spaces."
                   line))
 
 (defun pr-review-magit--without-source (string)
-  "Return STRING, a new string, without `pr-review-magit--source-properties'."
+  "Remove `pr-review-magit--source-properties' from STRING, in place.
+Return STRING."
   (remove-text-properties 0 (length string) pr-review-magit--source-properties string)
   string)
 
@@ -611,10 +612,11 @@ Return nil when there is none."
             (setq found pos)))))
     (and found (get-text-property found 'pr-review-line))))
 
-(defun pr-review-magit--description-window (source line count)
+(defun pr-review-magit--description-lines-around (source line count)
   "Return LINE of SOURCE with COUNT lines above and below it.
-Lines are 1-based lines of SOURCE; the window is clipped at its start
-and end.  Blank lines at the start and end of the window go."
+Lines are 1-based lines of SOURCE; the lines are clipped at its start
+and end.  Blank lines at the start and end of the result go, so it is
+empty when every line is blank."
   (let* ((lines (split-string source "\n"))
          (first (max 1 (- line count)))
          (last (min (length lines) (+ line count))))
@@ -1045,11 +1047,15 @@ and a region in it, give `description': see
         (pr-review-magit--difftastic-note-source section)
         (pr-review-magit--stock-note-source section))))
 
+(defun pr-review-magit--top-section (type)
+  "Return the top-level section of TYPE in this status buffer, or nil."
+  (and magit-root-section
+       (seq-find (lambda (section) (eq (oref section type) type))
+                 (oref magit-root-section children))))
+
 (defun pr-review-magit--description-section ()
   "Return the Description section of this status buffer, or nil."
-  (and magit-root-section
-       (seq-find (lambda (section) (eq (oref section type) 'pr-review-description))
-                 (oref magit-root-section children))))
+  (pr-review-magit--top-section 'pr-review-description))
 
 (defun pr-review-magit--description-note-source ()
   "Return (description . DATA) for a note on the description, or nil.
@@ -1060,29 +1066,33 @@ a region that reaches outside the section, or that selects no source
 text, signals a `user-error'.  Without a region, with point in the
 section, it is the source line at point and
 `pr-review-description-quote-lines' lines above and below it; point on
-the heading counts as line 1.  Return nil when neither applies."
+the heading counts as line 1.  When those lines are all blank, signal
+a `user-error'.  Return nil when neither applies."
   (when-let* ((section (pr-review-magit--description-section))
               (source pr-review-magit--description-text))
     (let ((start (oref section start))
           (end (oref section end)))
       (if (use-region-p)
-          (let ((beg (region-beginning))
-                (fin (region-end)))
-            (when (and (< beg end) (> fin start))
-              (let ((quote (and (<= start beg) (<= fin end)
-                                (pr-review-magit--description-region-quote beg fin source))))
+          (let ((region-start (region-beginning))
+                (region-end (region-end)))
+            (when (and (< region-start end) (> region-end start))
+              (let ((quote (and (<= start region-start) (<= region-end end)
+                                (pr-review-magit--description-region-quote
+                                 region-start region-end source))))
                 (unless quote
                   (user-error "Select text inside the description"))
                 (list 'description :quote quote))))
         (when (and (<= start (point)) (< (point) end))
-          (list 'description
-                :quote (pr-review-magit--description-window
+          (let ((quote (pr-review-magit--description-lines-around
                         source
                         (or (and (>= (point) (oref section content))
                                  (pr-review-magit--description-line
                                   (point) (oref section content)))
                             1)
-                        pr-review-description-quote-lines)))))))
+                        pr-review-description-quote-lines)))
+            (when (string-empty-p quote)
+              (user-error "No text of the description here; put point on a line or select text"))
+            (list 'description :quote quote)))))))
 
 (defun pr-review-magit--stock-note-source (section)
   "Return (ORIGIN . DATA) for a note on the stock diff SECTION.
@@ -1163,8 +1173,7 @@ Description note `    > '."
                                    "\n")
                         'font-lock-face 'shadow)
             "\n"))
-  (when-let* ((quote (plist-get note :quote))
-              ((eq (pr-review-notes-kind note) 'description)))
+  (when-let* ((quote (pr-review-notes-quote note)))
     (insert (propertize (pr-review-notes-quote-lines quote "    > ")
                         'font-lock-face 'shadow)
             "\n")))
@@ -1217,10 +1226,7 @@ An existing status buffer is shown as it is, not redrawn."
   "Show the status buffer of the review WORKTREE with point on its header.
 This is where a General note points."
   (pr-review-magit--show-status worktree)
-  (goto-char (if-let* ((header (and magit-root-section
-                                    (seq-find (lambda (section)
-                                                (eq (oref section type) 'pr-review-header))
-                                              (oref magit-root-section children)))))
+  (goto-char (if-let* ((header (pr-review-magit--top-section 'pr-review-header)))
                  (oref header start)
                (point-min))))
 
