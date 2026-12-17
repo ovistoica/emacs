@@ -436,11 +436,11 @@ See `pr-review-git-restore-note-places-function'."
       (setq result (plist-put result (pop pairs) (pop pairs))))
     result))
 
-(defun pr-review-git--plist-remove (plist key)
-  "Return a copy of PLIST without KEY."
+(defun pr-review-git-plist-remove (plist &rest keys)
+  "Return a copy of PLIST without KEYS.  PLIST does not change."
   (let (result)
     (while plist
-      (unless (eq (car plist) key)
+      (unless (memq (car plist) keys)
         (setq result (cons (cadr plist) (cons (car plist) result))))
       (setq plist (cddr plist)))
     (nreverse result)))
@@ -783,7 +783,7 @@ Return (:report TEXT :changed PATHS :removed PATHS :mismatch PATHS)."
     (pr-review-git-write-state
      state-file
      (apply #'pr-review-git--plist-put
-            (pr-review-git--plist-remove state :refresh-in-progress)
+            (pr-review-git-plist-remove state :refresh-in-progress)
             :previous-destination (list :branch (plist-get marker :destination1)
                                         :commit (plist-get marker :dest1))
             :destination (plist-get marker :destination2)
@@ -884,11 +884,8 @@ undo.  Return (:changed PATHS :removed PATHS), see
       (pr-review-git-write-state
        state-file
        (apply #'pr-review-git--plist-put
-              (pr-review-git--plist-remove
-               (pr-review-git--plist-remove
-                (pr-review-git--plist-remove state :refresh-in-progress)
-                :previous-destination)
-               :previous-note-places)
+              (pr-review-git-plist-remove state :refresh-in-progress :previous-destination
+                                          :previous-note-places)
               (when-let* ((branch (plist-get previous :branch)))
                 (list :destination branch))))
       moved)))
@@ -950,7 +947,7 @@ no history with the pull request, a `user-error'.  Return (:report TEXT
             (pr-review-git-write-state
              state-file
              (apply #'pr-review-git--plist-put
-                    (pr-review-git--plist-remove state :refresh-in-progress)
+                    (pr-review-git-plist-remove state :refresh-in-progress)
                     :destination destination
                     :last-refresh (pr-review-git--last-refresh report)
                     (pr-review-git--facts facts)))

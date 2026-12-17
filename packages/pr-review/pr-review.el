@@ -533,8 +533,7 @@ Type the instruction for the agent in the compose buffer that opens."
      (lambda (instruction)
        (let ((note (pr-review-notes-add
                     git-dir
-                    (append (cl-loop for (key value) on location by #'cddr
-                                     unless (eq key :diff) append (list key value))
+                    (append (pr-review-git-plist-remove location :diff)
                             (list :code code
                                   :diff (plist-get location :diff)
                                   :instruction instruction

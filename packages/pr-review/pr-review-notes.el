@@ -773,6 +773,12 @@ instruction then ends with `pr-review-notes-batch-without-file-instruction'."
          (format "(whole file, renamed from %s)" (plist-get note :old-file)))
         (t "(whole file)")))
 
+(defun pr-review-notes--lines-label (lines)
+  "Return the label of LINES, (FIRST . LAST): `L42', or `L42-47'."
+  (if (= (car lines) (cdr lines))
+      (format "L%d" (car lines))
+    (format "L%d-%d" (car lines) (cdr lines))))
+
 (defun pr-review-notes--batch-heading (number note facts)
   "Return the batch heading of NOTE, numbered NUMBER.
 FACTS are the review facts.  An Outdated note names its commit after
@@ -786,10 +792,7 @@ without a file is headed by its place alone (see
       (string-join
        (delq nil
              (list (format "### %d. `%s`" number (plist-get note :file))
-                   (when lines
-                     (if (= (car lines) (cdr lines))
-                         (format "L%d" (car lines))
-                       (format "L%d-%d" (car lines) (cdr lines))))
+                   (when lines (pr-review-notes--lines-label lines))
                    (pr-review-notes--heading-suffix note)
                    (when (plist-get note :outdated)
                      (format "@ `%s`" (pr-review-notes--short-hash commit)))))
@@ -874,10 +877,7 @@ its file, when it has code."
         (code (plist-get note :code)))
     (concat
      (format "On `%s`" file)
-     (when lines
-       (if (= (car lines) (cdr lines))
-           (format " L%d" (car lines))
-         (format " L%d-%d" (car lines) (cdr lines))))
+     (when lines (concat " " (pr-review-notes--lines-label lines)))
      (when-let* ((hash (pr-review-notes--short-hash (plist-get note :commit))))
        (format " at `%s`" hash))
      " (the code has changed since):\n"
@@ -1013,12 +1013,7 @@ their :number).  Return nil when no note was sent."
 
 (defun pr-review-notes-reopened (note)
   "Return a copy of NOTE without its :sent mark.  Its :commit stays."
-  (let (copy)
-    (while note
-      (unless (eq (car note) :sent)
-        (setq copy (cons (cadr note) (cons (car note) copy))))
-      (setq note (cddr note)))
-    (nreverse copy)))
+  (pr-review-git-plist-remove note :sent))
 
 (defun pr-review-notes-reopen (git-dir id)
   "Reopen the sent note with ID among the notes of GIT-DIR.
@@ -1160,8 +1155,7 @@ fails, NOTE is returned as it is."
 LOCATION is a place of `pr-review-notes-location'.  Its keys replace
 those of NOTE, :code becomes CODE and :commit COMMIT, the reviewed
 commit, and :outdated goes.  This function is pure."
-  (let ((result (cl-loop for (key value) on note by #'cddr
-                         unless (eq key :outdated) append (list key value))))
+  (let ((result (pr-review-git-plist-remove note :outdated)))
     (cl-loop for (key value) on location by #'cddr
              do (setq result (plist-put result key value)))
     (plist-put (plist-put result :code code) :commit commit)))
@@ -1269,8 +1263,7 @@ stays as it is.  A nil field is removed from the note."
                           (setq result (if (plist-get place key)
                                            (plist-put (copy-sequence result) key
                                                       (plist-get place key))
-                                         (cl-loop for (k v) on result by #'cddr
-                                                  unless (eq k key) append (list k v)))))
+                                         (pr-review-git-plist-remove result key))))
                         result)
                     note))
                 (plist-get notes :notes)))))))
