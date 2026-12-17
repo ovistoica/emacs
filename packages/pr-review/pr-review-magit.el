@@ -337,25 +337,23 @@ a split never leaves an empty part."
                           return (point)
                           do (forward-char)))))))
 
-(defun pr-review-magit-wrap-region (width &optional start end)
-  "Wrap the Markdown lines from START to END of the current buffer at WIDTH.
-START and END default to the whole buffer.  Each line longer than
-WIDTH columns is split at the last space before WIDTH; a word longer
-than WIDTH is split at the first space after it, or left whole.  Lines
-are only split, never joined.  A continuation line keeps the indent of
-its list item and the `> ' of a block quote.  Lines of a fenced code
-block and table rows (lines that start with `|') are left alone.
+(defun pr-review-magit--wrap-region (width)
+  "Wrap the Markdown lines of the current buffer at WIDTH columns.
+Each line longer than WIDTH display columns is split at the last space
+before WIDTH; a word longer than WIDTH is split at the first space
+after it, or left whole.  Lines are only split, never joined.  A
+continuation line keeps the indent of its list item and the `> ' of a
+block quote.  Lines of a fenced code block and table rows (lines that
+start with `|', also in a block quote) are left alone.
 
 Only newlines, spaces and the indent and quote markers of a
 continuation are inserted.  The markers are copies of those of the
 first line, with their text properties; the rest has none.  So the
 buffer may be fontified before."
   (save-excursion
-    (let ((end (copy-marker (or end (point-max))))
-          fence)
-      (goto-char (or start (point-min)))
-      (forward-line 0)
-      (while (< (point) end)
+    (let (fence)
+      (goto-char (point-min))
+      (while (not (eobp))
         (let ((line (buffer-substring-no-properties (point) (line-end-position))))
           (cond
            (fence
@@ -365,18 +363,17 @@ buffer may be fontified before."
             (setq fence (match-string 1 line)))
            ((string-match-p pr-review-magit--table-row-regexp line))
            (t (pr-review-magit--split-line width))))
-        (forward-line 1))
-      (set-marker end nil))))
+        (forward-line 1)))))
 
-(defun pr-review-magit-wrap-markdown (text width)
+(defun pr-review-magit--wrap-markdown (text width)
   "Return the Markdown TEXT with its lines wrapped at WIDTH columns.
-See `pr-review-magit-wrap-region'."
+See `pr-review-magit--wrap-region'."
   (with-temp-buffer
     (insert text)
-    (pr-review-magit-wrap-region width)
+    (pr-review-magit--wrap-region width)
     (buffer-string)))
 
-(defun pr-review-magit-description-width ()
+(defun pr-review-magit--description-width ()
   "Return the wrap width of the description in the current status buffer.
 It is `pr-review-description-fill-column' when set, else the body width
 of the window that shows the buffer, minus the indent of the
@@ -389,9 +386,9 @@ description, else 80."
 
 (defun pr-review-magit--indent (text indent)
   "Return TEXT with each line that is not empty prefixed with INDENT.
-Line ends `\\r\\n' become `\\n', and blank lines at the end go."
+Blank lines at the end go."
   (mapconcat (lambda (line) (if (string-empty-p line) line (concat indent line)))
-             (split-string (string-trim-right text) "\r?\n")
+             (split-string (string-trim-right text) "\n")
              "\n"))
 
 (defun pr-review-magit--markdown-available-p ()
@@ -468,30 +465,34 @@ the markup shown.  Each `face' of that buffer becomes a
   (let ((fontified (with-temp-buffer
                      (insert text)
                      (delay-mode-hooks (gfm-mode))
+                     ;; Native fontification starts the major mode of each
+                     ;; code block's language, with its hooks (for example
+                     ;; `clojure-mode-hook'), in a hidden buffer, on each
+                     ;; redraw.  ECA's chat does the same; accepted.
                      (setq-local markdown-fontify-code-blocks-natively t)
                      (setq-local markdown-hide-markup nil)
                      (font-lock-ensure)
                      (buffer-string)))
-        (text (substring-no-properties text))
+        (result (substring-no-properties text))
         (pos 0))
     (while (< pos (length fontified))
       (let ((next (next-single-property-change pos 'face fontified (length fontified)))
             (face (get-text-property pos 'face fontified)))
         (when face
           (put-text-property pos next 'font-lock-face
-                             (pr-review-magit--face-without-height face) text))
+                             (pr-review-magit--face-without-height face) result))
         (setq pos next)))
-    text))
+    result))
 
-(defun pr-review-magit-render-description (text width)
+(defun pr-review-magit--render-description (text width)
   "Return the description TEXT as it shows in the review status buffer.
-Line ends `\\r\\n' become `\\n'.  With `markdown-mode', TEXT is
+Line ends `\\r\\n' become `\\n', here only.  With `markdown-mode', TEXT is
 highlighted as Markdown first, in `font-lock-face' properties; without
 it, TEXT stays plain.  Then its lines are wrapped at WIDTH columns
-\(see `pr-review-magit-wrap-markdown') and indented."
+\(see `pr-review-magit--wrap-markdown') and indented."
   (let ((text (string-replace "\r\n" "\n" (substring-no-properties text))))
     (pr-review-magit--indent
-     (pr-review-magit-wrap-markdown
+     (pr-review-magit--wrap-markdown
       (if (pr-review-magit--markdown-available-p)
           (pr-review-magit--fontify-markdown text)
         text)
@@ -501,15 +502,15 @@ it, TEXT stays plain.  Then its lines are wrapped at WIDTH columns
 (defun pr-review-magit-insert-description ()
   "Insert the description of the pull request, indented.
 It is highlighted as Markdown and wrapped at
-`pr-review-magit-description-width', by
-`pr-review-magit-render-description'.  It starts collapsed.  Nothing is
+`pr-review-magit--description-width', by
+`pr-review-magit--render-description'.  It starts collapsed.  Nothing is
 inserted when the description is empty."
   (when-let* ((text (plist-get (pr-review-magit--state) :description))
               ((not (string-blank-p text))))
-    (let ((width (pr-review-magit-description-width)))
+    (let ((width (pr-review-magit--description-width)))
       (magit-insert-section (pr-review-description nil t)
         (magit-insert-heading "Description")
-        (insert (pr-review-magit-render-description text width) "\n\n")))))
+        (insert (pr-review-magit--render-description text width) "\n\n")))))
 
 (defun pr-review-magit--commits (range)
   "Return the commits of RANGE, oldest first, as (HASH SHORT SUBJECT BODY)."
@@ -534,7 +535,8 @@ message.  `RET' on a commit shows it."
         (magit-insert-section (commit hash)
           (magit-insert-heading (propertize short 'font-lock-face 'magit-hash) " " subject)
           (unless (string-blank-p (or body ""))
-            (insert (propertize (pr-review-magit--indent body "    ")
+            (insert (propertize (pr-review-magit--indent
+                                 (string-replace "\r\n" "\n" body) "    ")
                                 'font-lock-face 'magit-diff-context)
                     "\n"))))
       (insert "\n"))))
