@@ -67,12 +67,12 @@
 
 (describe "Wrapping the description"
   (it "splits a long paragraph at the last space before the width"
-    (expect (pr-review-magit-wrap-markdown
+    (expect (pr-review-magit--wrap-markdown
              "The quick brown fox jumps over the lazy dog and runs away." 20)
             :to-equal "The quick brown fox\njumps over the lazy\ndog and runs away."))
 
   (it "continues a long list item under its text"
-    (expect (pr-review-magit-wrap-markdown
+    (expect (pr-review-magit--wrap-markdown
              (concat "- The quick brown fox jumps over the lazy dog.\n"
                      "  1. One two three four five six seven.")
              20)
@@ -80,44 +80,84 @@
                               "  1. One two three\n     four five six\n     seven.")))
 
   (it "continues a block quote with its marker"
-    (expect (pr-review-magit-wrap-markdown "> The quick brown fox jumps over the lazy dog." 20)
+    (expect (pr-review-magit--wrap-markdown "> The quick brown fox jumps over the lazy dog." 20)
             :to-equal "> The quick brown\n> fox jumps over the\n> lazy dog."))
 
   (it "leaves fenced code blocks and table rows alone"
     (let ((text (concat "```clojure\n(defn the-quick-brown-fox [jumps over the lazy dog])\n```\n"
                         "  ~~~\n  ``` the quick brown fox jumps over the lazy dog\n  ~~~\n"
                         "| the quick brown fox | jumps over the lazy dog |")))
-      (expect (pr-review-magit-wrap-markdown text 20) :to-equal text))
-    (expect (pr-review-magit-wrap-markdown
+      (expect (pr-review-magit--wrap-markdown text 20) :to-equal text))
+    (expect (pr-review-magit--wrap-markdown
              "```\ncode code code code code\n```\nThe quick brown fox jumps" 20)
             :to-equal "```\ncode code code code code\n```\nThe quick brown fox\njumps"))
 
+  (it "closes a fence only with a fence of the same character, as long, with no info string"
+    (let ((text (concat "```\n```python\ncode code code code code\n``\n~~~~\n"
+                        "code code code code code\n````  \nThe quick brown fox jumps")))
+      (expect (pr-review-magit--wrap-markdown text 20)
+              :to-equal (concat "```\n```python\ncode code code code code\n``\n~~~~\n"
+                                "code code code code code\n````  \nThe quick brown fox\njumps")))
+    (expect (pr-review-magit--wrap-markdown
+             "````\n```\ncode code code code code\n````\ncode code code code code" 20)
+            :to-equal "````\n```\ncode code code code code\n````\ncode code code code\ncode"))
+
+  (it "opens a fence only with at most 3 spaces of indent after the quote markers"
+    (expect (pr-review-magit--wrap-markdown
+             "    ```\nThe quick brown fox jumps\n> ```\n> code code code code code" 20)
+            :to-equal (concat "    ```\nThe quick brown fox\njumps\n"
+                              "> ```\n> code code code code code")))
+
+  (it "counts display columns, not characters"
+    (expect (pr-review-magit--wrap-markdown "日本語 日本語 日本語 日本語" 20)
+            :to-equal "日本語 日本語 日本語\n日本語")
+    (let ((tab-width 8))
+      (expect (pr-review-magit--wrap-markdown "Tab:\tThe quick brown fox" 20)
+              :to-equal "Tab:\tThe quick\nbrown fox")))
+
+  (it "continues a list item indented with a tab under its text"
+    (let ((tab-width 8))
+      (expect (pr-review-magit--wrap-markdown "\t-\tThe quick brown fox jumps" 32)
+              :to-equal "\t-\tThe quick brown\n\t \tfox jumps")))
+
+  (it "leaves a table row in a block quote alone"
+    (let ((text "> | the quick brown fox | jumps over the lazy dog |"))
+      (expect (pr-review-magit--wrap-markdown text 20) :to-equal text)))
+
   (it "splits a word longer than the width at the first space after it"
-    (expect (pr-review-magit-wrap-markdown
+    (expect (pr-review-magit--wrap-markdown
              "See https://example.com/a/very/long/link/to/somewhere for it" 20)
             :to-equal "See\nhttps://example.com/a/very/long/link/to/somewhere\nfor it")
-    (expect (pr-review-magit-wrap-markdown "https://example.com/a/very/long/link" 20)
+    (expect (pr-review-magit--wrap-markdown "https://example.com/a/very/long/link" 20)
             :to-equal "https://example.com/a/very/long/link"))
 
   (it "changes no short line and joins no lines"
-    (expect (pr-review-magit-wrap-markdown "Short.\nAlso short.\n\n- item" 20)
+    (expect (pr-review-magit--wrap-markdown "Short.\nAlso short.\n\n- item" 20)
             :to-equal "Short.\nAlso short.\n\n- item"))
 
   (it "makes no empty line from trailing spaces"
-    (expect (pr-review-magit-wrap-markdown "Short words here.        " 20)
+    (expect (pr-review-magit--wrap-markdown "Short words here.        " 20)
             :to-equal "Short words here.        "))
 
   (it "wraps the current buffer, inserting only plain newlines and spaces"
     (with-temp-buffer
       (insert (propertize "- The quick brown fox jumps" 'face 'bold))
-      (pr-review-magit-wrap-region 20)
+      (pr-review-magit--wrap-region 20)
       (expect (buffer-string) :to-equal "- The quick brown\n  fox jumps")
       (expect (get-text-property 1 'face) :to-be 'bold)
-      (expect (text-properties-at 18) :to-be nil))))
+      (expect (text-properties-at 18) :to-be nil)))
+
+  (it "gives the quote marker of a continuation the face of the first one"
+    (with-temp-buffer
+      (insert (propertize ">" 'font-lock-face 'shadow) " The quick brown fox jumps")
+      (pr-review-magit--wrap-region 20)
+      (expect (buffer-string) :to-equal "> The quick brown\n> fox jumps")
+      (expect (get-text-property 19 'font-lock-face) :to-be 'shadow)
+      (expect (get-text-property 20 'font-lock-face) :to-be nil))))
 
 (describe "Rendering the description"
   (it "highlights a heading and a bold word with font-lock-face"
-    (let ((text (pr-review-magit-render-description "## Heading\n\nSome **bold** word." 40)))
+    (let ((text (pr-review-magit--render-description "## Heading\n\nSome **bold** word." 40)))
       (expect (substring-no-properties text)
               :to-equal "  ## Heading\n\n  Some **bold** word.")
       (expect (get-text-property (string-search "Heading" text) 'font-lock-face text)
@@ -126,7 +166,7 @@
               :to-be-truthy)))
 
   (it "keeps no property of markdown-mode but font-lock-face"
-    (let* ((text (pr-review-magit-render-description
+    (let* ((text (pr-review-magit--render-description
                   "## Heading\n\nSome **bold**, `code` and [a link](https://example.com)." 80))
            (properties (cl-loop for pos from 0 below (length text)
                                 append (cl-loop for (property _) on (text-properties-at pos text)
@@ -138,7 +178,7 @@
     (unwind-protect
         (progn
           (markdown-update-header-faces t)
-          (let* ((text (pr-review-magit-render-description "# Big\n\n## Smaller\n\nText." 80))
+          (let* ((text (pr-review-magit--render-description "# Big\n\n## Smaller\n\nText." 80))
                  (faces (flatten-tree
                          (cl-loop for pos from 0 below (length text)
                                   collect (get-text-property pos 'font-lock-face text)))))
@@ -151,10 +191,36 @@
                     :to-be-truthy)))
       (markdown-update-header-faces markdown-header-scaling)))
 
+  (it "lets no height through the inheritance of an anonymous face"
+    (require 'markdown-mode)
+    (unwind-protect
+        (progn
+          (markdown-update-header-faces t)
+          (let ((face (pr-review-magit--face-without-height
+                       '(:inherit (markdown-header-face-1 bold) :slant italic))))
+            (expect (plist-get face :height) :to-be nil)
+            (expect (plist-get face :slant) :to-be 'italic)
+            (expect (plist-get face :weight) :to-be 'bold)
+            (dolist (parent (ensure-list (plist-get face :inherit)))
+              (expect (face-attribute parent :height nil t) :to-equal 'unspecified)))
+          (expect (pr-review-magit--face-without-height '(:inherit bold :height 2.0))
+                  :to-equal '(:inherit bold)))
+      (markdown-update-header-faces markdown-header-scaling)))
+
+  (it "keeps an old-style face, alone or in a list"
+    (expect (pr-review-magit--face-without-height '(foreground-color . "red"))
+            :to-equal '(foreground-color . "red"))
+    (expect (pr-review-magit--face-without-height '(bold (background-color . "blue")))
+            :to-equal '(bold (background-color . "blue"))))
+
+  (it "does not fail on a face it cannot read"
+    (expect (pr-review-magit--face-without-height '(bold . italic)) :not :to-throw)
+    (expect (pr-review-magit--face-without-height '(:foreground . "red")) :not :to-throw))
+
   (it "does not wrap a fenced code block"
     (let ((code "(defn the-quick-brown-fox [jumps over the lazy dog] (str jumps over))"))
       (expect (substring-no-properties
-               (pr-review-magit-render-description
+               (pr-review-magit--render-description
                 (concat "```clojure\n" code "\n```\nThe quick brown fox jumps") 20))
               :to-equal (concat "  ```clojure\n  " code "\n  ```\n"
                                 "  The quick brown fox\n  jumps"))))
@@ -164,7 +230,7 @@
       (spy-on 'featurep :and-call-fake
               (lambda (feature &rest rest)
                 (and (not (eq feature 'markdown-mode)) (apply featurep feature rest)))))
-    (let ((text (pr-review-magit-render-description
+    (let ((text (pr-review-magit--render-description
                  "## Heading\r\n\r\nThe **quick** brown fox jumps" 20)))
       (expect text :to-equal "  ## Heading\n\n  The **quick** brown\n  fox jumps")
       (expect (next-property-change 0 text) :to-be nil))))
@@ -172,19 +238,19 @@
 (describe "The wrap width of the description"
   (it "is the option when it is set"
     (let ((pr-review-description-fill-column 60))
-      (expect (pr-review-magit-description-width) :to-equal 60)))
+      (expect (pr-review-magit--description-width) :to-equal 60)))
 
   (it "is 80 when no window shows the buffer"
     (let ((pr-review-description-fill-column nil))
       (with-temp-buffer
-        (expect (pr-review-magit-description-width) :to-equal 80))))
+        (expect (pr-review-magit--description-width) :to-equal 80))))
 
   (it "is the body width of the window minus the indent"
     (let ((pr-review-description-fill-column nil))
       (with-temp-buffer
         (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'a-window))
                   ((symbol-function 'window-body-width) (lambda (&rest _) 100)))
-          (expect (pr-review-magit-description-width) :to-equal 98))))))
+          (expect (pr-review-magit--description-width) :to-equal 98))))))
 
 (describe "The review status buffer"
   :var (fixture worktree)
