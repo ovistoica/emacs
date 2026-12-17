@@ -115,6 +115,60 @@
       (expect (get-text-property 1 'face) :to-be 'bold)
       (expect (text-properties-at 18) :to-be nil))))
 
+(describe "Rendering the description"
+  (it "highlights a heading and a bold word with font-lock-face"
+    (let ((text (pr-review-magit-render-description "## Heading\n\nSome **bold** word." 40)))
+      (expect (substring-no-properties text)
+              :to-equal "  ## Heading\n\n  Some **bold** word.")
+      (expect (get-text-property (string-search "Heading" text) 'font-lock-face text)
+              :to-be-truthy)
+      (expect (get-text-property (string-search "bold" text) 'font-lock-face text)
+              :to-be-truthy)))
+
+  (it "keeps no property of markdown-mode but font-lock-face"
+    (let* ((text (pr-review-magit-render-description
+                  "## Heading\n\nSome **bold**, `code` and [a link](https://example.com)." 80))
+           (properties (cl-loop for pos from 0 below (length text)
+                                append (cl-loop for (property _) on (text-properties-at pos text)
+                                                by #'cddr collect property))))
+      (expect (delete-dups properties) :to-equal '(font-lock-face))))
+
+  (it "gives no face a height, even with scaled headings"
+    (require 'markdown-mode)
+    (unwind-protect
+        (progn
+          (markdown-update-header-faces t)
+          (let* ((text (pr-review-magit-render-description "# Big\n\n## Smaller\n\nText." 80))
+                 (faces (flatten-tree
+                         (cl-loop for pos from 0 below (length text)
+                                  collect (get-text-property pos 'font-lock-face text)))))
+            (expect (memq 'markdown-header-face-1 faces) :not :to-be-truthy)
+            (expect (memq :height faces) :not :to-be-truthy)
+            (dolist (face faces)
+              (when (and (symbolp face) (facep face))
+                (expect (face-attribute face :height nil t) :to-equal 'unspecified)))
+            (expect (get-text-property (string-search "Big" text) 'font-lock-face text)
+                    :to-be-truthy)))
+      (markdown-update-header-faces markdown-header-scaling)))
+
+  (it "does not wrap a fenced code block"
+    (let ((code "(defn the-quick-brown-fox [jumps over the lazy dog] (str jumps over))"))
+      (expect (substring-no-properties
+               (pr-review-magit-render-description
+                (concat "```clojure\n" code "\n```\nThe quick brown fox jumps") 20))
+              :to-equal (concat "  ```clojure\n  " code "\n  ```\n"
+                                "  The quick brown fox\n  jumps"))))
+
+  (it "is plain wrapped text without markdown-mode"
+    (let ((featurep (symbol-function 'featurep)))
+      (spy-on 'featurep :and-call-fake
+              (lambda (feature &rest rest)
+                (and (not (eq feature 'markdown-mode)) (apply featurep feature rest)))))
+    (let ((text (pr-review-magit-render-description
+                 "## Heading\r\n\r\nThe **quick** brown fox jumps" 20)))
+      (expect text :to-equal "  ## Heading\n\n  The **quick** brown\n  fox jumps")
+      (expect (next-property-change 0 text) :to-be nil))))
+
 (describe "The wrap width of the description"
   (it "is the option when it is set"
     (let ((pr-review-description-fill-column 60))
@@ -186,7 +240,7 @@
       (pr-review-status-fixture-press "RET")
       (expect 'browse-url :to-have-been-called-with (pr-review-fixture-link fixture))))
 
-  (it "shows the description as indented raw Markdown, collapsed at start"
+  (it "shows the description as indented Markdown with its markup, collapsed at start"
     (pr-review-fixture-with-environment
       (let* ((file (pr-review-git-state-file worktree))
              (state (pr-review-git-read-state file)))
@@ -199,6 +253,18 @@
                 :to-equal "Description")
         (expect (buffer-substring-no-properties (oref section content) (oref section end))
                 :to-equal "  Changes **two** things.\n\n  - one\n  - two\n\n"))))
+
+  (it "keeps the highlighting of the description after a redraw with g"
+    (pr-review-fixture-with-environment
+      (let* ((file (pr-review-git-state-file worktree))
+             (state (pr-review-git-read-state file)))
+        (pr-review-git-write-state file (plist-put state :description "## Heading\n\nText.")))
+      (pr-review-status-fixture-show worktree)
+      (pr-review-status-fixture-press "g")
+      (let ((section (pr-review-status-fixture-section 'pr-review-description)))
+        (goto-char (oref section content))
+        (search-forward "Heading")
+        (expect (get-text-property (match-beginning 0) 'font-lock-face) :to-be-truthy))))
 
   (it "wraps the description, then indents it"
     (pr-review-fixture-with-environment

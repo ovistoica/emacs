@@ -30,6 +30,9 @@
 
 ;; `magit-difftastic' is optional; see `pr-review-magit-difftastic-available-p'.
 (defvar magit-difftastic-mode)
+(declare-function gfm-mode "markdown-mode" ())
+(defvar markdown-fontify-code-blocks-natively)
+(defvar markdown-hide-markup)
 (declare-function magit-difftastic--stock-default-p "magit-difftastic" ())
 (declare-function magit-difftastic--insert-file-sections "magit-difftastic" (files context))
 (declare-function magit-difftastic--context-unstaged "magit-difftastic" ())
@@ -353,19 +356,83 @@ Line ends `\\r\\n' become `\\n', and blank lines at the end go."
              (split-string (string-trim-right text) "\r?\n")
              "\n"))
 
+(defun pr-review-magit--markdown-available-p ()
+  "Return non-nil when `markdown-mode' is loaded, loading it if it is installed."
+  (require 'markdown-mode nil t)
+  (featurep 'markdown-mode))
+
+(defun pr-review-magit--face-without-height (face)
+  "Return FACE, a `face' property value, with no `:height' in it.
+A named face that has a height, itself or by inheritance, becomes the
+list of its other attributes.  An anonymous face loses its `:height'."
+  (cond
+   ((and face (symbolp face) (facep face))
+    (if (memq (face-attribute face :height nil t) '(nil unspecified))
+        face
+      (cl-loop for (attribute . _) in face-attribute-name-alist
+               for value = (face-attribute face attribute nil t)
+               unless (or (memq attribute '(:height :inherit))
+                          (eq value 'unspecified))
+               append (list attribute value))))
+   ((keywordp (car-safe face))
+    (cl-loop for (attribute value) on face by #'cddr
+             unless (eq attribute :height)
+             append (list attribute value)))
+   ((consp face)
+    (mapcar #'pr-review-magit--face-without-height face))
+   (t face)))
+
+(defun pr-review-magit--fontify-markdown (text)
+  "Return TEXT highlighted as GitHub Markdown, with only `font-lock-face'.
+TEXT is fontified in a temporary buffer in `gfm-mode', without the
+mode hooks, with fenced code blocks highlighted in their language and
+the markup shown.  Each `face' of that buffer becomes a
+`font-lock-face', without its height; no other property is kept."
+  (let ((fontified (with-temp-buffer
+                     (insert text)
+                     (delay-mode-hooks (gfm-mode))
+                     (setq-local markdown-fontify-code-blocks-natively t)
+                     (setq-local markdown-hide-markup nil)
+                     (font-lock-ensure)
+                     (buffer-string)))
+        (text (substring-no-properties text))
+        (pos 0))
+    (while (< pos (length fontified))
+      (let ((next (next-single-property-change pos 'face fontified (length fontified)))
+            (face (get-text-property pos 'face fontified)))
+        (when face
+          (put-text-property pos next 'font-lock-face
+                             (pr-review-magit--face-without-height face) text))
+        (setq pos next)))
+    text))
+
+(defun pr-review-magit-render-description (text width)
+  "Return the description TEXT as it shows in the review status buffer.
+Line ends `\\r\\n' become `\\n'.  With `markdown-mode', TEXT is
+highlighted as Markdown first, in `font-lock-face' properties; without
+it, TEXT stays plain.  Then its lines are wrapped at WIDTH columns
+\(see `pr-review-magit-wrap-markdown') and indented."
+  (let ((text (string-replace "\r\n" "\n" (substring-no-properties text))))
+    (pr-review-magit--indent
+     (pr-review-magit-wrap-markdown
+      (if (pr-review-magit--markdown-available-p)
+          (pr-review-magit--fontify-markdown text)
+        text)
+      width)
+     pr-review-magit--description-indent)))
+
 (defun pr-review-magit-insert-description ()
-  "Insert the description of the pull request, as raw Markdown, indented.
-Its lines are wrapped at `pr-review-magit-description-width'.  It starts
-collapsed.  Nothing is inserted when the description is empty."
+  "Insert the description of the pull request, indented.
+It is highlighted as Markdown and wrapped at
+`pr-review-magit-description-width', by
+`pr-review-magit-render-description'.  It starts collapsed.  Nothing is
+inserted when the description is empty."
   (when-let* ((text (plist-get (pr-review-magit--state) :description))
               ((not (string-blank-p text))))
     (let ((width (pr-review-magit-description-width)))
       (magit-insert-section (pr-review-description nil t)
         (magit-insert-heading "Description")
-        (insert (pr-review-magit--indent
-                 (pr-review-magit-wrap-markdown (string-replace "\r\n" "\n" text) width)
-                 pr-review-magit--description-indent)
-                "\n\n")))))
+        (insert (pr-review-magit-render-description text width) "\n\n")))))
 
 (defun pr-review-magit--commits (range)
   "Return the commits of RANGE, oldest first, as (HASH SHORT SUBJECT BODY)."
