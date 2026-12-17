@@ -20,7 +20,13 @@
 :origin is the remote URL that names the fake repository, :facts the
 facts plist of its pull request, :user the id of the current user and
 :fail a list of the operations that fail: `pull-request' and
-`current-user'.")
+`current-user'.
+
+Posting a comment counts :comment-calls up and records the comment in
+:comments, oldest first, as (:id ID :place PLACE :body BODY :drafts
+DRAFTS).  :fail-comment N makes the Nth call fail, counted over all
+calls; a failed call records nothing.  :publishes-drafts non-nil
+answers each comment as published, even when drafts were asked for.")
 
 (define-error 'pr-review-fake-host-error "Fake code host request failed"
               'pr-review-host-error)
@@ -102,6 +108,24 @@ opened by the user `{agent}'; the current user is `{agent}' too."
   (when (pr-review-fake-host--fails-p 'current-user)
     (signal 'pr-review-fake-host-error (pr-review-fake-host--error 'current-user)))
   (plist-get pr-review-fake-host :user))
+
+(cl-defmethod pr-review-host-post-comment ((_host (eql fake)) workspace repo id
+                                           place body drafts)
+  "Record a comment with BODY at PLACE on pull request ID of WORKSPACE/REPO.
+DRAFTS asks for a draft.  See `pr-review-fake-host' for the switches."
+  (let ((call (1+ (or (plist-get pr-review-fake-host :comment-calls) 0))))
+    (setq pr-review-fake-host (plist-put pr-review-fake-host :comment-calls call))
+    (when (eql call (plist-get pr-review-fake-host :fail-comment))
+      (signal 'pr-review-fake-host-error (pr-review-fake-host--error 'post-comment)))
+    (let ((comment-id (+ 100 call)))
+      (setq pr-review-fake-host
+            (plist-put pr-review-fake-host :comments
+                       (append (plist-get pr-review-fake-host :comments)
+                               (list (list :id comment-id :place place :body body
+                                           :drafts drafts)))))
+      (list :id comment-id
+            :link (format "fake:%s/%s/%s/comments/%s" workspace repo id comment-id)
+            :pending (and drafts (not (plist-get pr-review-fake-host :publishes-drafts)))))))
 
 (cl-defmethod pr-review-host-check ((_host (eql fake)) _workspace _repo _id _facts)
   "Accept every pull request of the fake host."

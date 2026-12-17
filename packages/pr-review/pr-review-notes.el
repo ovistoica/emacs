@@ -10,6 +10,8 @@
 ;; is cached: every command reads the file.  A note is a plist with
 ;; :id :origin :side :file :old-file :status :lines :code :diff
 ;; :instruction :commit :created, and :sent once its batch went out.
+;; A posted note's :sent mark also has :comment-id, :comment-link and
+;; :pending, from the code host.
 ;; A note without a file has no :side, :file, :old-file, :status or
 ;; :lines: a Description note (origin `description') has :quote, the
 ;; quoted passage of the description, and a General note (origin
@@ -859,9 +861,75 @@ worktree path appears.  This function is pure."
       (pr-review-notes-batch-sort notes)
       ""))))
 
+;;;; A note as a comment on the code host
+
+;; A posted note becomes one comment.  Its neutral place is one of:
+;;   nil                                    the pull request itself
+;;   (:file F)                              the whole file F
+;;   (:file F :side SIDE :first N :last M)  lines N to M of F on SIDE,
+;;                                          `new' or `old'
+;; Each code host translates a neutral place to its own request.
+
+(defun pr-review-notes--outdated-header (note)
+  "Return the quote header of the Outdated NOTE, with its old code.
+It reads ``On `<file>` L42-47 at `<short hash>` (the code has changed
+since):'', then the note's :code in a block fenced with the language of
+its file, when it has code."
+  (let ((lines (plist-get note :lines))
+        (file (plist-get note :file))
+        (code (plist-get note :code)))
+    (concat
+     (format "On `%s`" file)
+     (when lines
+       (if (= (car lines) (cdr lines))
+           (format " L%d" (car lines))
+         (format " L%d-%d" (car lines) (cdr lines))))
+     (when-let* ((hash (pr-review-notes--short-hash (plist-get note :commit))))
+       (format " at `%s`" hash))
+     " (the code has changed since):\n"
+     (when code
+       (let ((fence (pr-review-notes--fence code)))
+         (concat "\n" fence (pr-review-notes--language file) "\n"
+                 code (if (string-suffix-p "\n" code) "" "\n")
+                 fence "\n"))))))
+
+(defun pr-review-notes-comment-place (note changed)
+  "Return the neutral place of the comment of NOTE.
+CHANGED is non-nil when the pull request still changes the file of an
+Outdated note; it is ignored for other notes.  A General or Description
+note, and an Outdated note whose file is no longer changed, give nil.
+Another Outdated note, and a note on a whole file, give (:file F); a
+deleted file gives its old path.  A note on lines gives (:file F :side
+SIDE :first N :last M).  This function is pure."
+  (let ((lines (plist-get note :lines))
+        (file (if (eq (plist-get note :status) 'deleted)
+                  (or (plist-get note :old-file) (plist-get note :file))
+                (plist-get note :file))))
+    (cond ((not (pr-review-notes-on-file-p note)) nil)
+          ((plist-get note :outdated) (and changed (list :file file)))
+          ((not lines) (list :file file))
+          (t (list :file file :side (if (eq (plist-get note :side) 'old) 'old 'new)
+                   :first (car lines) :last (cdr lines))))))
+
+(defun pr-review-notes-comment (note changed)
+  "Return the comment that posts NOTE, as (:place PLACE :body BODY).
+PLACE is the neutral place of `pr-review-notes-comment-place', with
+CHANGED as there.  BODY is the instruction verbatim, trailing newlines
+trimmed.  A Description note's quote comes first, as a Markdown block
+quote, then a blank line.  An Outdated note starts with the quote header
+of the code it was about.  There is no header, number or code block
+otherwise: the code host shows the code.  This function is pure."
+  (let ((instruction (string-trim-right (plist-get note :instruction) "\n+")))
+    (list :place (pr-review-notes-comment-place note changed)
+          :body (cond ((pr-review-notes-quote note)
+                       (concat (pr-review-notes--quote-block note) "\n" instruction))
+                      ((and (pr-review-notes-on-file-p note) (plist-get note :outdated))
+                       (concat (pr-review-notes--outdated-header note) "\n" instruction))
+                      (t instruction)))))
+
 ;;;; Sent marks
 
-(defun pr-review-notes--next-batch (git-dir)
+(defun pr-review-notes-next-batch (git-dir)
   "Count up :batch-counter in `pr-review.eld' of GIT-DIR and return it.
 The counter is the last batch number used, so a number is never used
 twice, even after notes are deleted."
@@ -881,7 +949,7 @@ the send, now by default.  Each note gets
 TARGET-TITLE), replacing an earlier mark.  An id whose note is gone is
 skipped.  N comes from :batch-counter in `pr-review.eld', counted up
 first.  Return N."
-  (let ((batch (pr-review-notes--next-batch git-dir))
+  (let ((batch (pr-review-notes-next-batch git-dir))
         (stamp (format-time-string "%FT%T%:z" time)))
     (pr-review-notes-update
      git-dir
@@ -896,6 +964,30 @@ first.  Return N."
                     note))
                 (plist-get notes :notes)))))
     batch))
+
+(defun pr-review-notes-mark-one-sent (git-dir id sent)
+  "Give the note ID of the review of GIT-DIR the sent mark SENT.
+SENT is the plist of a :sent mark.  A note posted to a code host gets
+\(:batch N :number K :time ISO :target HOST :target-title TITLE
+:comment-id ID :comment-link LINK :pending PENDING); its batch number
+comes from `pr-review-notes-next-batch'.  Nothing happens when the note
+is gone."
+  (pr-review-notes-update
+   git-dir
+   (lambda (notes)
+     (pr-review-notes--put
+      notes :notes
+      (mapcar (lambda (note)
+                (if (eql (plist-get note :id) id)
+                    (plist-put (copy-sequence note) :sent sent)
+                  note))
+              (plist-get notes :notes))))))
+
+(defun pr-review-notes-posted-p (note)
+  "Return non-nil when NOTE was posted as a comment on a code host.
+Its sent mark then has :comment-id.  A note sent to a chat or copied as
+Markdown, and an unsent note, give nil."
+  (plist-get (plist-get note :sent) :comment-id))
 
 ;;;; Sent notes and reopen
 

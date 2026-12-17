@@ -189,7 +189,60 @@
 
   (it "signals an error of the code host seam"
     (expect (get 'pr-review-bitbucket-error 'error-conditions)
-            :to-contain 'pr-review-host-error)))
+            :to-contain 'pr-review-host-error))
+
+  (it "posts one inline range comment as a draft with POST and a JSON body"
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value
+            '((id . 4242) (pending . t)
+              (links (html (href . "https://bitbucket.org/ws/repo/pull-requests/7/_/diff#comment-4242")))))
+    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7
+                                         '(:file "src/a.clj" :side new :first 3 :last 5)
+                                         "Use a constant." t)
+            :to-equal '(:id 4242
+                        :link "https://bitbucket.org/ws/repo/pull-requests/7/_/diff#comment-4242"
+                        :pending t))
+    (let ((args (spy-calls-args-for 'pr-review-bitbucket--api 0)))
+      (expect (seq-take args 3)
+              :to-equal '("/repositories/ws/repo/pullrequests/7/comments" nil "POST"))
+      (expect (json-parse-string (nth 3 args) :object-type 'alist)
+              :to-equal '((content (raw . "Use a constant."))
+                          (inline (path . "src/a.clj") (to . 5) (start_to . 3))
+                          (pending . t)))))
+
+  (it "reads a comment that came back published as not pending"
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value '((id . 5) (pending) (links (html (href . "L")))))
+    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7 nil "Hi." t)
+            :to-equal '(:id 5 :link "L" :pending nil))))
+
+(describe "pr-review-bitbucket-comment-request"
+  (it "has no inline for a comment on the pull request, and no pending when published"
+    (expect (pr-review-bitbucket-comment-request nil "Hi." nil)
+            :to-equal '((content (raw . "Hi.")))))
+
+  (it "has only the path for a comment on a whole file"
+    (expect (pr-review-bitbucket-comment-request '(:file "a.clj") "Hi." nil)
+            :to-equal '((content (raw . "Hi.")) (inline (path . "a.clj")))))
+
+  (it "has to for one new-side line, and start_to for a range"
+    (expect (pr-review-bitbucket-comment-request
+             '(:file "a.clj" :side new :first 4 :last 4) "Hi." nil)
+            :to-equal '((content (raw . "Hi.")) (inline (path . "a.clj") (to . 4))))
+    (expect (pr-review-bitbucket-comment-request
+             '(:file "a.clj" :side new :first 2 :last 4) "Hi." nil)
+            :to-equal '((content (raw . "Hi."))
+                        (inline (path . "a.clj") (to . 4) (start_to . 2)))))
+
+  (it "has from and start_from on the old side, and pending for a draft"
+    (expect (pr-review-bitbucket-comment-request
+             '(:file "a.clj" :side old :first 2 :last 4) "Hi." t)
+            :to-equal '((content (raw . "Hi."))
+                        (inline (path . "a.clj") (from . 4) (start_from . 2))
+                        (pending . t)))
+    (expect (pr-review-bitbucket-comment-request
+             '(:file "a.clj" :side old :first 4 :last 4) "Hi." nil)
+            :to-equal '((content (raw . "Hi.")) (inline (path . "a.clj") (from . 4))))))
 
 (describe "pr-review-bitbucket-full-sha"
   (it "expands a short hash through the commit endpoint of the repository"
@@ -224,6 +277,10 @@
                 "if [ \"$2\" = /missing ]; then\n"
                 "  echo 'Error: GET /missing: 404 Not Found' >&2; exit 1\n"
                 "fi\n"
+                "if [ \"$3\" = -X ] && [ \"$5\" = --input ]; then\n"
+                "  printf '{\"path\":\"%s\",\"method\":\"%s\",\"input\":%s}' \"$2\" \"$4\" \"$6\"\n"
+                "  exit 0\n"
+                "fi\n"
                 "printf '{\"path\":\"%s\",\"state\":\"OPEN\",\"none\":null,"
                 "\"list\":[1,2],\"source\":{\"branch\":{\"name\":\"b\"}}}' \"$2\"\n"))
       (set-file-modes script #o755)
@@ -246,6 +303,14 @@
             '(:kind not-found :err "Error: GET /missing: 404 Not Found\n" :path "/missing"))
     (expect (with-current-buffer "*pr-review-log*" (buffer-string))
             :to-match "Error: GET /missing: 404 Not Found"))
+
+  (it "sends a method and a JSON body with -X and --input, synchronously"
+    (expect (pr-review-bitbucket--api "/repositories/ws/repo/pullrequests/1/comments" nil
+                                      "POST" "{\"content\":{\"raw\":\"Hi\"}}")
+            :to-equal '((path . "/repositories/ws/repo/pullrequests/1/comments")
+                        (method . "POST") (input (content (raw . "Hi")))))
+    (expect (with-current-buffer "*pr-review-log*" (buffer-string))
+            :to-match "api /repositories/ws/repo/pullrequests/1/comments -X POST --input"))
 
   (it "calls the callback with the result when run asynchronously"
     (let (calls)
