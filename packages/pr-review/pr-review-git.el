@@ -150,6 +150,12 @@ Nil when git fails; the failure is in the log."
       (insert-file-contents file))
     (read (current-buffer))))
 
+(defun pr-review-git-kind (state)
+  "Return the kind of the review whose `pr-review.eld' is STATE.
+It is `agent' or `peer', the :kind of STATE.  A review without :kind,
+such as one opened before reviews had a kind, is an agent review."
+  (if (eq (plist-get state :kind) 'peer) 'peer 'agent))
+
 (defun pr-review-git-dir (worktree)
   "Return the absolute git directory of WORKTREE."
   (file-name-as-directory

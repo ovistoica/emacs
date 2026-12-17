@@ -42,6 +42,7 @@
             :to-equal
             '("Review:    #14593 Change report part currencies"
               "Author:    Agent Smith"
+              "Kind:      Agent review"
               "Branch:    feature/currencies → main"
               "Tip:       a1b2c3d Convert report parts to EUR"
               "Link:      https://bitbucket.org/ws/kapital/pull-requests/14593"
@@ -373,6 +374,7 @@ text and ends at the end of the first match of the regexp TO after it."
                 :to-equal
                 (list "Review:    #1 The fixture pull request"
                       "Author:    Agent"
+                      "Kind:      Agent review"
                       "Branch:    feature/the-pr → main"
                       (concat "Tip:       " tip " pr: the part that stays unreviewed")
                       (concat "Link:      " (pr-review-fixture-link fixture))
@@ -1367,7 +1369,7 @@ Return its chunk sections."
     (require 'pr-review)
     (expect (pr-review-magit-test-menu-layout)
             :to-equal '("Notes" "n" "N" "e" "k" "v" "r"
-                        "Review" "g" "u" "i" "a" "s" "o" "f"))))
+                        "Review" "g" "u" "t" "i" "a" "s" "o" "f"))))
 
 (defun pr-review-magit-test-menu-layout ()
   "Return the group names and keys of `pr-review-menu', in menu order."

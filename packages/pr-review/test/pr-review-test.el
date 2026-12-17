@@ -56,7 +56,7 @@
         (expect (pr-review-git-read-state (pr-review-git-state-file worktree))
                 :to-equal
                 `(:link "https://bitbucket.org/fixture/repo/pull-requests/1"
-                  :host bitbucket
+                  :host bitbucket :kind agent
                   :workspace "fixture" :repo "repo" :id 1 :clone ,clone
                   :source "feature/the-pr" :destination "main"
                   :title "The fixture pull request" :author "Agent"
