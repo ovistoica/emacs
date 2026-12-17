@@ -28,17 +28,67 @@
       (setq note (plist-put note (pop fields) (pop fields))))
     note))
 
+(defconst pr-review-post-test--hunks '((1 8 1 10) (40 7 42 6))
+  "Hunks of a `-U3' diff: old lines 1-8 are new lines 1-10, old 40-46 new 42-47.")
+
 (describe "pr-review-notes-comment"
   (it "puts a note on new-side lines on those lines, with the instruction verbatim"
-    (expect (pr-review-notes-comment (pr-review-post-test--note) t)
+    (expect (pr-review-notes-comment (pr-review-post-test--note) t
+                                     pr-review-post-test--hunks)
             :to-equal '(:place (:file "src/a.clj" :side new :first 3 :last 5)
                         :body "Use a constant.")))
 
   (it "puts a note on old-side lines on the old side, a range included"
     (expect (pr-review-notes-comment
-             (pr-review-post-test--note :side 'old :file "src/old.clj" :lines '(7 . 7)) t)
+             (pr-review-post-test--note :side 'old :file "src/old.clj" :lines '(7 . 7)) t
+             pr-review-post-test--hunks)
             :to-equal '(:place (:file "src/old.clj" :side old :first 7 :last 7)
                         :body "Use a constant.")))
+
+  (it "puts a note on new-side lines outside every hunk on the file, quoting the code"
+    (expect (pr-review-notes-comment
+             (pr-review-post-test--note :lines '(20 . 22)) t pr-review-post-test--hunks)
+            :to-equal
+            (list :place '(:file "src/a.clj")
+                  :body (concat "`src/a.clj` L20-22:\n"
+                                "```clojure\n(a)\n(b)\n(c)\n```\n\nUse a constant."))))
+
+  (it "puts a note on one old-side line outside every hunk on the file, quoting the code"
+    (expect (pr-review-notes-comment
+             (pr-review-post-test--note :side 'old :file "src/old.clj" :lines '(47 . 47)
+                                        :code "(old)")
+             t pr-review-post-test--hunks)
+            :to-equal
+            (list :place '(:file "src/old.clj")
+                  :body "`src/old.clj` L47:\n```clojure\n(old)\n```\n\nUse a constant.")))
+
+  (it "counts a range half inside a hunk as outside, on either side"
+    (expect (plist-get (pr-review-notes-comment
+                        (pr-review-post-test--note :lines '(9 . 11)) t
+                        pr-review-post-test--hunks)
+                       :place)
+            :to-equal '(:file "src/a.clj"))
+    (expect (plist-get (pr-review-notes-comment
+                        (pr-review-post-test--note :side 'old :lines '(45 . 47)) t
+                        pr-review-post-test--hunks)
+                       :place)
+            :to-equal '(:file "src/a.clj")))
+
+  (it "posts inline a range on the last lines of a hunk, on either side"
+    (expect (plist-get (pr-review-notes-comment
+                        (pr-review-post-test--note :lines '(42 . 47)) t
+                        pr-review-post-test--hunks)
+                       :place)
+            :to-equal '(:file "src/a.clj" :side new :first 42 :last 47))
+    (expect (plist-get (pr-review-notes-comment
+                        (pr-review-post-test--note :side 'old :lines '(40 . 46)) t
+                        pr-review-post-test--hunks)
+                       :place)
+            :to-equal '(:file "src/a.clj" :side old :first 40 :last 46)))
+
+  (it "puts a note on lines of a file without hunks on the file"
+    (expect (plist-get (pr-review-notes-comment (pr-review-post-test--note) t nil) :place)
+            :to-equal '(:file "src/a.clj")))
 
   (it "puts a note on a whole file on the file"
     (expect (pr-review-notes-comment
@@ -241,6 +291,29 @@ Unsent notes give (ID)."
                          :post-mode)
               :to-be 'drafts)
       (expect 'display-warning :not :to-have-been-called)))
+
+  (it "posts a note far from every hunk on its file, quoting the code, and one in a hunk inline"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-post-test--open fixture))
+      (let ((git-dir (pr-review-git-dir worktree))
+            (tip (pr-review-fixture-git worktree "rev-parse" "refs/pr-review/1/tip")))
+        (pr-review-notes-add git-dir `(:origin stock-hunk :side new :file "edited.txt"
+                                       :status modified :lines (20 . 21)
+                                       :code "edited line 20\nedited line 21\n"
+                                       :instruction "Far away." :commit ,tip))
+        (pr-review-notes-add git-dir `(:origin stock-hunk :side new :file "edited.txt"
+                                       :status modified :lines (7 . 8)
+                                       :code "edited line 7\nedited line 8\n"
+                                       :instruction "Context." :commit ,tip)))
+      (pr-review-post-test--submit worktree)
+      (expect (mapcar (lambda (comment)
+                        (list (plist-get comment :place) (plist-get comment :body)))
+                      (plist-get pr-review-fake-host :comments))
+              :to-equal
+              `(((:file "edited.txt" :side new :first 7 :last 8) "Context.")
+                ((:file "edited.txt")
+                 ,(concat "`edited.txt` L20-21:\n"
+                          "```txt\nedited line 20\nedited line 21\n```\n\nFar away."))))))
 
   (it "publishes at once, and offers the last choice as the default next time"
     (pr-review-fixture-with-environment
