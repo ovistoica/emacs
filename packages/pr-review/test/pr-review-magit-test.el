@@ -108,6 +108,22 @@
             :to-equal (concat "    ```\nThe quick brown fox\njumps\n"
                               "> ```\n> code code code code code")))
 
+  (it "counts display columns, not characters"
+    (expect (pr-review-magit-wrap-markdown "日本語 日本語 日本語 日本語" 20)
+            :to-equal "日本語 日本語 日本語\n日本語")
+    (let ((tab-width 8))
+      (expect (pr-review-magit-wrap-markdown "Tab:\tThe quick brown fox" 20)
+              :to-equal "Tab:\tThe quick\nbrown fox")))
+
+  (it "continues a list item indented with a tab under its text"
+    (let ((tab-width 8))
+      (expect (pr-review-magit-wrap-markdown "\t-\tThe quick brown fox jumps" 32)
+              :to-equal "\t-\tThe quick brown\n\t \tfox jumps")))
+
+  (it "leaves a table row in a block quote alone"
+    (let ((text "> | the quick brown fox | jumps over the lazy dog |"))
+      (expect (pr-review-magit-wrap-markdown text 20) :to-equal text)))
+
   (it "splits a word longer than the width at the first space after it"
     (expect (pr-review-magit-wrap-markdown
              "See https://example.com/a/very/long/link/to/somewhere for it" 20)

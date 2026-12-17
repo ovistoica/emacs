@@ -240,12 +240,16 @@ or at 80 columns when no window shows it."
 It has no group.")
 
 (defconst pr-review-magit--line-prefix-regexp
-  (concat "\\(" pr-review-magit--quote-prefix-regexp " *\\)"
-          "\\(\\(?:[-*+]\\|[0-9]+[.)]\\) +\\)?")
+  (concat "\\(" pr-review-magit--quote-prefix-regexp "[ \t]*\\)"
+          "\\(\\(?:[-*+]\\|[0-9]+[.)]\\)[ \t]+\\)?")
   "Regexp for the prefix of a Markdown line, matched at its start.
 Group 1 is the indent and the block quote markers, which a
-continuation line repeats.  Group 2 is the list item marker, which a
-continuation line replaces with spaces.")
+continuation line repeats.  Group 2 is the list item marker, whose
+characters other than tabs a continuation line replaces with spaces.")
+
+(defconst pr-review-magit--table-row-regexp
+  (concat "\\`" pr-review-magit--quote-prefix-regexp "[ \t]*|")
+  "Regexp for a table row: a line that starts with `|', maybe quoted.")
 
 (defconst pr-review-magit--fence-regexp
   (concat "\\`" pr-review-magit--quote-prefix-regexp
@@ -273,8 +277,10 @@ prefix that `pr-review-magit--line-prefix-regexp' gives.  Leaves point
 at the start of the last part."
   (looking-at pr-review-magit--line-prefix-regexp)
   (let* ((marker (or (match-string-no-properties 2) ""))
+         ;; Tabs stay, so the text of a continuation starts at the same
+         ;; column as the text after the list marker.
          (continuation (concat (match-string-no-properties 1)
-                               (make-string (length marker) ?\s)))
+                               (replace-regexp-in-string "[^\t]" " " marker)))
          (start (- (match-end 0) (point)))
          (done nil))
     (while (not done)
@@ -282,8 +288,9 @@ at the start of the last part."
              ;; Trailing spaces do not count: they show nothing.
              (eol (save-excursion (end-of-line) (skip-chars-backward " " bol) (point)))
              (text-start (+ bol start))
-             (split (and (> (- eol bol) width)
-                         (pr-review-magit--split-point text-start (+ bol width) eol))))
+             (split (and (> (save-excursion (goto-char eol) (current-column)) width)
+                         (pr-review-magit--split-point
+                          text-start (pr-review-magit--column-position width) eol))))
         (if (not split)
             (setq done t)
           (goto-char split)
@@ -293,11 +300,21 @@ at the start of the last part."
           (forward-line 0)
           (setq start (length continuation)))))))
 
+(defun pr-review-magit--column-position (column)
+  "Return the last position of the line at point that is at most at COLUMN.
+Columns are display columns: a wide character or a tab counts as wide
+as it shows."
+  (save-excursion
+    (move-to-column column)
+    (when (> (current-column) column)
+      (backward-char))
+    (point)))
+
 (defun pr-review-magit--split-point (text-start limit eol)
   "Return the position of a space to split the current line at, or nil.
 The text of the line starts at TEXT-START and ends at EOL, before any
-trailing spaces; LIMIT is the
-position of the wrap width.  The space is the last one at or before
+trailing spaces; LIMIT is the last position at or before the wrap
+width.  The space is the last one at or before
 LIMIT, else the first one after it.  Either way it lies between text:
 a split never leaves an empty part."
   (save-excursion
@@ -342,7 +359,7 @@ buffer may be fontified before."
               (setq fence nil)))
            ((string-match pr-review-magit--fence-regexp line)
             (setq fence (match-string 1 line)))
-           ((string-match-p "\\` *|" line))
+           ((string-match-p pr-review-magit--table-row-regexp line))
            (t (pr-review-magit--split-line width))))
         (forward-line 1))
       (set-marker end nil))))
