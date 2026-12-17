@@ -156,6 +156,19 @@ It is `agent' or `peer', the :kind of STATE.  A review without :kind,
 such as one opened before reviews had a kind, is an agent review."
   (if (eq (plist-get state :kind) 'peer) 'peer 'agent))
 
+(defun pr-review-git-peer-review-p (state)
+  "Return non-nil when the review whose `pr-review.eld' is STATE is a peer review.
+See `pr-review-git-kind'."
+  (eq (pr-review-git-kind state) 'peer))
+
+(defun pr-review-git-other-kind (kind)
+  "Return the kind that is not KIND: `peer' for `agent', else `agent'."
+  (if (eq kind 'peer) 'agent 'peer))
+
+(defun pr-review-git-kind-name (kind)
+  "Return the name of KIND for a user: \"Peer review\" or \"Agent review\"."
+  (if (eq kind 'peer) "Peer review" "Agent review"))
+
 (defun pr-review-git-dir (worktree)
   "Return the absolute git directory of WORKTREE."
   (file-name-as-directory

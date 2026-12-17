@@ -216,9 +216,6 @@ See `pr-review-host-pull-request'.  A failed request becomes a
 ;; Pull requests in a state that is not open, such as merged or declined,
 ;; are read and fetched too; how is the host's, in
 ;; `pr-review-host-fetch-refspecs'.
-(defconst pr-review--closed-states '("MERGED" "DECLINED")
-  "States of the facts of a pull request that is closed.")
-
 (defun pr-review--fetch-facts (host workspace repo id facts)
   "Return FACTS of pull request ID of WORKSPACE/REPO, ready for the fetch.
 Add the :fetch-source and :fetch-destination of the code HOST, if any;
@@ -293,9 +290,8 @@ non-nil."
     (pr-review-host-check host workspace repo id facts)
     (setq facts (pr-review--fetch-facts host workspace repo id facts))
     (let* ((detected (pr-review--detect-kind host facts))
-           (kind (if (eq detected 'peer)
-                     (if flip 'agent 'peer)
-                   (if flip 'peer 'agent)))
+           (kind (let ((kind (if (eq detected 'unknown) 'agent detected)))
+                   (if flip (pr-review-git-other-kind kind) kind)))
            (hint (and (eq detected 'unknown) (not flip)))
            (state (list :link (pr-review-host-link host workspace repo id)
                         :host host :kind kind
@@ -813,7 +809,7 @@ the reviewed commit."
            (newer (not (and (stringp hash) (stringp reviewed)
                             (string-prefix-p hash reviewed))))
            (name (plist-get facts :closed-by)))
-      (if (member state pr-review--closed-states)
+      (if (member state pr-review-host-closed-states)
           (concat (format "#%s was %s" id (downcase state))
                   (when name (format " by %s" name))
                   "."
@@ -1091,7 +1087,7 @@ once.  The next batch holds only notes written or reopened after it."
   (interactive)
   (let ((review (pr-review--current-review)))
     (pr-review-check-interrupted (plist-get review :worktree))
-    (if (eq (pr-review--kind review) 'peer)
+    (if (pr-review--peer-review-p review)
         (pr-review-post-batch review)
       (pr-review--submit-to-chat review))))
 
@@ -1259,16 +1255,17 @@ review has no chat: it refuses."
 
 ;;;; The kind of a review
 
-(defun pr-review--kind (review)
-  "Return the kind of REVIEW, a plist of `pr-review--current-review'.
-See `pr-review-git-kind'."
-  (pr-review-git-kind (pr-review--chat-state review)))
+(defun pr-review--peer-review-p (review)
+  "Return non-nil when REVIEW is a peer review.
+REVIEW is a plist of `pr-review--current-review'.  See
+`pr-review-git-peer-review-p'."
+  (pr-review-git-peer-review-p (pr-review--chat-state review)))
 
 (defun pr-review--refuse-in-peer-review (review)
   "Signal a `user-error' when REVIEW is a peer review.
 REVIEW is a plist of `pr-review--current-review'.  The commands about
 agents, such as `pr-review-attach-chat', call it first."
-  (when (eq (pr-review--kind review) 'peer)
+  (when (pr-review--peer-review-p review)
     (user-error "Not in a peer review")))
 
 (defun pr-review-agent-review-p ()
@@ -1281,7 +1278,7 @@ That is in an agent review, or outside a review worktree.  It is the
   "Return non-nil when `default-directory' is in a peer review.
 It is the `:if' of the peer-only suffixes of `pr-review-menu'."
   (when-let* ((review (pr-review-git-review-worktree)))
-    (eq (pr-review--kind review) 'peer)))
+    (pr-review--peer-review-p review)))
 
 ;;;###autoload
 (defun pr-review-toggle-kind ()
@@ -1293,11 +1290,10 @@ marks and the target chat stays stored, so toggling back loses nothing."
   (let* ((review (pr-review--current-review))
          (file (pr-review-git-state-file-in (plist-get review :git-dir)))
          (state (pr-review-git-read-state file))
-         (kind (if (eq (pr-review-git-kind state) 'peer) 'agent 'peer)))
+         (kind (pr-review-git-other-kind (pr-review-git-kind state))))
     (pr-review-git-write-state file (plist-put state :kind kind))
     (pr-review-magit-refresh-status (plist-get review :worktree))
-    (message "#%s is now %s" (plist-get state :id)
-             (if (eq kind 'peer) "a peer review" "an agent review"))))
+    (message "#%s: kind is now %s" (plist-get state :id) (pr-review-git-kind-name kind))))
 
 ;;;; Menu
 
@@ -1456,9 +1452,9 @@ there.  See `pr-review-verdict-flow'."
   (interactive)
   (let* ((review (pr-review--current-review))
          (state (pr-review--chat-state review)))
-    (unless (eq (pr-review-git-kind state) 'peer)
+    (unless (pr-review-git-peer-review-p state)
       (user-error "Verdicts are for peer reviews"))
-    (when (member (plist-get state :state) pr-review--closed-states)
+    (when (member (plist-get state :state) pr-review-host-closed-states)
       (user-error "#%s is %s: no verdict" (plist-get state :id)
                   (downcase (plist-get state :state))))
     (pr-review-check-interrupted (plist-get review :worktree))
@@ -1560,7 +1556,7 @@ are ignored, so this function is on `pr-review-after-refresh-functions',
 which shows the text under the refresh report."
   (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
     (when (and (equal (plist-get state :state) "OPEN")
-               (eq (pr-review-git-kind state) 'agent))
+               (not (pr-review-git-peer-review-p state)))
       (pcase (pr-review--implementing-candidates worktree)
         (`(,implementing)
          (when-let* ((commit (pr-review--reviewed-commit
@@ -1883,7 +1879,7 @@ finish did not happen."
          (state (pr-review-git-read-state
                  (pr-review-git-state-file-in git-dir)))
          (id (plist-get state :id))
-         (peer (eq (pr-review-git-kind state) 'peer))
+         (peer (pr-review-git-peer-review-p state))
          (missing (not (file-directory-p worktree)))
          (unsent (pr-review-notes-unsent-count git-dir)))
     (when (yes-or-no-p (format "Finish review #%s and remove its worktree? " id))
@@ -1907,7 +1903,8 @@ finish did not happen."
             (let ((review (list :git-dir git-dir
                                 :worktree (if missing (plist-get state :clone) worktree))))
               (pr-review--copy-batch review (pr-review--unsent-batch review)))))
-         (when (and peer (not (member (plist-get state :state) pr-review--closed-states)))
+         (when (and peer
+                    (not (member (plist-get state :state) pr-review-host-closed-states)))
            (pr-review-verdict-flow (list :git-dir git-dir :worktree worktree)))
          (condition-case err
              (pr-review-git-finish git-dir)

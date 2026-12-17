@@ -31,6 +31,9 @@ the link.  Each host is a symbol with methods of the generics of
 
 (define-error 'pr-review-host-error "Code host request failed")
 
+(defconst pr-review-host-closed-states '("MERGED" "DECLINED")
+  "The :state values of the facts of a pull request that is closed.")
+
 (defun pr-review-host-of (state)
   "Return the code host of the review whose `pr-review.eld' is STATE.
 It is the symbol of :host; a review without it is a Bitbucket review."

@@ -19,6 +19,7 @@
 (require 'cl-lib)
 (require 'magit)
 (require 'pr-review-git)
+(require 'pr-review-host)
 (require 'pr-review-notes)
 
 (declare-function pr-review-menu "pr-review" ())
@@ -141,9 +142,8 @@ declined, then one `Submodule:' line per changed submodule."
             "Review:" (funcall hash (format "#%s" (plist-get facts :id))) " "
             (propertize (or (plist-get facts :title) "") 'font-lock-face 'bold))
            (pr-review-magit--header-line "Author:" (or (plist-get facts :author) ""))
-           (pr-review-magit--header-line "Kind:" (if (eq (pr-review-git-kind facts) 'peer)
-                                                     "Peer review"
-                                                   "Agent review"))
+           (pr-review-magit--header-line "Kind:"
+                                         (pr-review-git-kind-name (pr-review-git-kind facts)))
            (pr-review-magit--header-line
             "Branch:" (funcall branch (plist-get facts :source)) " → "
             (funcall branch (plist-get facts :destination)))
@@ -153,7 +153,7 @@ declined, then one `Submodule:' line per changed submodule."
             "Link:" (propertize (plist-get facts :link) 'font-lock-face 'link))
            (pr-review-magit--header-line
             "Progress:" (propertize (plist-get facts :progress) 'font-lock-face 'success)))
-     (when (member (plist-get facts :state) '("MERGED" "DECLINED"))
+     (when (member (plist-get facts :state) pr-review-host-closed-states)
        (list (pr-review-magit--header-line
               "State:" (propertize (plist-get facts :state) 'font-lock-face 'warning))))
      (mapcar (pcase-lambda (`(,path ,old ,new))
