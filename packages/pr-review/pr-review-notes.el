@@ -887,38 +887,84 @@ its file, when it has code."
                  code (if (string-suffix-p "\n" code) "" "\n")
                  fence "\n"))))))
 
-(defun pr-review-notes-comment-place (note changed)
+(defun pr-review-notes--comment-file (note)
+  "Return the path a comment of NOTE is on: the old path of a deleted file."
+  (if (eq (plist-get note :status) 'deleted)
+      (or (plist-get note :old-file) (plist-get note :file))
+    (plist-get note :file)))
+
+(defun pr-review-notes-in-hunks-p (lines side hunks)
+  "Return non-nil when one of HUNKS holds all of LINES on SIDE.
+LINES is (FIRST . LAST); SIDE is `new' or `old'.  HUNKS are ranges of
+`pr-review-notes-parse-hunks', of a diff with context lines: the lines
+a code host shows, and can put an inline comment on.  This function is
+pure."
+  (seq-some (lambda (hunk)
+              (pcase-let ((`(,start ,count) (if (eq side 'old) hunk (last hunk 2))))
+                (and (<= start (car lines))
+                     (<= (cdr lines) (+ start count -1)))))
+            hunks))
+
+(defun pr-review-notes--outside-diff-p (note hunks)
+  "Return non-nil when NOTE is on lines that no hunk of HUNKS holds.
+Only a note on lines that is not outdated can be outside the diff."
+  (let ((lines (plist-get note :lines)))
+    (and (pr-review-notes-on-file-p note)
+         (not (plist-get note :outdated))
+         lines
+         (not (pr-review-notes-in-hunks-p
+               lines (if (eq (plist-get note :side) 'old) 'old 'new) hunks)))))
+
+(defun pr-review-notes--code-quote (note)
+  "Return the quote of the code of NOTE, as a copied region in a chat.
+It reads ``<file>` L20-22:', then the note's :code in a block fenced
+with the language of its file."
+  (let* ((file (pr-review-notes--comment-file note))
+         (code (or (plist-get note :code) ""))
+         (fence (pr-review-notes--fence code)))
+    (concat (format "`%s` %s:\n" file (pr-review-notes--lines-label (plist-get note :lines)))
+            fence (pr-review-notes--language file) "\n"
+            code (if (string-suffix-p "\n" code) "" "\n")
+            fence "\n")))
+
+(defun pr-review-notes-comment-place (note changed &optional hunks)
   "Return the neutral place of the comment of NOTE.
 CHANGED is non-nil when the pull request still changes the file of an
-Outdated note; it is ignored for other notes.  A General or Description
-note, and an Outdated note whose file is no longer changed, give nil.
-Another Outdated note, and a note on a whole file, give (:file F); a
-deleted file gives its old path.  A note on lines gives (:file F :side
-SIDE :first N :last M).  This function is pure."
+Outdated note; it is ignored for other notes.  HUNKS are the ranges of
+the pull request's diff of the note's file, with context lines (see
+`pr-review-notes-in-hunks-p').  A General or Description note, and an
+Outdated note whose file is no longer changed, give nil.  Another
+Outdated note, a note on a whole file, and a note on lines outside
+HUNKS give (:file F); a deleted file gives its old path.  A note on
+lines inside a hunk gives (:file F :side SIDE :first N :last M).  This
+function is pure."
   (let ((lines (plist-get note :lines))
-        (file (if (eq (plist-get note :status) 'deleted)
-                  (or (plist-get note :old-file) (plist-get note :file))
-                (plist-get note :file))))
+        (file (pr-review-notes--comment-file note)))
     (cond ((not (pr-review-notes-on-file-p note)) nil)
           ((plist-get note :outdated) (and changed (list :file file)))
           ((not lines) (list :file file))
+          ((pr-review-notes--outside-diff-p note hunks) (list :file file))
           (t (list :file file :side (if (eq (plist-get note :side) 'old) 'old 'new)
                    :first (car lines) :last (cdr lines))))))
 
-(defun pr-review-notes-comment (note changed)
+(defun pr-review-notes-comment (note changed &optional hunks)
   "Return the comment that posts NOTE, as (:place PLACE :body BODY).
 PLACE is the neutral place of `pr-review-notes-comment-place', with
-CHANGED as there.  BODY is the instruction verbatim, trailing newlines
-trimmed.  A Description note's quote comes first, as a Markdown block
-quote, then a blank line.  An Outdated note starts with the quote header
-of the code it was about.  There is no header, number or code block
-otherwise: the code host shows the code.  This function is pure."
+CHANGED and HUNKS as there.  BODY is the instruction verbatim, trailing
+newlines trimmed.  A Description note's quote comes first, as a
+Markdown block quote, then a blank line.  An Outdated note starts with
+the quote header of the code it was about.  A note on lines outside
+HUNKS starts with its code, quoted with its path and lines, then a
+blank line.  There is no header, number or code block otherwise: the code
+host shows the code.  This function is pure."
   (let ((instruction (string-trim-right (plist-get note :instruction) "\n+")))
-    (list :place (pr-review-notes-comment-place note changed)
+    (list :place (pr-review-notes-comment-place note changed hunks)
           :body (cond ((pr-review-notes-quote note)
                        (concat (pr-review-notes--quote-block note) "\n" instruction))
                       ((and (pr-review-notes-on-file-p note) (plist-get note :outdated))
                        (concat (pr-review-notes--outdated-header note) "\n" instruction))
+                      ((pr-review-notes--outside-diff-p note hunks)
+                       (concat (pr-review-notes--code-quote note) "\n" instruction))
                       (t instruction)))))
 
 ;;;; Sent marks
@@ -1114,6 +1160,19 @@ when `git diff --quiet BASE TIP -- FILE' finds a difference.  A note
 on a file that the pull request no longer changes is outdated."
   (not (pr-review-git-success-p directory "--literal-pathspecs" "diff" "--no-ext-diff"
                                 "--quiet" base tip "--" file)))
+
+(defun pr-review-notes-diff-hunks (directory base tip note)
+  "Return the hunks of the pull request's diff of NOTE's file, in DIRECTORY.
+BASE is the merge-base and TIP the reviewed commit.  The diff has 3
+lines of context, as the code host's: `git diff -M -U3 BASE TIP' of
+the note's path and its old path.  The value is a list of ranges, as
+`pr-review-notes-parse-hunks' returns.  Signal `pr-review-git-error'
+when git fails."
+  (pr-review-notes-parse-hunks
+   (pr-review-git-string directory "--literal-pathspecs" "diff" "--no-ext-diff" "--no-color"
+                         "-M" "-U3" base tip "--"
+                         (delete-dups (delq nil (list (plist-get note :file)
+                                                      (plist-get note :old-file)))))))
 
 (defun pr-review-notes-carry-note (directory note tip base1 base2 &optional renames-fn)
   "Return NOTE carried to the reviewed commit TIP, in DIRECTORY.

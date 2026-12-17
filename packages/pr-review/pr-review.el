@@ -987,6 +987,19 @@ note gives t.  See `pr-review-notes-file-changed-p'."
              (pr-review-notes-file-changed-p (plist-get review :worktree) base tip
                                              (plist-get note :file))))))
 
+(defun pr-review--post-hunks (review state note)
+  "Return the hunks of the pull request of REVIEW in NOTE's file.
+STATE is its `pr-review.eld'.  Only a note on lines that is not
+outdated asks git; another note gives nil.  See
+`pr-review-notes-diff-hunks'."
+  (when (and (pr-review-notes-on-file-p note)
+             (plist-get note :lines)
+             (not (plist-get note :outdated)))
+    (let ((base (pr-review--review-ref review state "base"))
+          (tip (pr-review--review-ref review state "tip")))
+      (and base tip
+           (pr-review-notes-diff-hunks (plist-get review :worktree) base tip note)))))
+
 (defun pr-review--post-notes (review state notes drafts)
   "Post NOTES of REVIEW as comments on its code host, one at a time.
 STATE is its `pr-review.eld'.  NOTES are in batch order.  DRAFTS non-nil
@@ -1009,7 +1022,8 @@ number."
     (while (and notes (not failure))
       (let* ((note (pop notes))
              (comment (pr-review-notes-comment
-                       note (pr-review--post-file-changed-p review state note))))
+                       note (pr-review--post-file-changed-p review state note)
+                       (pr-review--post-hunks review state note))))
         (cl-incf number)
         (condition-case err
             (let ((answer (pr-review-host-post-comment
