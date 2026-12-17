@@ -273,13 +273,15 @@ markers, and nothing after it but spaces."
 Point is at the start of the line.  The line is split at the last
 space before WIDTH; a word longer than WIDTH is split at the first
 space after it, or left whole.  Each continuation line starts with the
-prefix that `pr-review-magit--line-prefix-regexp' gives.  Leaves point
+prefix that `pr-review-magit--line-prefix-regexp' gives, the indent and
+quote markers copied with their text properties.  Leaves point
 at the start of the last part."
   (looking-at pr-review-magit--line-prefix-regexp)
   (let* ((marker (or (match-string-no-properties 2) ""))
          ;; Tabs stay, so the text of a continuation starts at the same
-         ;; column as the text after the list marker.
-         (continuation (concat (match-string-no-properties 1)
+         ;; column as the text after the list marker.  The indent and quote
+         ;; markers keep their properties, so a `>' keeps its face.
+         (continuation (concat (match-string 1)
                                (replace-regexp-in-string "[^\t]" " " marker)))
          (start (- (match-end 0) (point)))
          (done nil))
@@ -344,7 +346,9 @@ are only split, never joined.  A continuation line keeps the indent of
 its list item and the `> ' of a block quote.  Lines of a fenced code
 block and table rows (lines that start with `|') are left alone.
 
-Only newlines and spaces are inserted, with no text properties, so the
+Only newlines, spaces and the indent and quote markers of a
+continuation are inserted.  The markers are copies of those of the
+first line, with their text properties; the rest has none.  So the
 buffer may be fontified before."
   (save-excursion
     (let ((end (copy-marker (or end (point-max))))

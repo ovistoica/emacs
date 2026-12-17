@@ -145,7 +145,15 @@
       (pr-review-magit-wrap-region 20)
       (expect (buffer-string) :to-equal "- The quick brown\n  fox jumps")
       (expect (get-text-property 1 'face) :to-be 'bold)
-      (expect (text-properties-at 18) :to-be nil))))
+      (expect (text-properties-at 18) :to-be nil)))
+
+  (it "gives the quote marker of a continuation the face of the first one"
+    (with-temp-buffer
+      (insert (propertize ">" 'font-lock-face 'shadow) " The quick brown fox jumps")
+      (pr-review-magit-wrap-region 20)
+      (expect (buffer-string) :to-equal "> The quick brown\n> fox jumps")
+      (expect (get-text-property 19 'font-lock-face) :to-be 'shadow)
+      (expect (get-text-property 20 'font-lock-face) :to-be nil))))
 
 (describe "Rendering the description"
   (it "highlights a heading and a bold word with font-lock-face"
