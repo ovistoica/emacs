@@ -379,6 +379,7 @@ ref of the review moved; after it, the worktree and its refs are removed."
 ;; so it is loaded when a refresh first needs it.
 (declare-function pr-review-notes-places "pr-review-notes" (git-dir tip))
 (declare-function pr-review-notes-carry "pr-review-notes" (git-dir directory tip base1 base2))
+(declare-function pr-review-notes-outdated-report "pr-review-notes" (count))
 (declare-function pr-review-notes-restore-places "pr-review-notes" (git-dir places))
 
 (defun pr-review-git--note-places (worktree tip)
@@ -390,9 +391,12 @@ See `pr-review-notes-places'."
 (defun pr-review-git--carry-notes (worktree tip base1 base2)
   "Carry the unsent notes of WORKTREE to the reviewed commit TIP.
 BASE1 and BASE2 are the old and the new merge-base.  See
-`pr-review-notes-carry'."
+`pr-review-notes-carry'.  Return the part of the report that counts
+the notes that became outdated, as `; 2 notes outdated', or the empty
+string."
   (require 'pr-review-notes)
-  (pr-review-notes-carry (pr-review-git-dir worktree) worktree tip base1 base2))
+  (pr-review-notes-outdated-report
+   (pr-review-notes-carry (pr-review-git-dir worktree) worktree tip base1 base2)))
 
 (defun pr-review-git--restore-note-places (worktree places)
   "Put the notes of WORKTREE back to PLACES.
@@ -720,8 +724,9 @@ an interrupted refresh too.  It never rewrites `refs/pr-review/<id>/reviewed'.
 The files move from T1 to T2 (only the paths that differ), `HEAD' to B2,
 the index to NEW, new files become intent-to-add again, the refs move,
 the transient refs go, the unsent notes are carried to T2 (see
-`pr-review-notes-carry'; a note already at T2 stays), and the marker is
-replaced by the facts,
+`pr-review-notes-carry'; a note already at T2 stays, and the report
+gains `; 2 notes outdated' when notes became outdated), and the marker
+is replaced by the facts,
 `:previous-destination' and `:last-refresh'.  It runs with `inhibit-quit'.
 Return (:report TEXT :changed PATHS :removed PATHS :mismatch PATHS)."
   (let* ((inhibit-quit t)
@@ -752,7 +757,8 @@ Return (:report TEXT :changed PATHS :removed PATHS :mismatch PATHS)."
                           (plist-get marker :dest2))
     (pr-review-git-string clone "update-ref" (pr-review-git-ref id "base") b2)
     (pr-review-git--delete-refs clone id '("new-tip" "new-dest"))
-    (pr-review-git--carry-notes worktree t2 (plist-get marker :b1) b2)
+    (setq report (concat report
+                         (pr-review-git--carry-notes worktree t2 (plist-get marker :b1) b2)))
     (pr-review-git-write-state
      state-file
      (apply #'pr-review-git--plist-put
@@ -919,7 +925,7 @@ no history with the pull request, a `user-error'.  Return (:report TEXT
             (pr-review-git-string clone "update-ref" (pr-review-git-ref id "tip") t2)
             (pr-review-git-string clone "update-ref" (pr-review-git-ref id "dest") dest2)
             (pr-review-git-string clone "update-ref" (pr-review-git-ref id "base") b2)
-            (pr-review-git--carry-notes worktree t2 b1 b2)
+            (setq report (concat report (pr-review-git--carry-notes worktree t2 b1 b2)))
             (pr-review-git-write-state
              state-file
              (apply #'pr-review-git--plist-put

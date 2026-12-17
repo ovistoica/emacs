@@ -1132,8 +1132,9 @@ Its value is the id of the note.")
 
 (defun pr-review-magit-insert-notes ()
   "Insert the \"Review notes (N)\" section: the unsent notes of the review.
-Each note is a collapsed child: its place and the first line of its
-instruction; the body holds the full instruction and the code.  Insert
+Each note is a collapsed child: its place, `(outdated)' for an Outdated
+note, and the first line of its instruction; the body holds the full
+instruction and the code.  Insert
 nothing when the review has no unsent note."
   (when-let* ((notes (pr-review-notes-unsent (pr-review-notes-read (pr-review-magit--git-dir)))))
     (magit-insert-section (pr-review-notes)
@@ -1144,6 +1145,9 @@ nothing when the review has no unsent note."
         (magit-insert-section (pr-review-magit-note-section (plist-get note :id) t)
           (magit-insert-heading
             (concat (propertize (pr-review-notes-place note) 'font-lock-face 'magit-filename)
+                    (if (plist-get note :outdated)
+                        (propertize " (outdated)" 'font-lock-face 'warning)
+                      "")
                     "  "
                     (pr-review-magit--first-line (plist-get note :instruction))))
           (pr-review-magit--insert-note-body note)))
@@ -1306,7 +1310,8 @@ during one redraw.  See `pr-review-notes-hunk-lines'."
            (seq-find (lambda (note) (eql (plist-get note :id) id)) notes)))))))
 
 (defun pr-review-magit-draw-notes ()
-  "Show the unsent notes under the stock hunks of this review status buffer.
+  "Show the notes under the stock hunks of this review status buffer.
+They are the notes of `pr-review-notes-under-code'.
 Do it only when `pr-review-show-notes-under-code' is non-nil; else
 remove what was shown.  Only files that a note names are looked at."
   (pr-review-notes-clear-overlays)
@@ -1314,7 +1319,7 @@ remove what was shown.  Only files that a note names are looked at."
               (_ magit-root-section)
               (gitdir (pr-review-magit--git-dir))
               (notes (seq-filter (lambda (note) (plist-get note :lines))
-                                 (pr-review-notes-unsent (pr-review-notes-read gitdir)))))
+                                 (pr-review-notes-under-code (pr-review-notes-read gitdir)))))
     (let ((files (delq nil (mapcan (lambda (note)
                                      (list (plist-get note :file) (plist-get note :old-file)))
                                    notes)))

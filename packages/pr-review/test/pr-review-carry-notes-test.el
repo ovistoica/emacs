@@ -214,6 +214,106 @@ Return the new tip."
         (expect (pr-review-carry-notes-test--place worktree note)
                 :to-equal (list "edited.txt" '(20 . 22) t1)))))
 
+  (it "marks a note on changed lines outdated, keeps its place, and counts it"
+    (pr-review-fixture-with-environment
+      (let* ((t1 (pr-review-fixture-git worktree "rev-parse" "refs/pr-review/1/tip"))
+             (note (pr-review-carry-notes-test--add worktree :file "edited.txt"
+                                                    :lines '(10 . 12)))
+             (moved (pr-review-carry-notes-test--add worktree :file "edited.txt"
+                                                     :lines '(20 . 22)))
+             (t2 (pr-review-carry-notes-test--commit
+                  fixture "pr: changes line 11 and adds a line after 2"
+                  (lambda (agent)
+                    (let ((file (expand-file-name "edited.txt" agent)))
+                      (pr-review-fixture-change-line file "edited" 11 "CHANGED IN V2")
+                      (pr-review-carry-notes-test--insert-lines file 2 1)))))
+             (result (pr-review-git-refresh worktree
+                                            (pr-review-carry-notes-test--facts fixture))))
+        (expect (plist-get result :report) :to-match "; 1 note outdated\\'")
+        (expect (plist-get (plist-get (pr-review-git-read-state
+                                       (pr-review-git-state-file worktree))
+                                      :last-refresh)
+                           :report)
+                :to-equal (plist-get result :report))
+        (expect (pr-review-carry-notes-test--place worktree note)
+                :to-equal (list "edited.txt" '(10 . 12) t1))
+        (expect (plist-get (pr-review-carry-notes-test--note worktree note) :outdated)
+                :to-be t)
+        (expect (pr-review-carry-notes-test--place worktree moved)
+                :to-equal (list "edited.txt" '(21 . 23) t2))
+        (expect (plist-get (pr-review-carry-notes-test--note worktree moved) :outdated)
+                :to-be nil)
+        ;; A later refresh does not remap it, and counts no outdated note.
+        (let* ((outdated (pr-review-carry-notes-test--note worktree note))
+               (t3 (pr-review-carry-notes-test--push-added-hunk fixture))
+               (later (pr-review-git-refresh worktree
+                                             (pr-review-carry-notes-test--facts fixture))))
+          (expect (plist-get later :report) :not :to-match "outdated")
+          (expect (pr-review-carry-notes-test--note worktree note) :to-equal outdated)
+          (expect (pr-review-carry-notes-test--place worktree moved)
+                  :to-equal (list "edited.txt" '(24 . 26) t3))
+          ;; Undo of that refresh leaves the outdated note as it is.
+          (pr-review-git-undo-refresh worktree)
+          (expect (pr-review-carry-notes-test--note worktree note) :to-equal outdated)
+          (expect (pr-review-carry-notes-test--place worktree moved)
+                  :to-equal (list "edited.txt" '(21 . 23) t2))))))
+
+  (it "marks a note outdated when its file is deleted from the pull request"
+    (pr-review-fixture-with-environment
+      (let* ((t1 (pr-review-fixture-git worktree "rev-parse" "refs/pr-review/1/tip"))
+             (note (pr-review-carry-notes-test--add worktree :file "new-file.txt"
+                                                    :status 'new :lines '(3 . 4)))
+             (whole (pr-review-carry-notes-test--add worktree :origin 'file :status 'new
+                                                     :file "new-file.txt" :lines nil)))
+        (pr-review-carry-notes-test--commit
+         fixture "pr: drops new-file.txt"
+         (lambda (agent) (pr-review-fixture-git agent "rm" "-q" "new-file.txt")))
+        (expect (plist-get (pr-review-git-refresh worktree
+                                                  (pr-review-carry-notes-test--facts fixture))
+                           :report)
+                :to-match "; 2 notes outdated\\'")
+        (expect (pr-review-carry-notes-test--place worktree note)
+                :to-equal (list "new-file.txt" '(3 . 4) t1))
+        (expect (pr-review-carry-notes-test--place worktree whole)
+                :to-equal (list "new-file.txt" nil t1))
+        (expect (mapcar (lambda (id)
+                          (plist-get (pr-review-carry-notes-test--note worktree id) :outdated))
+                        (list note whole))
+                :to-equal '(t t)))))
+
+  (it "carries a reopened sent note to the reviewed commit, outdated or not"
+    (pr-review-fixture-with-environment
+      (let* ((git-dir (pr-review-git-dir worktree))
+             (t1 (pr-review-fixture-git worktree "rev-parse" "refs/pr-review/1/tip"))
+             (sent '(:batch 1 :number 1 :target copied :time "2026-12-17T10:00:00+0000"))
+             (moved (pr-review-carry-notes-test--add worktree :file "edited.txt"
+                                                     :lines '(20 . 22) :sent sent))
+             (changed (pr-review-carry-notes-test--add worktree :file "edited.txt"
+                                                       :lines '(10 . 12) :sent sent))
+             (t2 (pr-review-carry-notes-test--commit
+                  fixture "pr: changes line 11 and adds a line after 2"
+                  (lambda (agent)
+                    (let ((file (expand-file-name "edited.txt" agent)))
+                      (pr-review-fixture-change-line file "edited" 11 "CHANGED IN V2")
+                      (pr-review-carry-notes-test--insert-lines file 2 1))))))
+        (pr-review-git-refresh worktree (pr-review-carry-notes-test--facts fixture))
+        (expect (pr-review-carry-notes-test--place worktree moved)
+                :to-equal (list "edited.txt" '(20 . 22) t1))
+        (pr-review-notes-reopen git-dir moved)
+        (pr-review-notes-reopen git-dir changed)
+        (expect (pr-review-carry-notes-test--place worktree moved)
+                :to-equal (list "edited.txt" '(21 . 23) t2))
+        (expect (plist-get (pr-review-carry-notes-test--note worktree moved) :outdated)
+                :to-be nil)
+        (expect (pr-review-carry-notes-test--place worktree changed)
+                :to-equal (list "edited.txt" '(10 . 12) t1))
+        (expect (plist-get (pr-review-carry-notes-test--note worktree changed) :outdated)
+                :to-be t)
+        (expect (seq-filter (lambda (id)
+                              (plist-get (pr-review-carry-notes-test--note worktree id) :sent))
+                            (list moved changed))
+                :to-equal nil))))
+
   (it "carries notes at a restart"
     (pr-review-fixture-with-environment
       (let ((note (pr-review-carry-notes-test--add worktree :file "edited.txt"

@@ -521,23 +521,60 @@ review status buffer and from a source file of the review worktree."
   (interactive)
   (pr-review-note-new t))
 
+(defun pr-review--location-at-point ()
+  "Return the place on a file at point for a note, or nil.
+It is the location of `pr-review-notes-location' for a hunk, a region,
+a file heading or a source line at point.  Nil where a note would be a
+General or Description note, or cannot be written."
+  (when-let* ((location (condition-case nil
+                            (let ((source (pr-review--note-source)))
+                              (pr-review-notes-location (car source) (cdr source)))
+                          (user-error nil))))
+    (and (pr-review-notes-on-file-p location) location)))
+
 (defun pr-review-note-edit ()
   "Edit the instruction of the review note at point, or of a chosen note.
 Saving the edit of a sent note reopens it: the next batch holds it
-again.  Cancelling leaves it sent."
+again, carried to the reviewed commit.  Cancelling leaves it sent.
+
+For an Outdated note, chosen with point on a hunk, a file heading or a
+source line, offer to place it again there, as a new note would be
+placed.  Saving then clears its outdated state; without that, it stays
+outdated."
   (interactive)
   (let* ((review (pr-review--current-review))
          (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (note (pr-review--choose-note review))
-         (id (plist-get note :id)))
+         (id (plist-get note :id))
+         (location (and (plist-get note :outdated)
+                        (pr-review--location-at-point)))
+         (placed (and location
+                      (y-or-n-p "Place note again at point? ")
+                      (pr-review-notes-placed-again
+                       note location
+                       (pr-review-notes-code (plist-get review :worktree) location)
+                       (pr-review--reviewed-commit review)))))
+    (when placed
+      (deactivate-mark))
     (pr-review-notes-compose
-     (pr-review-notes-place note) (pr-review--note-shown-text note) (plist-get note :instruction)
+     (pr-review-notes-place (or placed note)) (pr-review--note-shown-text (or placed note))
+     (plist-get note :instruction)
      (lambda (instruction)
        (let ((stored (or (pr-review-notes-get (plist-get review :git-dir) id)
                          (user-error "Note %d was deleted meanwhile" id))))
          (pr-review-notes-replace (plist-get review :git-dir)
-                                  (pr-review-notes-reopened
-                                   (plist-put (copy-sequence stored) :instruction instruction)))
+                                  (let ((edited (pr-review-notes-reopened
+                                                 (plist-put (if placed
+                                                                (pr-review-notes-placed-again
+                                                                 stored placed
+                                                                 (plist-get placed :code)
+                                                                 (plist-get placed :commit))
+                                                              (copy-sequence stored))
+                                                            :instruction instruction))))
+                                    (if (plist-get stored :sent)
+                                        (pr-review-notes-carry-reopened
+                                         (plist-get review :git-dir) edited)
+                                      edited)))
          (pr-review-magit-refresh-status (plist-get review :worktree))
          (message (if (plist-get stored :sent) "Note %d edited and reopened" "Note %d edited")
                   id))))))
@@ -602,8 +639,8 @@ when the note at point is not sent, or when no note was sent."
 
 (defun pr-review-note-reopen ()
   "Reopen the sent review note at point, or a chosen sent note, unedited.
-The note loses its sent mark and keeps its commit, so the next batch
-holds it again."
+The note loses its sent mark, so the next batch holds it again, and is
+carried to the reviewed commit, so it may become outdated."
   (interactive)
   (let* ((review (pr-review--current-review))
          (_ (pr-review-check-interrupted (plist-get review :worktree)))
@@ -1568,7 +1605,8 @@ notes are shown on the line at point, ask which."
             (plist-get (pr-review-git-review-worktree) :git-dir))))
 
 (defun pr-review--draw-source-notes ()
-  "Show the unsent new-side notes of this source file under their lines.
+  "Show the new-side notes of this source file under their lines.
+They are the notes of `pr-review-notes-under-code'.
 Do it only when `pr-review-show-notes-under-code' is non-nil; else
 remove what was shown."
   (pr-review-notes-clear-overlays)
@@ -1582,7 +1620,7 @@ remove what was shown."
       (save-restriction
         (widen)
         (let ((count (count-lines (point-min) (point-max))))
-          (dolist (note (pr-review-notes-unsent (pr-review-notes-read git-dir)))
+          (dolist (note (pr-review-notes-under-code (pr-review-notes-read git-dir)))
             (let ((lines (plist-get note :lines)))
               (when (and lines
                          (eq (plist-get note :side) 'new)
