@@ -6,6 +6,10 @@ A personal Emacs configuration. This glossary holds the words for the features b
 
 ### Pull request review
 
+**Code host**:
+The service that holds a pull request and its comments, such as Bitbucket Cloud or GitHub.
+_Avoid_: forge (a Magit package), provider, backend
+
 **Review worktree**:
 A second checkout of a repository in which one pull request is reviewed, with the pull request's changes present as unstaged changes.
 _Avoid_: review checkout, PR worktree
@@ -26,8 +30,16 @@ _Avoid_: close, done
 A hunk that the reviewer staged in a **Review worktree** to mark it as read and accepted.
 _Avoid_: approved hunk, staged hunk
 
+**Agent review**:
+A review of the user's own pull request, which an agent implemented. Its **Batches** go to a **Target chat**.
+_Avoid_: self review, own review
+
+**Peer review**:
+A review of a pull request that someone else wrote. Its **Batches** are **posted** to Bitbucket as comments.
+_Avoid_: human review, colleague review, external review
+
 **Review note**:
-The reviewer's instruction, written during a review and addressed to an agent, together with the place in the pull request it is about: a hunk, a line range, a whole file, or a passage of the description. A **General note** has no place.
+The reviewer's text, written during a review and addressed to whoever acts on it: the agent in an **Agent review**, the pull request's author in a **Peer review**. It comes together with the place in the pull request it is about: a hunk, a line range, a whole file, or a passage of the description. A **General note** has no place.
 _Avoid_: comment (reserved for Bitbucket comments), feedback
 
 **Description note**:
@@ -39,12 +51,24 @@ A **Review note** with no place: it is about the pull request as a whole, such a
 _Avoid_: empty note, PR note, free note
 
 **Batch**:
-The **Review notes** of one review that are sent together, as one message, to the **Target chat**, or copied as Markdown.
+The **Review notes** of one review that are sent together: as one message to the **Target chat**, copied as Markdown, or **posted** to Bitbucket.
 _Avoid_: review, feedback, submission
 
+**Post**:
+To send a **Batch** of a **Peer review** to Bitbucket, one comment per **Review note**, each at the place the note is about.
+_Avoid_: publish (Bitbucket's word for making draft comments visible), upload
+
 **Sent note**:
-A **Review note** whose **Batch** was sent to a **Target chat** or copied as Markdown. It stays with the review, with the number it had in its batch, until **Finish**.
+A **Review note** whose **Batch** was sent to a **Target chat**, copied as Markdown, or **posted**. It stays with the review, with the number it had in its batch, until **Finish**.
 _Avoid_: submitted note, done note, old note
+
+**Outdated note**:
+An unsent **Review note** whose lines the pull request's newer commits changed or removed. It keeps the place it was written on; when **posted**, it becomes a comment on the whole file that quotes the code it was about.
+_Avoid_: stale note, broken note
+
+**Verdict**:
+The reviewer's decision on the pull request of a **Peer review**, given on the **Code host**: approve, request changes or decline.
+_Avoid_: status, approval, review result
 
 **Reopen**:
 To make a **Sent note** unsent again, so that it goes out in the next **Batch**.
@@ -59,7 +83,7 @@ The main ECA chat that created the pull request.
 _Avoid_: implement agent, implementer
 
 **Implementing worktree**:
-The worktree that has the pull request's source branch checked out, where the agent of the **Implementing chat** works. A colleague's pull request has none.
+The worktree that has the pull request's source branch checked out, where the agent of the **Implementing chat** works. A **Peer review** has none.
 _Avoid_: implementation worktree, agent worktree, source worktree
 
 **Target chat**:
