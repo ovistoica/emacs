@@ -1924,7 +1924,7 @@ finish did not happen."
   "Finish the review of the current review worktree.
 Remove the review worktree, its private refs and its buffers, so nothing
 is left behind.  Unsent review notes are never lost by accident: submit
-(post, in a peer review), copy or discard them first.  A peer review
+\(post, in a peer review), copy or discard them first.  A peer review
 of an open pull request asks for the verdict before the worktree goes.
 See `pr-review-finish-review'."
   (interactive)
