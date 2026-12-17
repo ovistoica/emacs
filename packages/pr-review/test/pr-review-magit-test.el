@@ -73,7 +73,9 @@
 
   (it "continues a long list item under its text"
     (expect (pr-review-magit-wrap-markdown
-             "- The quick brown fox jumps over the lazy dog.\n  1. One two three four five six seven." 20)
+             (concat "- The quick brown fox jumps over the lazy dog.\n"
+                     "  1. One two three four five six seven.")
+             20)
             :to-equal (concat "- The quick brown\n  fox jumps over the\n  lazy dog.\n"
                               "  1. One two three\n     four five six\n     seven.")))
 
