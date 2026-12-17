@@ -76,6 +76,17 @@ FACTS are its facts.  Return nil to fetch the branches :source and
 :destination of FACTS, else (:fetch-source S :fetch-destination D), what
 to fetch in their place, such as full SHAs.  A failure is a `user-error'.")
 
+(cl-defgeneric pr-review-host-post-comment (host workspace repo id place body drafts)
+  "Post one comment with BODY on pull request ID of WORKSPACE/REPO on HOST.
+PLACE is a neutral place: nil for the pull request, (:file F) for a
+whole file, or (:file F :side SIDE :first N :last M) for lines N to M
+of F on SIDE, `new' or `old'; see `pr-review-notes-comment-place'.
+With DRAFTS non-nil, ask for a draft comment, which only its author
+sees until it is published on the host.  Return (:id ID :link LINK
+:pending PENDING): the comment's id, its link in the browser and
+whether it is still a draft.  A failure signals a
+`pr-review-host-error' with the data (:kind KIND :err TEXT :path WHAT).")
+
 (cl-defgeneric pr-review-host-error-message (host id what text)
   "Return the `user-error' text for pull request ID when WHAT failed on HOST.
 WHAT names the step, such as \"fetch\" or \"Bitbucket request\".  TEXT is

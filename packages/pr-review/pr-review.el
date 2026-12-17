@@ -559,10 +559,19 @@ General or Description note, or cannot be written."
                           (user-error nil))))
     (and (pr-review-notes-on-file-p location) location)))
 
+(defun pr-review--refuse-posted (note)
+  "Signal a `user-error' when NOTE was posted to a code host.
+A posted comment is edited on the code host; reopening it would post it
+twice."
+  (when (pr-review-notes-posted-p note)
+    (user-error "Posted to %s: edit it there"
+                (pr-review-host-name (plist-get (plist-get note :sent) :target)))))
+
 (defun pr-review-note-edit ()
   "Edit the instruction of the review note at point, or of a chosen note.
 Saving the edit of a sent note reopens it: the next batch holds it
-again, carried to the reviewed commit.  Cancelling leaves it sent.
+again, carried to the reviewed commit.  Cancelling leaves it sent.  A
+note posted to the code host is refused: edit it there.
 
 For an Outdated note, chosen with point on a hunk, a file heading or a
 source line, offer to place it again there, as a new note would be
@@ -572,6 +581,7 @@ outdated."
   (let* ((review (pr-review--current-review))
          (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (note (pr-review--choose-note review))
+         (_ (pr-review--refuse-posted note))
          (id (plist-get note :id))
          (location (and (plist-get note :outdated)
                         (pr-review--location-at-point)))
@@ -623,15 +633,18 @@ outdated."
 A note on the new side visits the file of the review worktree.  A note
 on the old side visits the file in `HEAD', the merge-base, read-only.
 A General note visits the header of the review status buffer, a
-Description note its quote in the description there."
+Description note its quote in the description there.  A note posted to
+the code host opens its comment with `browse-url'."
   (interactive)
   (let* ((review (pr-review--current-review))
          (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (note (pr-review--choose-note review))
          (lines (plist-get note :lines))
          (worktree (plist-get review :worktree))
-         (default-directory worktree))
+         (default-directory worktree)
+         (link (plist-get (plist-get note :sent) :comment-link)))
     (pcase (pr-review-notes-kind note)
+      ((guard link) (browse-url link))
       ('general (pr-review-magit-visit-header worktree))
       ('description (pr-review-magit-visit-description worktree (plist-get note :quote)))
       (_
@@ -667,11 +680,13 @@ when the note at point is not sent, or when no note was sent."
 (defun pr-review-note-reopen ()
   "Reopen the sent review note at point, or a chosen sent note, unedited.
 The note loses its sent mark, so the next batch holds it again, and is
-carried to the reviewed commit, so it may become outdated."
+carried to the reviewed commit, so it may become outdated.  A note
+posted to the code host is refused: edit it there."
   (interactive)
   (let* ((review (pr-review--current-review))
          (_ (pr-review-check-interrupted (plist-get review :worktree)))
          (note (pr-review--choose-sent-note review))
+         (_ (pr-review--refuse-posted note))
          (id (plist-get note :id)))
     (pr-review-notes-reopen (plist-get review :git-dir) id)
     (pr-review-magit-refresh-status (plist-get review :worktree))
@@ -911,9 +926,158 @@ target `copied'.  Return the batch number."
              (if (cdr (plist-get batch :ids)) "notes" "note"))
     number))
 
+;;;; Posting
+
+;; In a peer review, the unsent notes are posted to the code host, one
+;; comment per note.  `pr-review-post-batch' is the whole flow: the
+;; guards, the choice and the posting.
+
+(defconst pr-review-post-choices
+  '(("Post as drafts" . drafts)
+    ("Post and publish now" . published)
+    ("Copy as Markdown" . copy))
+  "The choices of a submit in a peer review, with their :post-mode.")
+
+(defun pr-review-post-default (state)
+  "Return the default choice of a submit in the review whose state is STATE.
+STATE is `pr-review.eld'.  It is the choice of its :post-mode, the last
+choice made in the review, else `Post as drafts'."
+  (or (car (rassq (plist-get state :post-mode) pr-review-post-choices))
+      (caar pr-review-post-choices)))
+
+(defun pr-review--post-check-current (review state)
+  "Signal a `user-error' when the pull request of REVIEW has newer commits.
+STATE is its `pr-review.eld'.  The pull request is read through the
+code host; its source commit must be the reviewed commit."
+  (let* ((host (pr-review-host-of state))
+         (id (plist-get state :id))
+         (facts (pr-review--read-pull-request host (plist-get state :workspace)
+                                              (plist-get state :repo) id))
+         (hash (plist-get facts :source-hash))
+         (reviewed (pr-review--review-ref review state "tip")))
+    (unless (and (stringp hash) (stringp reviewed) (string-prefix-p hash reviewed))
+      ;; The text ends with a period, so it goes through "%s".
+      (user-error "%s" (format "#%s has new commits on %s. Type R to refresh, then submit."
+                               id (pr-review-host-name host))))))
+
+(defun pr-review--post-choose (review state)
+  "Ask how to submit the notes of REVIEW, and store the answer as :post-mode.
+STATE is its `pr-review.eld'.  Return `drafts', `published' or `copy'."
+  (let* ((default (pr-review-post-default state))
+         (answer (completing-read
+                  (format-prompt "Post the notes of #%s" default (plist-get state :id))
+                  (mapcar #'car pr-review-post-choices) nil t nil nil default))
+         (mode (cdr (assoc answer pr-review-post-choices)))
+         (file (pr-review-git-state-file-in (plist-get review :git-dir))))
+    (pr-review-git-write-state file (plist-put (pr-review-git-read-state file)
+                                               :post-mode mode))
+    mode))
+
+(defun pr-review--post-error-text (err)
+  "Return the first line of the error ERR of a failed post."
+  (or (and (memq 'pr-review-host-error (get (car err) 'error-conditions))
+           (car (split-string (or (plist-get (cdr err) :err) "") "\n" t "[ \t]+")))
+      (error-message-string err)))
+
+(defun pr-review--post-file-changed-p (review state note)
+  "Return non-nil when the pull request of REVIEW still changes NOTE's file.
+STATE is its `pr-review.eld'.  Only an Outdated note asks git; another
+note gives t.  See `pr-review-notes-file-changed-p'."
+  (or (not (plist-get note :outdated))
+      (let ((base (pr-review--review-ref review state "base"))
+            (tip (pr-review--review-ref review state "tip")))
+        (and base tip
+             (pr-review-notes-file-changed-p (plist-get review :worktree) base tip
+                                             (plist-get note :file))))))
+
+(defun pr-review--post-notes (review state notes drafts)
+  "Post NOTES of REVIEW as comments on its code host, one at a time.
+STATE is its `pr-review.eld'.  NOTES are in batch order.  DRAFTS non-nil
+asks for draft comments.  Each note is marked sent as soon as its
+comment lands; all share one new batch number.  On the first failure,
+stop and signal a `user-error' that names the note; the rest stay
+unsent.  When drafts were asked for and the host published some
+comments at once, show a warning that names them.  Return the batch
+number."
+  (let* ((git-dir (plist-get review :git-dir))
+         (host (pr-review-host-of state))
+         (name (pr-review-host-name host))
+         (id (plist-get state :id))
+         (mode-text (if drafts "drafts" "published"))
+         (title (format "%s (%s)" name mode-text))
+         (stamp (format-time-string "%FT%T%:z"))
+         (total (length notes))
+         (number 0)
+         batch published failure)
+    (while (and notes (not failure))
+      (let* ((note (pop notes))
+             (comment (pr-review-notes-comment
+                       note (pr-review--post-file-changed-p review state note))))
+        (cl-incf number)
+        (condition-case err
+            (let ((answer (pr-review-host-post-comment
+                           host (plist-get state :workspace) (plist-get state :repo) id
+                           (plist-get comment :place) (plist-get comment :body) drafts)))
+              (unless batch
+                (setq batch (pr-review-notes-next-batch git-dir)))
+              (pr-review-notes-mark-one-sent
+               git-dir (plist-get note :id)
+               (list :batch batch :number number :time stamp :target host
+                     :target-title title :comment-id (plist-get answer :id)
+                     :comment-link (plist-get answer :link)
+                     :pending (plist-get answer :pending)))
+              (when (and drafts (not (plist-get answer :pending)))
+                (push (format "note %d (%s)" number (pr-review-notes-place note))
+                      published)))
+          (error (setq failure (list number note err))))))
+    (pr-review-magit-refresh-status (plist-get review :worktree))
+    (when published
+      (display-warning
+       'pr-review
+       (format "#%s: %s published %d %s at once, though drafts were asked for: %s. %s"
+               id name (length published) (if (cdr published) "comments" "comment")
+               (string-join (nreverse published) ", ") "The author sees them.")
+       :warning))
+    (when failure
+      (pcase-let ((`(,position ,note ,err) failure))
+        (user-error "%s" (format "#%s: note %d (%s) not posted: %s. %d of %d posted."
+                                 id position (pr-review-notes-place note)
+                                 (pr-review--post-error-text err) (1- position) total))))
+    (message "Batch %d posted to %s as %s: %d %s" batch name mode-text total
+             (if (= total 1) "comment" "comments"))
+    batch))
+
+(defun pr-review-post-batch (review)
+  "Post the unsent notes of the peer REVIEW to its code host.
+REVIEW is a plist of `pr-review--current-review'.  Refuse when no note
+is unsent, and when the pull request has commits newer than the
+reviewed commit.  Then ask: post as drafts, post and publish now, or
+copy as Markdown; the default is the last choice of the review.  Post
+one comment per note, in batch order (see `pr-review--post-notes').
+
+Return (:mode MODE :batch N): MODE is `drafts', `published' or `copy',
+N the batch number.  A refusal and a failed post signal a `user-error',
+so a caller such as the finish stops there."
+  (let* ((git-dir (plist-get review :git-dir))
+         (state (pr-review-git-read-state (pr-review-git-state-file-in git-dir)))
+         (notes (pr-review-notes-batch-sort
+                 (pr-review-notes-unsent (pr-review-notes-read git-dir)))))
+    (unless notes
+      (user-error "No unsent review notes"))
+    (pr-review--post-check-current review state)
+    (let ((mode (pr-review--post-choose review state)))
+      (list :mode mode
+            :batch (if (eq mode 'copy)
+                       (pr-review--copy-batch review (pr-review--unsent-batch review))
+                     (pr-review--post-notes review state notes (eq mode 'drafts)))))))
+
 ;;;###autoload
 (defun pr-review-submit ()
-  "Send the unsent review notes of this review as one batch to the target chat.
+  "Send the unsent review notes of this review as one batch.
+In a peer review, post them to the code host, one comment per note;
+see `pr-review-post-batch'.
+
+In an agent review, send them to the target chat.
 The batch opens in ECA's compose buffer of the target chat, after the
 chat's draft; `eca-chat-compose-send' there sends it and its notes
 become sent notes, `eca-chat-compose-cancel' gives the draft back and
@@ -926,18 +1090,25 @@ once.  The next batch holds only notes written or reopened after it."
   (interactive)
   (let ((review (pr-review--current-review)))
     (pr-review-check-interrupted (plist-get review :worktree))
-    (let* ((batch (pr-review--unsent-batch review))
-           (records (and (pr-review-magit-eca-available-p t)
-                         (pr-review--chat-records review)))
-           (target (plist-get (pr-review--chat-state review) :target-chat))
-           (record (or (and target
-                            (seq-find (lambda (record) (equal (plist-get record :id) target))
-                                      records))
-                       (and records (pr-review--choose-chat review records t)))))
-      (if (or (null record) (eq record 'copy))
-          (pr-review--copy-batch review batch)
-        (pr-review--attach review record)
-        (pr-review--send-to-chat review batch record)))))
+    (if (eq (pr-review--kind review) 'peer)
+        (pr-review-post-batch review)
+      (pr-review--submit-to-chat review))))
+
+(defun pr-review--submit-to-chat (review)
+  "Send the unsent notes of the agent REVIEW as one batch to its target chat.
+See `pr-review-submit'."
+  (let* ((batch (pr-review--unsent-batch review))
+         (records (and (pr-review-magit-eca-available-p t)
+                       (pr-review--chat-records review)))
+         (target (plist-get (pr-review--chat-state review) :target-chat))
+         (record (or (and target
+                          (seq-find (lambda (record) (equal (plist-get record :id) target))
+                                    records))
+                     (and records (pr-review--choose-chat review records t)))))
+    (if (or (null record) (eq record 'copy))
+        (pr-review--copy-batch review batch)
+      (pr-review--attach review record)
+      (pr-review--send-to-chat review batch record))))
 
 ;;;; Target chat
 

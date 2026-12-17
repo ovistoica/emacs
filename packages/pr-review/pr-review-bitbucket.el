@@ -157,13 +157,23 @@ merged or declined it)."
     (json-parse-string text :object-type 'alist :array-type 'list
                        :null-object nil :false-object nil)))
 
-(defun pr-review-bitbucket--finish (path out err exit callback)
-  "Log the `bkt' call of PATH and pass its result to CALLBACK.
-OUT and ERR are its output and error output, EXIT its exit code or a
-string that says why it ended.  CALLBACK gets the parsed JSON and nil, or
-nil and the error plist (:kind KIND :err ERR :path PATH)."
-  (pr-review-git-log default-directory (list pr-review-bitbucket-program "api" path) exit err)
-  (let (result error)
+(defun pr-review-bitbucket--arguments (path method body)
+  "Return the arguments of `bkt' for `bkt api PATH'.
+METHOD and BODY, when non-nil, add `-X METHOD --input BODY'."
+  (append (list "api" path)
+          (when method (list "-X" method))
+          (when body (list "--input" body))))
+
+(defun pr-review-bitbucket--finish (arguments out err exit callback)
+  "Log the `bkt' call with ARGUMENTS and pass its result to CALLBACK.
+ARGUMENTS are those of `pr-review-bitbucket--arguments'; the second is
+the API path.  OUT and ERR are its output and error output, EXIT its
+exit code or a string that says why it ended.  CALLBACK gets the parsed
+JSON and nil, or nil and the error plist (:kind KIND :err ERR :path
+PATH)."
+  (pr-review-git-log default-directory (cons pr-review-bitbucket-program arguments) exit err)
+  (let ((path (cadr arguments))
+        result error)
     (if (eql exit 0)
         (condition-case parse-error
             (setq result (pr-review-bitbucket--parse-json out))
@@ -174,10 +184,11 @@ nil and the error plist (:kind KIND :err ERR :path PATH)."
       (setq error (list :kind (pr-review-bitbucket-error-kind err) :err err :path path)))
     (funcall callback result error)))
 
-(defun pr-review-bitbucket--start (path callback)
-  "Start `bkt api PATH' and return its process.
-CALLBACK is called as in `pr-review-bitbucket--finish' when the process
-ends or after `pr-review-bitbucket-timeout' seconds."
+(defun pr-review-bitbucket--start (arguments callback)
+  "Start `bkt' with ARGUMENTS and return its process.
+ARGUMENTS are those of `pr-review-bitbucket--arguments'.  CALLBACK is
+called as in `pr-review-bitbucket--finish' when the process ends or
+after `pr-review-bitbucket-timeout' seconds."
   (let* ((default-directory (expand-file-name "~/"))
          (program (or (executable-find pr-review-bitbucket-program)
                       (user-error "Cannot find `%s' on `exec-path'"
@@ -194,8 +205,9 @@ ends or after `pr-review-bitbucket-timeout' seconds."
            :noquery t
            ;; The error output goes to a file, so that all of it is there
            ;; when the sentinel runs.
-           :command (list "sh" "-c" "exec \"$0\" api \"$1\" 2>\"$2\""
-                          program path err-file)
+           :command (append (list "sh" "-c" "e=$1; shift; exec \"$@\" 2>\"$e\""
+                                  "sh" err-file program)
+                            arguments)
            :sentinel
            (lambda (process _event)
              (unless (process-live-p process)
@@ -208,11 +220,11 @@ ends or after `pr-review-bitbucket-timeout' seconds."
                  (delete-file err-file)
                  (if timed-out
                      (pr-review-bitbucket--finish
-                      path "" (format "bkt timed out after %s s\n%s"
-                                      pr-review-bitbucket-timeout err)
+                      arguments "" (format "bkt timed out after %s s\n%s"
+                                           pr-review-bitbucket-timeout err)
                       "timeout" callback)
                    (pr-review-bitbucket--finish
-                    path out err (process-exit-status process) callback))))))))
+                    arguments out err (process-exit-status process) callback))))))))
     (setq timer (run-at-time pr-review-bitbucket-timeout nil
                              (lambda ()
                                (when (process-live-p process)
@@ -220,9 +232,11 @@ ends or after `pr-review-bitbucket-timeout' seconds."
                                  (delete-process process)))))
     process))
 
-(defun pr-review-bitbucket--api (path &optional callback)
+(defun pr-review-bitbucket--api (path &optional callback method body)
   "Run `bkt api PATH' and return its parsed JSON.
 PATH is an API path such as `/repositories/<ws>/<repo>/pullrequests/<id>'.
+METHOD, such as \"POST\", and BODY, a JSON string, are sent with
+`-X METHOD --input BODY'; without them the call is a GET.
 Objects become alists with symbol keys, arrays lists, null and false nil.
 A call that fails or runs longer than `pr-review-bitbucket-timeout'
 seconds signals `pr-review-bitbucket-error' with the data
@@ -236,10 +250,11 @@ plist.
 This is the only function that runs `bkt'.  The command line and the
 error output go to `*pr-review-log*'."
   (if callback
-      (pr-review-bitbucket--start path callback)
+      (pr-review-bitbucket--start (pr-review-bitbucket--arguments path method body) callback)
     (let* ((outcome nil)
            (process (pr-review-bitbucket--start
-                     path (lambda (result error) (setq outcome (list result error))))))
+                     (pr-review-bitbucket--arguments path method body)
+                     (lambda (result error) (setq outcome (list result error))))))
       (unwind-protect
           (while (not outcome)
             (accept-process-output process 0.05))
@@ -342,6 +357,46 @@ another, return nil: its branches are fetched.  A failed expansion is a
       (list :fetch-source (funcall expand (plist-get facts :source-hash))
             :fetch-destination (funcall expand (plist-get facts :destination-hash))))))
 
+;;;; Comments
+
+;; Not `bkt pr comment': on Cloud it has no range and no comment on a
+;; whole file.
+
+(defun pr-review-bitbucket-comment-request (place body drafts)
+  "Return the JSON object that posts a comment with BODY at PLACE.
+PLACE is a neutral place of `pr-review-host-post-comment'.  The object
+is an alist for `json-serialize': `content.raw' is BODY; PLACE nil
+gives no `inline', (:file F) `inline.path' alone, lines N to M on the
+new side `inline.to' M (and `start_to' N when N < M), on the old side
+`inline.from' M (and `start_from' N).  DRAFTS adds `\"pending\": true'.
+This function is pure."
+  (let* ((file (plist-get place :file))
+         (first (plist-get place :first))
+         (last (plist-get place :last))
+         (old (eq (plist-get place :side) 'old))
+         (inline (when file
+                   (append (list (cons 'path file))
+                           (when last
+                             (list (cons (if old 'from 'to) last)))
+                           (when (and first last (< first last))
+                             (list (cons (if old 'start_from 'start_to) first)))))))
+    (append (list (list 'content (cons 'raw body)))
+            (when inline (list (cons 'inline inline)))
+            (when drafts (list (cons 'pending t))))))
+
+(defun pr-review-bitbucket-post-comment (workspace repo id place body drafts)
+  "Post a comment with BODY at PLACE on pull request ID of WORKSPACE/REPO.
+See `pr-review-host-post-comment' for PLACE, DRAFTS and the value.  The
+call is `POST /repositories/<ws>/<repo>/pullrequests/<id>/comments',
+synchronous.  A failure signals `pr-review-bitbucket-error'."
+  (let ((json (pr-review-bitbucket--api
+               (format "/repositories/%s/%s/pullrequests/%s/comments" workspace repo id)
+               nil "POST"
+               (json-serialize (pr-review-bitbucket-comment-request place body drafts)))))
+    (list :id (pr-review-bitbucket--get json 'id)
+          :link (pr-review-bitbucket--get json 'links 'html 'href)
+          :pending (and (pr-review-bitbucket--get json 'pending) t))))
+
 ;;;; The adapter
 
 (cl-defmethod pr-review-host-name ((_host (eql bitbucket)))
@@ -386,6 +441,12 @@ FACTS are its facts."
 (cl-defmethod pr-review-host-fetch-refspecs ((_host (eql bitbucket)) workspace repo id facts)
   "Return `pr-review-bitbucket--fetch-refspecs' of WORKSPACE, REPO, ID and FACTS."
   (pr-review-bitbucket--fetch-refspecs workspace repo id facts))
+
+(cl-defmethod pr-review-host-post-comment ((_host (eql bitbucket)) workspace repo id
+                                           place body drafts)
+  "Post BODY at PLACE on pull request ID of WORKSPACE/REPO, as a draft with DRAFTS.
+See `pr-review-bitbucket-post-comment'."
+  (pr-review-bitbucket-post-comment workspace repo id place body drafts))
 
 (cl-defmethod pr-review-host-error-message ((_host (eql bitbucket)) id what text)
   "Return `pr-review-bitbucket-error-message' of ID, WHAT and TEXT."
