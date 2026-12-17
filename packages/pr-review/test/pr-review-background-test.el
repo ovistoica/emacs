@@ -22,12 +22,9 @@
   "A reviewed commit.")
 
 (defun pr-review-background-test--object (state hash &optional closed-by)
-  "Return a pull request API object in STATE with source HASH.
+  "Return the facts of a pull request in STATE with source HASH.
 CLOSED-BY is the display name of who merged or declined it."
-  `((id . 14593)
-    (state . ,state)
-    (source (commit (hash . ,hash)))
-    ,@(when closed-by `((closed_by (display_name . ,closed-by))))))
+  (list :state state :source-hash hash :closed-by closed-by))
 
 (describe "pr-review-background-check-text"
   (it "says nothing for an open pull request at the reviewed commit"

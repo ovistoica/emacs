@@ -144,13 +144,52 @@
                             (repository (full_name . "ohanainc/kapital")))))
             :to-equal '(:title "Change report part currencies"
                         :author "Ovi Stoica"
+                        :author-id "{x}"
                         :description "Line one\nLine two"
                         :state "OPEN"
                         :source "CHM-881-currencies"
                         :destination "main"
                         :source-hash "0123456789ab"
                         :destination-hash "ba9876543210"
-                        :source-repository "ohanainc/kapital"))))
+                        :source-repository "ohanainc/kapital"
+                        :closed-by nil)))
+
+  (it "names who closed a merged or declined pull request"
+    (expect (plist-get (pr-review-bitbucket-pull-request-facts
+                        '((state . "MERGED") (closed_by (display_name . "Ann Lee"))))
+                       :closed-by)
+            :to-equal "Ann Lee")))
+
+(describe "The Bitbucket adapter"
+  (it "reads the current user as the uuid of GET /user"
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value '((display_name . "Ovi Stoica") (uuid . "{u-1}")))
+    (expect (pr-review-host-current-user 'bitbucket) :to-equal "{u-1}")
+    (expect 'pr-review-bitbucket--api :to-have-been-called-with "/user"))
+
+  (it "gives the facts of a pull request, with the author id"
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value '((state . "OPEN") (author (display_name . "A") (uuid . "{a}"))))
+    (let ((facts (pr-review-host-pull-request 'bitbucket "ws" "repo" 7)))
+      (expect (plist-get facts :author-id) :to-equal "{a}")
+      (expect (plist-get facts :state) :to-equal "OPEN"))
+    (expect 'pr-review-bitbucket--api
+            :to-have-been-called-with "/repositories/ws/repo/pullrequests/7"))
+
+  (it "passes the facts to the callback of an asynchronous read"
+    (let (got)
+      (spy-on 'pr-review-bitbucket--api
+              :and-call-fake (lambda (_path callback)
+                               (funcall callback '((state . "OPEN") (author (uuid . "{a}")))
+                                        nil)))
+      (pr-review-host-pull-request 'bitbucket "ws" "repo" 7
+                                   (lambda (facts error) (setq got (list facts error))))
+      (expect (plist-get (car got) :author-id) :to-equal "{a}")
+      (expect (cadr got) :to-be nil)))
+
+  (it "signals an error of the code host seam"
+    (expect (get 'pr-review-bitbucket-error 'error-conditions)
+            :to-contain 'pr-review-host-error)))
 
 (describe "pr-review-bitbucket-full-sha"
   (it "expands a short hash through the commit endpoint of the repository"

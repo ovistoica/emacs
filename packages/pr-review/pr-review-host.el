@@ -1,0 +1,126 @@
+;;; pr-review-host.el --- The code host seam of pr-review -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Every operation of pr-review on a code host, such as Bitbucket, goes
+;; through the generic functions here.  Each takes the host symbol first,
+;; and each host is an adapter of `(eql HOST)' methods:
+;; `pr-review-bitbucket' is the Bitbucket adapter.  This module holds the
+;; generics and the host registry; it calls no host and does not run `bkt'.
+;;
+;; The facts plist of a pull request is what shared code reads of it,
+;; never the host's JSON: :title, :author, :author-id, :description,
+;; :state ("OPEN", "MERGED", "DECLINED" or a state pr-review refuses),
+;; :source and :destination (branch names), :source-hash and
+;; :destination-hash (short hashes), :source-repository and :closed-by
+;; (the name of who merged or declined it).
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'seq)
+(require 'subr-x)
+
+(defcustom pr-review-hosts '(bitbucket)
+  "The code hosts whose pull request links pr-review reads, in order.
+Parsing a link tries each host in turn; the first that parses it owns
+the link.  Each host is a symbol with methods of the generics of
+`pr-review-host'."
+  :type '(repeat symbol)
+  :group 'pr-review)
+
+(define-error 'pr-review-host-error "Code host request failed")
+
+(defun pr-review-host-of (state)
+  "Return the code host of the review whose `pr-review.eld' is STATE.
+It is the symbol of :host; a review without it is a Bitbucket review."
+  (or (plist-get state :host) 'bitbucket))
+
+;;;; The generics
+
+(cl-defgeneric pr-review-host-name (host)
+  "Return the name of HOST for a user, such as \"Bitbucket\".")
+
+(cl-defgeneric pr-review-host-parse-link (host text)
+  "Parse TEXT as the link of a pull request of HOST.
+Return (:workspace WS :repo REPO :id ID), with ID a number, or nil.")
+
+(cl-defgeneric pr-review-host-link (host workspace repo id)
+  "Return the canonical link of pull request ID of WORKSPACE/REPO on HOST.")
+
+(cl-defgeneric pr-review-host-origin-names-p (host url workspace repo)
+  "Return non-nil when the remote URL names WORKSPACE/REPO of HOST.
+It chooses the local clone of a pull request.")
+
+(cl-defgeneric pr-review-host-pull-request (host workspace repo id &optional callback)
+  "Read pull request ID of WORKSPACE/REPO from HOST and return its facts.
+The facts are a plist; see the Commentary of `pr-review-host'.  A failed
+read signals a `pr-review-host-error' with the data
+\(:kind KIND :err TEXT :path WHAT).  With CALLBACK, read asynchronously
+and return the process or nil; CALLBACK gets the facts and nil, or nil
+and the error data.")
+
+(cl-defgeneric pr-review-host-current-user (host)
+  "Return the id of the user authenticated on HOST.
+It compares with the :author-id of the facts.  A failed read signals a
+`pr-review-host-error'.")
+
+(cl-defgeneric pr-review-host-check (host workspace repo id facts)
+  "Signal a `user-error' when pull request ID of WORKSPACE/REPO is not reviewable.
+FACTS are its facts from HOST.  It runs before open and refresh: a pull
+request from a fork, or in a state pr-review does not know, is refused.")
+
+(cl-defgeneric pr-review-host-fetch-refspecs (host workspace repo id facts)
+  "Return what to fetch for pull request ID of WORKSPACE/REPO on HOST.
+FACTS are its facts.  Return nil to fetch the branches :source and
+:destination of FACTS, else (:fetch-source S :fetch-destination D), what
+to fetch in their place, such as full SHAs.  A failure is a `user-error'.")
+
+(cl-defgeneric pr-review-host-error-message (host id what text)
+  "Return the `user-error' text for pull request ID when WHAT failed on HOST.
+WHAT names the step, such as \"fetch\" or \"Bitbucket request\".  TEXT is
+the error output of the step: the :err of a `pr-review-host-error', or
+the error output of git.")
+
+;;;; The registry
+
+(defun pr-review-host-read-link (text)
+  "Parse TEXT as a pull request link of a host of `pr-review-hosts'.
+Try each host in order; the first that parses TEXT owns it.  Return
+\(:host HOST :workspace WS :repo REPO :id ID), or nil."
+  (seq-some (lambda (host)
+              (when-let* ((parsed (pr-review-host-parse-link host text)))
+                (cons :host (cons host parsed))))
+            pr-review-hosts))
+
+(defun pr-review-host-choose-clones (host candidates workspace repo &optional overrides)
+  "Return the clones among CANDIDATES that belong to WORKSPACE/REPO of HOST.
+CANDIDATES is a list of (DIRECTORY . ORIGIN-URL); ORIGIN-URL may be nil.
+OVERRIDES is an alist from \"<ws>/<repo>\" to a clone directory, as
+`pr-review-clone-directories'.  When it names WORKSPACE/REPO, return a
+list of that one directory.  Otherwise return the directories whose
+ORIGIN-URL names WORKSPACE/REPO (see `pr-review-host-origin-names-p'),
+in the order of CANDIDATES."
+  (if-let* ((override (assoc (concat workspace "/" repo) overrides)))
+      (list (cdr override))
+    (mapcar #'car
+            (seq-filter (lambda (candidate)
+                          (pr-review-host-origin-names-p
+                           host (cdr candidate) workspace repo))
+                        candidates))))
+
+(defconst pr-review-host--word-separators "[][[:space:]\"'<>(){}`]+"
+  "Regexp of the characters around a link inside a text.")
+
+(defun pr-review-host-find-link (text)
+  "Return the first pull request link inside TEXT, or nil.
+TEXT is cut at whitespace, quotes and brackets; the first piece that
+`pr-review-host-read-link' parses, as it is or without the punctuation
+that ends a sentence, is the link."
+  (seq-some (lambda (piece)
+              (seq-find #'pr-review-host-read-link
+                        (list piece (string-trim-right piece "[.,;:!?]+"))))
+            (split-string text pr-review-host--word-separators t)))
+
+(provide 'pr-review-host)
+;;; pr-review-host.el ends here

@@ -1,16 +1,19 @@
-;;; pr-review-bitbucket.el --- Bitbucket side of pr-review -*- lexical-binding: t; -*-
+;;; pr-review-bitbucket.el --- The Bitbucket adapter of pr-review -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 
-;; Parsing a pull request link, choosing the clone, every `bkt' call and the
-;; sorting of `bkt' and fetch errors into kinds.  `bkt' runs only through
-;; `pr-review-bitbucket--api'.
+;; The Bitbucket adapter: the `(eql bitbucket)' methods of the code host
+;; seam `pr-review-host'.  Parsing a pull request link, choosing the clone,
+;; every `bkt' call, the facts of a pull request, the fork and state checks,
+;; and the sorting of `bkt' and fetch errors into kinds.  `bkt' runs only
+;; through `pr-review-bitbucket--api'.
 
 ;;; Code:
 
 (require 'seq)
 (require 'subr-x)
 (require 'pr-review-git)
+(require 'pr-review-host)
 
 (defun pr-review-bitbucket-parse-link (text)
   "Parse TEXT as the link of a Bitbucket pull request.
@@ -48,19 +51,9 @@ checked.  The comparison ignores case."
                          (string-trim url)))))
 
 (defun pr-review-bitbucket-choose-clones (candidates workspace repo &optional overrides)
-  "Return the clones among CANDIDATES that belong to WORKSPACE/REPO.
-CANDIDATES is a list of (DIRECTORY . ORIGIN-URL); ORIGIN-URL may be nil.
-OVERRIDES is an alist from \"<ws>/<repo>\" to a clone directory, as
-`pr-review-clone-directories'.  When it names WORKSPACE/REPO, return a
-list of that one directory.  Otherwise return the directories whose
-ORIGIN-URL names WORKSPACE/REPO, in the order of CANDIDATES."
-  (if-let* ((override (assoc (concat workspace "/" repo) overrides)))
-      (list (cdr override))
-    (mapcar #'car
-            (seq-filter (lambda (candidate)
-                          (pr-review-bitbucket-origin-names-p
-                           (cdr candidate) workspace repo))
-                        candidates))))
+  "Return the clones among CANDIDATES that belong to WORKSPACE/REPO on Bitbucket.
+See `pr-review-host-choose-clones' for CANDIDATES and OVERRIDES."
+  (pr-review-host-choose-clones 'bitbucket candidates workspace repo overrides))
 
 ;;;; Error kinds
 
@@ -125,19 +118,23 @@ and quotes the first line of STDERR."
   "Return the facts of a pull request from JSON, its API object.
 JSON is the alist that `pr-review-bitbucket--api' returns for
 `/repositories/<ws>/<repo>/pullrequests/<id>'.  The result is a plist
-with :title, :author, :description, :state, :source and :destination
-\(branch names), :source-hash, :destination-hash (short hashes) and
-:source-repository (the full name of the source repository)."
+with :title, :author, :author-id (the account uuid of the author),
+:description, :state, :source and :destination (branch names),
+:source-hash, :destination-hash (short hashes), :source-repository (the
+full name of the source repository) and :closed-by (the name of who
+merged or declined it)."
   (let ((get (apply-partially #'pr-review-bitbucket--get json)))
     (list :title (funcall get 'title)
           :author (funcall get 'author 'display_name)
+          :author-id (funcall get 'author 'uuid)
           :description (funcall get 'description)
           :state (funcall get 'state)
           :source (funcall get 'source 'branch 'name)
           :destination (funcall get 'destination 'branch 'name)
           :source-hash (funcall get 'source 'commit 'hash)
           :destination-hash (funcall get 'destination 'commit 'hash)
-          :source-repository (funcall get 'source 'repository 'full_name))))
+          :source-repository (funcall get 'source 'repository 'full_name)
+          :closed-by (funcall get 'closed_by 'display_name))))
 
 ;;;; bkt
 
@@ -151,7 +148,7 @@ with :title, :author, :description, :state, :source and :destination
   :type 'number
   :group 'pr-review)
 
-(define-error 'pr-review-bitbucket-error "Bitbucket request failed")
+(define-error 'pr-review-bitbucket-error "Bitbucket request failed" 'pr-review-host-error)
 
 (defun pr-review-bitbucket--parse-json (text)
   "Parse TEXT as JSON into alists and lists, with null and false as nil."
@@ -284,6 +281,115 @@ request.  A failed request, or an answer with no full SHA, signals
                 (list :kind 'other :err (format "no full SHA for %s in the answer\n" hash)
                       :path path)))
       full)))
+
+;;;; Checks
+
+(defun pr-review-bitbucket--check-not-fork (workspace repo id facts)
+  "Signal a `user-error' when pull request ID of WORKSPACE/REPO is from a fork.
+FACTS are its facts, see `pr-review-bitbucket-pull-request-facts'."
+  (let ((full-name (concat workspace "/" repo))
+        (source-repository (plist-get facts :source-repository)))
+    ;; These texts end with a period, so they go through "%s".
+    (when (and source-repository (not (string= source-repository full-name)))
+      (user-error "%s" (format "#%s comes from the fork %s. %s"
+                               id source-repository
+                               (format "pr-review reviews only branches of %s." full-name))))))
+
+(defun pr-review-bitbucket--check-state (id facts)
+  "Signal a `user-error' when pull request ID is in no state pr-review knows.
+FACTS are its facts."
+  (let ((state (plist-get facts :state)))
+    (unless (member state '("OPEN" "MERGED" "DECLINED"))
+      (user-error "%s" (format "#%s is %s. pr-review knows only open, merged and declined %s"
+                               id state "pull requests.")))))
+
+;;;; Merged and declined pull requests
+
+;; An open pull request is fetched by its branch names.  A merged or
+;; declined one is fetched by the full SHAs of the two commits Bitbucket
+;; kept: its source branch may be deleted (`close_source_branch') or may
+;; have moved on, and Bitbucket serves any commit by its full SHA.
+;;
+;; Open check 4, `SUPERSEDED': the fourth state of the API, a pull request
+;; closed because a newer one replaced it; kapital has none.  It is
+;; closed like a declined one and its object has the same
+;; `.source.commit.hash' and `.destination.commit.hash', and Bitbucket
+;; serves any commit by full SHA (facts.md), so this SHA fetch would
+;; serve it with no extra code.  Not tried on Bitbucket (no such pull
+;; request to try); the spec refuses it anyway, in
+;; `pr-review-bitbucket--check-state'.
+
+(defconst pr-review-bitbucket--closed-states '("MERGED" "DECLINED")
+  "States of a pull request that is fetched by full SHA.")
+
+(defun pr-review-bitbucket--fetch-refspecs (workspace repo id facts)
+  "Return what to fetch for pull request ID of WORKSPACE/REPO, or nil.
+For a merged or declined pull request, return (:fetch-source S
+:fetch-destination D), the full SHAs of :source-hash and
+:destination-hash of FACTS (see `pr-review-bitbucket-full-sha').  For
+another, return nil: its branches are fetched.  A failed expansion is a
+`user-error' that names the hash."
+  (when (member (plist-get facts :state) pr-review-bitbucket--closed-states)
+    (let ((expand
+           (lambda (hash)
+             (condition-case err
+                 (pr-review-bitbucket-full-sha workspace repo hash)
+               (pr-review-bitbucket-error
+                (user-error "#%s: cannot expand commit %s to a full SHA: %s"
+                            id hash (or (car (split-string (or (plist-get (cdr err) :err) "")
+                                                           "\n" t "[ \t]+"))
+                                        "no error output")))))))
+      (list :fetch-source (funcall expand (plist-get facts :source-hash))
+            :fetch-destination (funcall expand (plist-get facts :destination-hash))))))
+
+;;;; The adapter
+
+(cl-defmethod pr-review-host-name ((_host (eql bitbucket)))
+  "Return the name of Bitbucket."
+  "Bitbucket")
+
+(cl-defmethod pr-review-host-parse-link ((_host (eql bitbucket)) text)
+  "Parse TEXT with `pr-review-bitbucket-parse-link'."
+  (pr-review-bitbucket-parse-link text))
+
+(cl-defmethod pr-review-host-link ((_host (eql bitbucket)) workspace repo id)
+  "Return `pr-review-bitbucket-link' of WORKSPACE, REPO and ID."
+  (pr-review-bitbucket-link workspace repo id))
+
+(cl-defmethod pr-review-host-origin-names-p ((_host (eql bitbucket)) url workspace repo)
+  "Return `pr-review-bitbucket-origin-names-p' of URL, WORKSPACE and REPO."
+  (pr-review-bitbucket-origin-names-p url workspace repo))
+
+(cl-defmethod pr-review-host-pull-request ((_host (eql bitbucket)) workspace repo id
+                                           &optional callback)
+  "Return the facts of pull request ID of WORKSPACE/REPO, read with `bkt'.
+With CALLBACK, read asynchronously; see `pr-review-host-pull-request'."
+  (if callback
+      (pr-review-bitbucket-pull-request
+       workspace repo id
+       (lambda (json error)
+         (funcall callback (and (not error) (pr-review-bitbucket-pull-request-facts json))
+                  error)))
+    (pr-review-bitbucket-pull-request-facts
+     (pr-review-bitbucket-pull-request workspace repo id))))
+
+(cl-defmethod pr-review-host-current-user ((_host (eql bitbucket)))
+  "Return the account uuid of the Bitbucket user, `.uuid' of `/user'."
+  (alist-get 'uuid (pr-review-bitbucket--api "/user")))
+
+(cl-defmethod pr-review-host-check ((_host (eql bitbucket)) workspace repo id facts)
+  "Refuse pull request ID of WORKSPACE/REPO from a fork or in an unknown state.
+FACTS are its facts."
+  (pr-review-bitbucket--check-not-fork workspace repo id facts)
+  (pr-review-bitbucket--check-state id facts))
+
+(cl-defmethod pr-review-host-fetch-refspecs ((_host (eql bitbucket)) workspace repo id facts)
+  "Return `pr-review-bitbucket--fetch-refspecs' of WORKSPACE, REPO, ID and FACTS."
+  (pr-review-bitbucket--fetch-refspecs workspace repo id facts))
+
+(cl-defmethod pr-review-host-error-message ((_host (eql bitbucket)) id what text)
+  "Return `pr-review-bitbucket-error-message' of ID, WHAT and TEXT."
+  (pr-review-bitbucket-error-message id what text))
 
 (provide 'pr-review-bitbucket)
 ;;; pr-review-bitbucket.el ends here

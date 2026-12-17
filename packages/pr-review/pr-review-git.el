@@ -589,8 +589,8 @@ nothing to say are left out."
 
 (defun pr-review-git-refresh (worktree facts)
   "Refresh the review worktree WORKTREE to the newest version of its pull request.
-FACTS is the plist of the pull request read again from Bitbucket (see
-`pr-review-bitbucket-pull-request-facts').  Its :source and :destination
+FACTS is the facts plist of the pull request read again from its code
+host (see `pr-review-host-pull-request').  Its :source and :destination
 are fetched; :fetch-source and :fetch-destination, full SHAs, replace
 them in the fetch when present.  The keys of `pr-review-git-fact-keys'
 are stored in `pr-review.eld'.
