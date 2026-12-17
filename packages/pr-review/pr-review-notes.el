@@ -724,23 +724,18 @@ in its file.  Notes on files at the same place keep their order."
     (when line (push line lines))
     (string-join (nreverse lines) "\n")))
 
-(defun pr-review-notes--mixed-commits-p (facts notes)
-  "Return non-nil when a note on a file of NOTES was written on another commit.
-The other commit is one that is not :commit of FACTS, the reviewed
-commit.  A note without :commit counts as written on the reviewed
-commit.  Notes without a file have no line numbers, so they do not
-count."
-  (let ((commit (plist-get facts :commit)))
-    (seq-some (lambda (note)
-                (let ((own (plist-get note :commit)))
-                  (and own
-                       (pr-review-notes-on-file-p note)
-                       (not (equal own commit)))))
-              notes)))
+(defun pr-review-notes--some-outdated-p (notes)
+  "Return non-nil when a note on a file of NOTES is an Outdated note.
+Only the heading of an Outdated note names a commit after `@'; the
+other notes were carried to the reviewed commit.  Notes without a file
+have no line numbers, so they do not count."
+  (seq-some (lambda (note)
+              (and (pr-review-notes-on-file-p note) (plist-get note :outdated)))
+            notes))
 
 (defun pr-review-notes--batch-header (facts mixed without-file)
   "Return the header of a batch for the review FACTS.
-MIXED is non-nil when the notes were written on different commits.
+MIXED is non-nil when an Outdated note names its own commit after `@'.
 WITHOUT-FILE is non-nil when a note has no file: the standing
 instruction then ends with `pr-review-notes-batch-without-file-instruction'."
   (concat
@@ -841,12 +836,11 @@ FACTS is a plist of the review: :id, :title, :link, :source (the source
 branch), :commit (the reviewed commit) and :merge-base, full hashes.
 NOTES are note plists; they are put in the order of
 `pr-review-notes-batch-sort' and numbered from 1.  The heading of an
-Outdated note names its commit after `@'; when a note on a file was
-written on another commit than :commit, the header says so.  A
-Description note quotes its
+Outdated note names its commit after `@', and then the header says
+that line numbers belong to that commit.  A Description note quotes its
 passage before its instruction.  Paths are repository-relative; no
 worktree path appears.  This function is pure."
-  (let ((mixed (pr-review-notes--mixed-commits-p facts notes))
+  (let ((mixed (pr-review-notes--some-outdated-p notes))
         (without-file (seq-remove #'pr-review-notes-on-file-p notes))
         (number 0))
     (concat
