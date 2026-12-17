@@ -932,5 +932,147 @@ keeps its :commit."
   (when-let* ((note (pr-review-notes-get git-dir id)))
     (pr-review-notes-replace git-dir (pr-review-notes-reopened note))))
 
+;;;; Notes across a refresh
+
+;; At a refresh and at a restart, the lines of each unsent note on a file
+;; move with the code to the new reviewed commit.  A note on the new side
+;; moves through the diff of its file from its :commit to the new tip; a
+;; note on the old side through the diff between the old and the new
+;; merge-base.  Renames are followed.  Before a refresh carries notes, it
+;; stores their old places in `pr-review.eld' as `:previous-note-places',
+;; so that undo can put them back.
+
+(defconst pr-review-notes-place-keys '(:file :lines :commit :outdated)
+  "Keys of a note that carrying it to a new reviewed commit may change.")
+
+(defun pr-review-notes--renames (directory from to)
+  "Return the renames from commit FROM to commit TO in DIRECTORY.
+The value is an alist (OLD-PATH . NEW-PATH)."
+  (let ((fields (split-string (pr-review-git-string directory "diff" "--no-ext-diff" "-M"
+                                                    "--name-status" "-z" from to)
+                              "\0" t))
+        renames)
+    (while fields
+      (if (string-prefix-p "R" (pop fields))
+          (push (cons (pop fields) (pop fields)) renames)
+        (pop fields)))
+    (nreverse renames)))
+
+(defun pr-review-notes-map-place (directory from to file lines &optional renames)
+  "Return where FILE and LINES of commit FROM are in commit TO, in DIRECTORY.
+LINES is (FIRST . LAST), or nil for the whole file.  RENAMES is the
+alist of `pr-review-notes--renames' for FROM and TO; it is computed
+when nil.  The value is a plist (:file NEW-FILE :lines NEW-LINES :hunks
+HUNKS): the path of FILE in TO (it differs after a rename), LINES mapped
+through the diff of the file with `pr-review-notes--map-range', and the
+ranges of that diff, as `pr-review-notes-parse-hunks' returns.  A line
+inside a changed range maps to the start of its replacement.  Signal
+`pr-review-git-error' when git fails."
+  (let* ((target (or (cdr (assoc file (or renames
+                                          (pr-review-notes--renames directory from to))))
+                     file))
+         (hunks (pr-review-notes-parse-hunks
+                 (pr-review-git-string directory "--literal-pathspecs" "diff" "--no-ext-diff"
+                                       "--no-color" "-M" "-U0" from to "--"
+                                       (delete-dups (list file target))))))
+    (list :file target
+          :lines (and lines (pr-review-notes--map-range lines hunks nil))
+          :hunks hunks)))
+
+(defun pr-review-notes-carried-p (note tip)
+  "Return non-nil when a refresh to the reviewed commit TIP carries NOTE.
+That is an unsent note on a file, written at a known commit other
+than TIP.  Sent notes, General notes and Description notes stay."
+  (and (pr-review-notes-on-file-p note)
+       (not (plist-get note :sent))
+       (plist-get note :commit)
+       (not (equal (plist-get note :commit) tip))))
+
+(defun pr-review-notes-carry-note (directory note tip base1 base2 &optional renames-fn)
+  "Return NOTE carried to the reviewed commit TIP, in DIRECTORY.
+A note on the new side moves from its :commit to TIP; a note on the old
+side from the merge-base BASE1 to BASE2, and not when they are equal or
+BASE1 is unknown.  :file follows a rename, :lines are mapped (see
+`pr-review-notes-map-place'), and :commit becomes TIP.  RENAMES-FN,
+when given, is called with FROM and TO and returns their renames.  When
+git fails, NOTE is returned as it is."
+  (let* ((old-side (eq (plist-get note :side) 'old))
+         (from (if old-side base1 (plist-get note :commit)))
+         (to (if old-side base2 tip))
+         (file (plist-get note :file)))
+    (condition-case nil
+        (let ((place (unless (or (null from) (equal from to))
+                       (pr-review-notes-map-place directory from to file (plist-get note :lines)
+                                                  (and renames-fn
+                                                       (funcall renames-fn from to)))))
+              (result (copy-sequence note)))
+          (when place
+            (setq result (plist-put result :file (plist-get place :file)))
+            (setq result (plist-put result :lines (plist-get place :lines))))
+          (plist-put result :commit tip))
+      (pr-review-git-error note))))
+
+(defun pr-review-notes-places (git-dir tip)
+  "Return the places of the notes of GIT-DIR that a carry to TIP changes.
+Each is a plist (:id ID :file FILE :lines LINES :commit COMMIT :outdated
+OUTDATED), the fields of `pr-review-notes-place-keys' before the carry."
+  (mapcan (lambda (note)
+            (when (pr-review-notes-carried-p note tip)
+              (list (cons :id (cons (plist-get note :id)
+                                    (mapcan (lambda (key) (list key (plist-get note key)))
+                                            pr-review-notes-place-keys))))))
+          (plist-get (pr-review-notes-read git-dir) :notes)))
+
+(defun pr-review-notes-carry (git-dir directory tip base1 base2)
+  "Carry the notes of GIT-DIR to the reviewed commit TIP, running git in DIRECTORY.
+BASE1 and BASE2 are the old and the new merge-base.  Each note of
+`pr-review-notes-carried-p' is replaced by `pr-review-notes-carry-note';
+the others stay.  The notes file is written only when a note moved."
+  (let* ((cache nil)
+         (renames-fn (lambda (from to)
+                       (let ((key (cons from to)))
+                         (or (cdr (assoc key cache))
+                             (let ((renames (pr-review-notes--renames directory from to)))
+                               (push (cons key renames) cache)
+                               renames)))))
+         (notes (pr-review-notes-read git-dir)))
+    (when (seq-some (lambda (note) (pr-review-notes-carried-p note tip))
+                    (plist-get notes :notes))
+      (pr-review-notes-write
+       git-dir
+       (pr-review-notes--put
+        notes :notes
+        (mapcar (lambda (note)
+                  (if (pr-review-notes-carried-p note tip)
+                      (pr-review-notes-carry-note directory note tip base1 base2 renames-fn)
+                    note))
+                (plist-get notes :notes)))))))
+
+(defun pr-review-notes-restore-places (git-dir places)
+  "Put the notes of GIT-DIR back to PLACES, as `pr-review-notes-places' returns.
+A note that is gone stays gone, and a note without a place in PLACES
+stays as it is.  A nil field is removed from the note."
+  (when places
+    (pr-review-notes-update
+     git-dir
+     (lambda (notes)
+       (pr-review-notes--put
+        notes :notes
+        (mapcar (lambda (note)
+                  (if-let* ((place (seq-find (lambda (place)
+                                               (eql (plist-get place :id)
+                                                    (plist-get note :id)))
+                                             places)))
+                      (let ((result note))
+                        (dolist (key pr-review-notes-place-keys)
+                          (setq result (if (plist-get place key)
+                                           (plist-put (copy-sequence result) key
+                                                      (plist-get place key))
+                                         (cl-loop for (k v) on result by #'cddr
+                                                  unless (eq k key) append (list k v)))))
+                        result)
+                    note))
+                (plist-get notes :notes)))))))
+
 (provide 'pr-review-notes)
 ;;; pr-review-notes.el ends here
