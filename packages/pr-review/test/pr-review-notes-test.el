@@ -212,6 +212,11 @@
             :to-equal '(:origin file :side old :file "gone.clj" :old-file nil
                         :status deleted :lines nil :diff nil)))
 
+  (it "gives a General note no place and a Description note its quote, no file"
+    (expect (pr-review-notes-location 'general nil) :to-equal '(:origin general))
+    (expect (pr-review-notes-location 'description '(:quote "Keep **this**."))
+            :to-equal '(:origin description :quote "Keep **this**.")))
+
   (it "refuses an origin it does not know"
     (expect (pr-review-notes-location 'unknown-origin '(:file "a")) :to-throw)))
 
@@ -298,7 +303,12 @@ The chunk shows old lines 4 to 7 and new lines 4 to 8."
     (expect (pr-review-notes-place '(:file "a.clj" :side old :lines (3 . 4)))
             :to-equal "a.clj:old 3-4")
     (expect (pr-review-notes-place '(:file "a.clj" :side new :lines nil))
-            :to-equal "a.clj (whole file)")))
+            :to-equal "a.clj (whole file)"))
+
+  (it "names a General note and a Description note by their kind"
+    (expect (pr-review-notes-place '(:origin general)) :to-equal "Pull request")
+    (expect (pr-review-notes-place '(:origin description :quote "x"))
+            :to-equal "Description")))
 
 (defun pr-review-notes-test-source (&rest fields)
   "Return the data of a note from src/a.clj, a source file, with FIELDS over it."

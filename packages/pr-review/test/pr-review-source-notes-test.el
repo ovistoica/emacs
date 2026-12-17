@@ -130,7 +130,30 @@ them, without properties.  Sorted by id."
       (pr-review-source-notes-test--compose "Unchanged.")
       (expect (seq-take (car (pr-review-source-notes-test--notes worktree)) 14)
               :to-equal '(:id 1 :origin source-line :side new :file "main-touch.txt"
-                              :old-file nil :status modified :lines (3 . 3))))))
+                              :old-file nil :status modified :lines (3 . 3)))))
+
+  (it "writes a General note with the menu's N, which RET then visits in the status buffer"
+    (pr-review-fixture-with-environment
+      (pr-review-source-notes-test--visit worktree "edited.txt" 3)
+      (transient-mark-mode 1)
+      (set-mark (point))
+      (forward-line 2)
+      (activate-mark)
+      (let ((source (current-buffer)))
+        (call-interactively (plist-get (cdr (transient-get-suffix 'pr-review-menu "N"))
+                                       :command))
+        (expect (buffer-local-value 'mark-active source) :to-be-truthy))
+      (expect (pr-review-source-notes-test--compose-header)
+              :to-equal "Note on Pull request\n\nInstruction for the agent:\n")
+      (pr-review-source-notes-test--compose "Rename the title.")
+      (expect (seq-take (car (pr-review-source-notes-test--notes worktree)) 8)
+              :to-equal '(:id 1 :origin general :code nil :diff nil))
+      ;; From the source file, visiting the note shows the review status buffer.
+      (pr-review-source-notes-test--visit worktree "edited.txt" 3)
+      (spy-on 'completing-read :and-return-value "1  Pull request  Rename the title.")
+      (call-interactively #'pr-review-note-visit)
+      (expect (derived-mode-p 'magit-status-mode) :to-be-truthy)
+      (expect (point) :to-equal (point-min)))))
 
 (describe "Review notes under the code"
   :var (fixture worktree git-dir)

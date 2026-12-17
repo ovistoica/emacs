@@ -234,6 +234,26 @@ or at 80 columns when no window shows it."
 (defconst pr-review-magit--description-indent "  "
   "Indent of each line of the description in the review status buffer.")
 
+(defcustom pr-review-description-quote-lines 2
+  "Lines above and below point that a Description note quotes.
+A Description note started without a region quotes the line of the
+description at point and this many lines above and below it, clipped
+at the start and end of the description.  Lines are lines of the
+original Markdown, so a long paragraph on one line counts as one."
+  :type 'natnum
+  :group 'pr-review)
+
+(defconst pr-review-magit--source-properties '(pr-review-offset nil pr-review-line nil)
+  "Text properties that tie the rendered description to its source, as a plist.
+`pr-review-offset' is the 0-based offset of a character in the source
+\(see `pr-review-magit--description-source'), `pr-review-line' the
+1-based line it is on.  Characters that rendering added have neither.")
+
+(defvar-local pr-review-magit--description-text nil
+  "Source of the description shown in this review status buffer, or nil.
+See `pr-review-magit--description-source'.  Its offsets are those of
+the `pr-review-offset' properties of the rendered description.")
+
 (defconst pr-review-magit--quote-prefix-regexp
   "\\(?: \\{0,3\\}> ?\\)*"
   "Regexp for the block quote markers at the start of a Markdown line.
@@ -268,6 +288,11 @@ markers, and nothing after it but spaces."
                           "[ \t]*\\'")
                   line))
 
+(defun pr-review-magit--without-source (string)
+  "Return STRING, a new string, without `pr-review-magit--source-properties'."
+  (remove-text-properties 0 (length string) pr-review-magit--source-properties string)
+  string)
+
 (defun pr-review-magit--split-line (width)
   "Split the line at point so that its parts fit in WIDTH columns.
 Point is at the start of the line.  The line is split at the last
@@ -280,9 +305,11 @@ at the start of the last part."
   (let* ((marker (or (match-string-no-properties 2) ""))
          ;; Tabs stay, so the text of a continuation starts at the same
          ;; column as the text after the list marker.  The indent and quote
-         ;; markers keep their properties, so a `>' keeps its face.
-         (continuation (concat (match-string 1)
-                               (replace-regexp-in-string "[^\t]" " " marker)))
+         ;; markers keep their properties, so a `>' keeps its face, but not
+         ;; their place in the source: wrapping added them.
+         (continuation (pr-review-magit--without-source
+                        (concat (match-string 1)
+                                (replace-regexp-in-string "[^\t]" " " marker))))
          (start (- (match-end 0) (point)))
          (done nil))
     (while (not done)
@@ -348,7 +375,8 @@ start with `|', also in a block quote) are left alone.
 
 Only newlines, spaces and the indent and quote markers of a
 continuation are inserted.  The markers are copies of those of the
-first line, with their text properties; the rest has none.  So the
+first line, with their text properties but for
+`pr-review-magit--source-properties'; the rest has none.  So the
 buffer may be fontified before."
   (save-excursion
     (let (fence)
@@ -386,10 +414,16 @@ description, else 80."
 
 (defun pr-review-magit--indent (text indent)
   "Return TEXT with each line that is not empty prefixed with INDENT.
-Blank lines at the end go."
-  (mapconcat (lambda (line) (if (string-empty-p line) line (concat indent line)))
-             (split-string (string-trim-right text) "\n")
-             "\n"))
+Blank lines at the end go.  The text keeps its properties, its
+newlines included; INDENT is inserted without any."
+  (with-temp-buffer
+    (insert (string-trim-right text))
+    (goto-char (point-min))
+    (while (not (eobp))
+      (unless (eolp)
+        (insert indent))
+      (forward-line 1))
+    (buffer-string)))
 
 (defun pr-review-magit--markdown-available-p ()
   "Return non-nil when `markdown-mode' is loaded, loading it if it is installed."
@@ -484,18 +518,45 @@ the markup shown.  Each `face' of that buffer becomes a
         (setq pos next)))
     result))
 
-(defun pr-review-magit--render-description (text width)
+(defun pr-review-magit--description-source (text)
+  "Return the source of the description TEXT: its Markdown, without properties.
+Line ends `\\r\\n' become `\\n', here only.  A Description note quotes
+this text."
+  (string-replace "\r\n" "\n" (substring-no-properties text)))
+
+(defun pr-review-magit--add-source-properties (text)
+  "Return a copy of TEXT with each character tied to its place in TEXT.
+Each character gets the `pr-review-offset' and `pr-review-line' of
+`pr-review-magit--source-properties'."
+  (let ((copy (copy-sequence text))
+        (line 1))
+    (dotimes (offset (length copy))
+      (add-text-properties offset (1+ offset)
+                           (list 'pr-review-offset offset 'pr-review-line line)
+                           copy)
+      (when (eq (aref copy offset) ?\n)
+        (cl-incf line)))
+    copy))
+
+(defun pr-review-magit--render-description (text width &optional source-properties)
   "Return the description TEXT as it shows in the review status buffer.
-Line ends `\\r\\n' become `\\n', here only.  With `markdown-mode', TEXT is
-highlighted as Markdown first, in `font-lock-face' properties; without
-it, TEXT stays plain.  Then its lines are wrapped at WIDTH columns
-\(see `pr-review-magit--wrap-markdown') and indented."
-  (let ((text (string-replace "\r\n" "\n" (substring-no-properties text))))
+TEXT becomes its source first (see
+`pr-review-magit--description-source').  With `markdown-mode', it is
+highlighted as Markdown, in `font-lock-face' properties; without it,
+it stays plain.  With SOURCE-PROPERTIES, each character of the source
+carries its offset and line in it (see
+`pr-review-magit--source-properties').  Then its lines are wrapped at
+WIDTH columns \(see `pr-review-magit--wrap-markdown') and indented;
+what that adds carries no offset or line."
+  (let* ((text (pr-review-magit--description-source text))
+         (highlighted (if (pr-review-magit--markdown-available-p)
+                          (pr-review-magit--fontify-markdown text)
+                        text)))
     (pr-review-magit--indent
      (pr-review-magit--wrap-markdown
-      (if (pr-review-magit--markdown-available-p)
-          (pr-review-magit--fontify-markdown text)
-        text)
+      (if source-properties
+          (pr-review-magit--add-source-properties highlighted)
+        highlighted)
       width)
      pr-review-magit--description-indent)))
 
@@ -503,14 +564,62 @@ it, TEXT stays plain.  Then its lines are wrapped at WIDTH columns
   "Insert the description of the pull request, indented.
 It is highlighted as Markdown and wrapped at
 `pr-review-magit--description-width', by
-`pr-review-magit--render-description'.  It starts collapsed.  Nothing is
-inserted when the description is empty."
+`pr-review-magit--render-description', with the properties that tie it
+to its source, which `pr-review-magit--description-text' keeps.  It
+starts collapsed.  Nothing is inserted when the description is empty."
+  (setq pr-review-magit--description-text nil)
   (when-let* ((text (plist-get (pr-review-magit--state) :description))
               ((not (string-blank-p text))))
     (let ((width (pr-review-magit--description-width)))
+      (setq pr-review-magit--description-text (pr-review-magit--description-source text))
       (magit-insert-section (pr-review-description nil t)
         (magit-insert-heading "Description")
-        (insert (pr-review-magit--render-description text width) "\n\n")))))
+        (insert (pr-review-magit--render-description text width t) "\n\n")))))
+
+;;;; Description notes
+
+(defun pr-review-magit--description-region-quote (start end source)
+  "Return the text of SOURCE that START to END in this buffer show, or nil.
+START to END is a region of a description rendered with its source
+properties (see `pr-review-magit--render-description').  The quote
+runs from the first to the last source character in the region, so
+the breaks, indents and continuation prefixes that rendering added are
+not in it, and the spaces that a wrap took out are.  Return nil when
+the region shows no source character."
+  (let (first last)
+    (dotimes (index (- end start))
+      (when-let* ((offset (get-text-property (+ start index) 'pr-review-offset)))
+        (setq first (if first (min first offset) offset)
+              last (if last (max last offset) offset))))
+    (and first (substring source first (1+ last)))))
+
+(defun pr-review-magit--description-line (position &optional limit)
+  "Return the source line of the rendered description at POSITION.
+The line is that of the first source character from POSITION to the
+end of its line, newline included, else of the last source character
+before POSITION, back to LIMIT (the start of the buffer by default).
+Return nil when there is none."
+  (let* ((eol (save-excursion (goto-char position) (line-end-position)))
+         (found (text-property-not-all position (min (1+ eol) (point-max))
+                                       'pr-review-line nil)))
+    (unless found
+      (let ((pos position)
+            (limit (or limit (point-min))))
+        (while (and (> pos limit) (not found))
+          (setq pos (1- pos))
+          (when (get-text-property pos 'pr-review-line)
+            (setq found pos)))))
+    (and found (get-text-property found 'pr-review-line))))
+
+(defun pr-review-magit--description-window (source line count)
+  "Return LINE of SOURCE with COUNT lines above and below it.
+Lines are 1-based lines of SOURCE; the window is clipped at its start
+and end.  Blank lines at the start and end of the window go."
+  (let* ((lines (split-string source "\n"))
+         (first (max 1 (- line count)))
+         (last (min (length lines) (+ line count))))
+    (string-trim (string-join (seq-subseq lines (1- first) last) "\n")
+                 "\\(?:[ \t]*\n\\)+" "\\(?:\n[ \t]*\\)+")))
 
 (defun pr-review-magit--commits (range)
   "Return the commits of RANGE, oldest first, as (HASH SHORT SUBJECT BODY)."
@@ -922,32 +1031,74 @@ Its keys are those of the `stock-hunk' and `stock-region' methods of
                   :unstaged-hunks (pr-review-magit--hunks nil file)))))
 
 (defun pr-review-magit-note-source ()
-  "Return (ORIGIN . DATA) for a note on the diff section at point.
+  "Return (ORIGIN . DATA) for a note on point or the region in the status buffer.
 ORIGIN and DATA are the arguments of `pr-review-notes-location'.  A
 stock hunk gives `stock-hunk', a region in one `stock-region', a file
 heading, or the `rename from/to' lines of a hunk section without
 ranges, `file'.  Difftastic sections: see
-`pr-review-magit--difftastic-note-source'.  Signal a `user-error'
-elsewhere."
+`pr-review-magit--difftastic-note-source'.  The Description section,
+and a region in it, give `description': see
+`pr-review-magit--description-note-source'.  Any other place gives
+`general', a note without a place."
   (let ((section (magit-current-section)))
-    (if-let* ((difftastic (pr-review-magit--difftastic-note-source section)))
-        difftastic
-      (pr-review-magit--stock-note-source section))))
+    (or (pr-review-magit--description-note-source)
+        (pr-review-magit--difftastic-note-source section)
+        (pr-review-magit--stock-note-source section))))
+
+(defun pr-review-magit--description-section ()
+  "Return the Description section of this status buffer, or nil."
+  (and magit-root-section
+       (seq-find (lambda (section) (eq (oref section type) 'pr-review-description))
+                 (oref magit-root-section children))))
+
+(defun pr-review-magit--description-note-source ()
+  "Return (description . DATA) for a note on the description, or nil.
+DATA has :quote, the source Markdown that the note quotes.  With an
+active region that touches the Description section, the quote is the
+selected source text (see `pr-review-magit--description-region-quote');
+a region that reaches outside the section, or that selects no source
+text, signals a `user-error'.  Without a region, with point in the
+section, it is the source line at point and
+`pr-review-description-quote-lines' lines above and below it; point on
+the heading counts as line 1.  Return nil when neither applies."
+  (when-let* ((section (pr-review-magit--description-section))
+              (source pr-review-magit--description-text))
+    (let ((start (oref section start))
+          (end (oref section end)))
+      (if (use-region-p)
+          (let ((beg (region-beginning))
+                (fin (region-end)))
+            (when (and (< beg end) (> fin start))
+              (let ((quote (and (<= start beg) (<= fin end)
+                                (pr-review-magit--description-region-quote beg fin source))))
+                (unless quote
+                  (user-error "Select text inside the description"))
+                (list 'description :quote quote))))
+        (when (and (<= start (point)) (< (point) end))
+          (list 'description
+                :quote (pr-review-magit--description-window
+                        source
+                        (or (and (>= (point) (oref section content))
+                                 (pr-review-magit--description-line
+                                  (point) (oref section content)))
+                            1)
+                        pr-review-description-quote-lines)))))))
 
 (defun pr-review-magit--stock-note-source (section)
   "Return (ORIGIN . DATA) for a note on the stock diff SECTION.
-See `pr-review-magit-note-source'."
+A section that is not a file or a hunk to review or reviewed gives
+\(general), a note without a place.  See `pr-review-magit-note-source'."
   (when (and (magit-hunk-section-p section) (not (oref section to-range)))
     (setq section (oref section parent)))
-  (unless (memq (and section (magit-diff-type section)) '(unstaged staged))
-    (user-error "Put point on a file or a hunk to review, or select lines in a hunk"))
   (cond
+   ((not (memq (and section (magit-diff-type section)) '(unstaged staged)))
+    (list 'general))
    ((magit-file-section-p section)
     (cons 'file (pr-review-magit--file-data section)))
    ((magit-hunk-section-p section)
     (let ((data (pr-review-magit--hunk-data section)))
       (cons (if (plist-get data :selected) 'stock-region 'stock-hunk) data)))
-   (t (user-error "Put point on a file or a hunk to review, or select lines in a hunk"))))
+   (t (list 'general))))
 
 (defvar-keymap pr-review-magit-note-section-map
   :doc "Keys on a review note in the review status buffer."
@@ -985,16 +1136,7 @@ nothing when the review has no unsent note."
             (concat (propertize (pr-review-notes-place note) 'font-lock-face 'magit-filename)
                     "  "
                     (pr-review-magit--first-line (plist-get note :instruction))))
-          (insert (mapconcat (lambda (line) (concat "    " line))
-                             (split-string (plist-get note :instruction) "\n")
-                             "\n")
-                  "\n")
-          (when-let* ((code (plist-get note :code)))
-            (insert (propertize (mapconcat (lambda (line) (concat "    │ " line))
-                                           (split-string (string-trim-right code "\n+") "\n")
-                                           "\n")
-                                'font-lock-face 'shadow)
-                    "\n"))))
+          (pr-review-magit--insert-note-body note)))
       (insert "\n"))))
 
 ;;;; Sent notes
@@ -1008,7 +1150,9 @@ as is."
     "--:--"))
 
 (defun pr-review-magit--insert-note-body (note)
-  "Insert the full instruction and the code of NOTE, indented."
+  "Insert the full instruction of NOTE, then its code or its quote, indented.
+The code of a note on lines follows `    │ ', the quote of a
+Description note `    > '."
   (insert (mapconcat (lambda (line) (concat "    " line))
                      (split-string (plist-get note :instruction) "\n")
                      "\n")
@@ -1017,6 +1161,11 @@ as is."
     (insert (propertize (mapconcat (lambda (line) (concat "    │ " line))
                                    (split-string (string-trim-right code "\n+") "\n")
                                    "\n")
+                        'font-lock-face 'shadow)
+            "\n"))
+  (when-let* ((quote (plist-get note :quote))
+              ((eq (pr-review-notes-kind note) 'description)))
+    (insert (propertize (pr-review-notes-quote-lines quote "    > ")
                         'font-lock-face 'shadow)
             "\n")))
 
@@ -1053,6 +1202,55 @@ batch was sent."
                 (pr-review-magit--insert-note-body note))))
           (setq newest nil)))
       (insert "\n"))))
+
+(defun pr-review-magit--show-status (worktree)
+  "Show the status buffer of the review WORKTREE and make it current.
+An existing status buffer is shown as it is, not redrawn."
+  (let* ((default-directory (file-name-as-directory worktree))
+         (buffer (or (magit-get-mode-buffer 'magit-status-mode)
+                     (magit-status-setup-buffer default-directory))))
+    (unless (eq buffer (window-buffer))
+      (pop-to-buffer buffer))
+    (set-buffer buffer)))
+
+(defun pr-review-magit-visit-header (worktree)
+  "Show the status buffer of the review WORKTREE with point on its header.
+This is where a General note points."
+  (pr-review-magit--show-status worktree)
+  (goto-char (if-let* ((header (and magit-root-section
+                                    (seq-find (lambda (section)
+                                                (eq (oref section type) 'pr-review-header))
+                                              (oref magit-root-section children)))))
+                 (oref header start)
+               (point-min))))
+
+(defun pr-review-magit--description-quote-position (section quote)
+  "Return where QUOTE starts in the rendered description SECTION, or nil.
+QUOTE is found in the source of the description; the position is that
+of the first rendered character at or after its start."
+  (when-let* ((source pr-review-magit--description-text)
+              (offset (string-search quote source)))
+    (let ((pos (oref section content))
+          (end (oref section end))
+          found)
+      (while (and (not found) pos (< pos end))
+        (let ((here (get-text-property pos 'pr-review-offset)))
+          (if (and here (>= here offset))
+              (setq found pos)
+            (setq pos (next-single-property-change pos 'pr-review-offset nil end)))))
+      found)))
+
+(defun pr-review-magit-visit-description (worktree quote)
+  "Show the status buffer of WORKTREE with point on QUOTE in its description.
+The Description section opens.  When the description no longer holds
+QUOTE, point goes to its heading; without a description, to the header."
+  (pr-review-magit--show-status worktree)
+  (if-let* ((section (pr-review-magit--description-section)))
+      (progn
+        (magit-section-show section)
+        (goto-char (or (pr-review-magit--description-quote-position section quote)
+                       (oref section start))))
+    (pr-review-magit-visit-header worktree)))
 
 (defun pr-review-magit-refresh-status (worktree)
   "Redraw the Magit status buffer of WORKTREE, when there is one."
