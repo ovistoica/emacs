@@ -1,4 +1,4 @@
-;;; pr-review-carry-notes-test.el --- Tests of notes carried across a refresh -*- lexical-binding: t; -*-
+;;; pr-review-carry-notes-test.el --- Notes carried across a refresh -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 

@@ -724,23 +724,18 @@ in its file.  Notes on files at the same place keep their order."
     (when line (push line lines))
     (string-join (nreverse lines) "\n")))
 
-(defun pr-review-notes--mixed-commits-p (facts notes)
-  "Return non-nil when a note on a file of NOTES was written on another commit.
-The other commit is one that is not :commit of FACTS, the reviewed
-commit.  A note without :commit counts as written on the reviewed
-commit.  Notes without a file have no line numbers, so they do not
-count."
-  (let ((commit (plist-get facts :commit)))
-    (seq-some (lambda (note)
-                (let ((own (plist-get note :commit)))
-                  (and own
-                       (pr-review-notes-on-file-p note)
-                       (not (equal own commit)))))
-              notes)))
+(defun pr-review-notes--some-outdated-p (notes)
+  "Return non-nil when a note on a file of NOTES is an Outdated note.
+Only the heading of an Outdated note names a commit after `@'; the
+other notes were carried to the reviewed commit.  Notes without a file
+have no line numbers, so they do not count."
+  (seq-some (lambda (note)
+              (and (pr-review-notes-on-file-p note) (plist-get note :outdated)))
+            notes))
 
 (defun pr-review-notes--batch-header (facts mixed without-file)
   "Return the header of a batch for the review FACTS.
-MIXED is non-nil when the notes were written on different commits.
+MIXED is non-nil when an Outdated note names its own commit after `@'.
 WITHOUT-FILE is non-nil when a note has no file: the standing
 instruction then ends with `pr-review-notes-batch-without-file-instruction'."
   (concat
@@ -778,6 +773,12 @@ instruction then ends with `pr-review-notes-batch-without-file-instruction'."
          (format "(whole file, renamed from %s)" (plist-get note :old-file)))
         (t "(whole file)")))
 
+(defun pr-review-notes--lines-label (lines)
+  "Return the label of LINES, (FIRST . LAST): `L42', or `L42-47'."
+  (if (= (car lines) (cdr lines))
+      (format "L%d" (car lines))
+    (format "L%d-%d" (car lines) (cdr lines))))
+
 (defun pr-review-notes--batch-heading (number note facts)
   "Return the batch heading of NOTE, numbered NUMBER.
 FACTS are the review facts.  An Outdated note names its commit after
@@ -791,10 +792,7 @@ without a file is headed by its place alone (see
       (string-join
        (delq nil
              (list (format "### %d. `%s`" number (plist-get note :file))
-                   (when lines
-                     (if (= (car lines) (cdr lines))
-                         (format "L%d" (car lines))
-                       (format "L%d-%d" (car lines) (cdr lines))))
+                   (when lines (pr-review-notes--lines-label lines))
                    (pr-review-notes--heading-suffix note)
                    (when (plist-get note :outdated)
                      (format "@ `%s`" (pr-review-notes--short-hash commit)))))
@@ -841,12 +839,11 @@ FACTS is a plist of the review: :id, :title, :link, :source (the source
 branch), :commit (the reviewed commit) and :merge-base, full hashes.
 NOTES are note plists; they are put in the order of
 `pr-review-notes-batch-sort' and numbered from 1.  The heading of an
-Outdated note names its commit after `@'; when a note on a file was
-written on another commit than :commit, the header says so.  A
-Description note quotes its
+Outdated note names its commit after `@', and then the header says
+that line numbers belong to that commit.  A Description note quotes its
 passage before its instruction.  Paths are repository-relative; no
 worktree path appears.  This function is pure."
-  (let ((mixed (pr-review-notes--mixed-commits-p facts notes))
+  (let ((mixed (pr-review-notes--some-outdated-p notes))
         (without-file (seq-remove #'pr-review-notes-on-file-p notes))
         (number 0))
     (concat
@@ -880,10 +877,7 @@ its file, when it has code."
         (code (plist-get note :code)))
     (concat
      (format "On `%s`" file)
-     (when lines
-       (if (= (car lines) (cdr lines))
-           (format " L%d" (car lines))
-         (format " L%d-%d" (car lines) (cdr lines))))
+     (when lines (concat " " (pr-review-notes--lines-label lines)))
      (when-let* ((hash (pr-review-notes--short-hash (plist-get note :commit))))
        (format " at `%s`" hash))
      " (the code has changed since):\n"
@@ -1019,12 +1013,7 @@ their :number).  Return nil when no note was sent."
 
 (defun pr-review-notes-reopened (note)
   "Return a copy of NOTE without its :sent mark.  Its :commit stays."
-  (let (copy)
-    (while note
-      (unless (eq (car note) :sent)
-        (setq copy (cons (cadr note) (cons (car note) copy))))
-      (setq note (cddr note)))
-    (nreverse copy)))
+  (pr-review-git-plist-remove note :sent))
 
 (defun pr-review-notes-reopen (git-dir id)
   "Reopen the sent note with ID among the notes of GIT-DIR.
@@ -1166,8 +1155,7 @@ fails, NOTE is returned as it is."
 LOCATION is a place of `pr-review-notes-location'.  Its keys replace
 those of NOTE, :code becomes CODE and :commit COMMIT, the reviewed
 commit, and :outdated goes.  This function is pure."
-  (let ((result (cl-loop for (key value) on note by #'cddr
-                         unless (eq key :outdated) append (list key value))))
+  (let ((result (pr-review-git-plist-remove note :outdated)))
     (cl-loop for (key value) on location by #'cddr
              do (setq result (plist-put result key value)))
     (plist-put (plist-put result :code code) :commit commit)))
@@ -1248,6 +1236,13 @@ It is `; 2 notes outdated', or the empty string when COUNT is 0 or nil."
       (format "; %d note%s outdated" count (if (= count 1) "" "s"))
     ""))
 
+(defun pr-review-notes-carry-report (git-dir directory tip base1 base2)
+  "Carry the notes of GIT-DIR to TIP and return the part of the refresh report.
+DIRECTORY, TIP, BASE1 and BASE2 are as in `pr-review-notes-carry'.
+The part is that of `pr-review-notes-outdated-report'."
+  (pr-review-notes-outdated-report
+   (pr-review-notes-carry git-dir directory tip base1 base2)))
+
 (defun pr-review-notes-restore-places (git-dir places)
   "Put the notes of GIT-DIR back to PLACES, as `pr-review-notes-places' returns.
 A note that is gone stays gone, and a note without a place in PLACES
@@ -1268,11 +1263,16 @@ stays as it is.  A nil field is removed from the note."
                           (setq result (if (plist-get place key)
                                            (plist-put (copy-sequence result) key
                                                       (plist-get place key))
-                                         (cl-loop for (k v) on result by #'cddr
-                                                  unless (eq k key) append (list k v)))))
+                                         (pr-review-git-plist-remove result key))))
                         result)
                     note))
                 (plist-get notes :notes)))))))
+
+;; A refresh, a restart and undo in `pr-review-git' carry the notes
+;; through these.
+(setq pr-review-git-note-places-function #'pr-review-notes-places
+      pr-review-git-carry-notes-function #'pr-review-notes-carry-report
+      pr-review-git-restore-note-places-function #'pr-review-notes-restore-places)
 
 (provide 'pr-review-notes)
 ;;; pr-review-notes.el ends here

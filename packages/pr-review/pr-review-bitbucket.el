@@ -15,7 +15,7 @@
 (require 'pr-review-git)
 (require 'pr-review-host)
 
-(defun pr-review-bitbucket-parse-link (text)
+(cl-defmethod pr-review-host-parse-link ((_host (eql bitbucket)) text)
   "Parse TEXT as the link of a Bitbucket pull request.
 TEXT is `https://bitbucket.org/<ws>/<repo>/pull-requests/<id>', optionally
 followed by a path, a query or a fragment.  Surrounding whitespace is
@@ -32,13 +32,13 @@ number, or nil when TEXT is not such a link."
             :repo (match-string 2 text)
             :id (string-to-number (match-string 3 text))))))
 
-(defun pr-review-bitbucket-link (workspace repo id)
+(cl-defmethod pr-review-host-link ((_host (eql bitbucket)) workspace repo id)
   "Return the canonical link of pull request ID of WORKSPACE/REPO.
 It is `https://bitbucket.org/<ws>/<repo>/pull-requests/<id>', with no
 path, query or fragment after the id."
   (format "https://bitbucket.org/%s/%s/pull-requests/%s" workspace repo id))
 
-(defun pr-review-bitbucket-origin-names-p (url workspace repo)
+(cl-defmethod pr-review-host-origin-names-p ((_host (eql bitbucket)) url workspace repo)
   "Return non-nil when the remote URL names WORKSPACE/REPO.
 URL may be in SSH form (`git@host:ws/repo.git', `ssh://git@host/ws/repo')
 or in HTTPS form (`https://user@host/ws/repo.git').  The host is not
@@ -49,11 +49,6 @@ checked.  The comparison ignores case."
                           `(seq (in ":/") ,workspace "/" ,repo
                                 (? ".git") (? "/") eos))
                          (string-trim url)))))
-
-(defun pr-review-bitbucket-choose-clones (candidates workspace repo &optional overrides)
-  "Return the clones among CANDIDATES that belong to WORKSPACE/REPO on Bitbucket.
-See `pr-review-host-choose-clones' for CANDIDATES and OVERRIDES."
-  (pr-review-host-choose-clones 'bitbucket candidates workspace repo overrides))
 
 ;;;; Error kinds
 
@@ -91,7 +86,7 @@ Return one of the symbols `not-found' (the pull request does not exist),
   (seq-find (lambda (line) (not (string-blank-p line)))
             (split-string stderr "\n")))
 
-(defun pr-review-bitbucket-error-message (id what stderr)
+(cl-defmethod pr-review-host-error-message ((_host (eql bitbucket)) id what stderr)
   "Return the error text for pull request ID when WHAT failed with STDERR.
 WHAT names the step, such as \"fetch\" or \"Bitbucket request\".  The text
 depends on the kind of the error (see `pr-review-bitbucket-error-kind')
@@ -266,18 +261,6 @@ error output go to `*pr-review-log*'."
 
 ;;;; Pull request
 
-(defun pr-review-bitbucket-pull-request (workspace repo id &optional callback)
-  "Read pull request ID of WORKSPACE/REPO from the Bitbucket API.
-Return its API object, the JSON of
-`/repositories/<ws>/<repo>/pullrequests/<id>'; see
-`pr-review-bitbucket-pull-request-facts' for its facts.  With CALLBACK,
-run asynchronously and return the process.  Errors and CALLBACK are as
-in `pr-review-bitbucket--api'."
-  (let ((path (format "/repositories/%s/%s/pullrequests/%s" workspace repo id)))
-    (if callback
-        (pr-review-bitbucket--api path callback)
-      (pr-review-bitbucket--api path))))
-
 ;;;; Full SHA
 
 (defun pr-review-bitbucket-full-sha (workspace repo hash)
@@ -314,7 +297,7 @@ FACTS are its facts, see `pr-review-bitbucket-pull-request-facts'."
   "Signal a `user-error' when pull request ID is in no state pr-review knows.
 FACTS are its facts."
   (let ((state (plist-get facts :state)))
-    (unless (member state '("OPEN" "MERGED" "DECLINED"))
+    (unless (member state (cons "OPEN" pr-review-host-closed-states))
       (user-error "%s" (format "#%s is %s. pr-review knows only open, merged and declined %s"
                                id state "pull requests.")))))
 
@@ -334,17 +317,14 @@ FACTS are its facts."
 ;; request to try); the spec refuses it anyway, in
 ;; `pr-review-bitbucket--check-state'.
 
-(defconst pr-review-bitbucket--closed-states '("MERGED" "DECLINED")
-  "States of a pull request that is fetched by full SHA.")
-
-(defun pr-review-bitbucket--fetch-refspecs (workspace repo id facts)
+(cl-defmethod pr-review-host-fetch-refspecs ((_host (eql bitbucket)) workspace repo id facts)
   "Return what to fetch for pull request ID of WORKSPACE/REPO, or nil.
 For a merged or declined pull request, return (:fetch-source S
 :fetch-destination D), the full SHAs of :source-hash and
 :destination-hash of FACTS (see `pr-review-bitbucket-full-sha').  For
 another, return nil: its branches are fetched.  A failed expansion is a
 `user-error' that names the hash."
-  (when (member (plist-get facts :state) pr-review-bitbucket--closed-states)
+  (when (member (plist-get facts :state) pr-review-host-closed-states)
     (let ((expand
            (lambda (hash)
              (condition-case err
@@ -384,7 +364,8 @@ This function is pure."
             (when inline (list (cons 'inline inline)))
             (when drafts (list (cons 'pending t))))))
 
-(defun pr-review-bitbucket-post-comment (workspace repo id place body drafts)
+(cl-defmethod pr-review-host-post-comment ((_host (eql bitbucket)) workspace repo id
+                                           place body drafts)
   "Post a comment with BODY at PLACE on pull request ID of WORKSPACE/REPO.
 See `pr-review-host-post-comment' for PLACE, DRAFTS and the value.  The
 call is `POST /repositories/<ws>/<repo>/pullrequests/<id>/comments',
@@ -399,19 +380,16 @@ synchronous.  A failure signals `pr-review-bitbucket-error'."
 
 ;;;; Verdict
 
-(defun pr-review-bitbucket-verdict (workspace repo id verdict)
+(cl-defmethod pr-review-host-verdict ((_host (eql bitbucket)) workspace repo id verdict)
   "Give VERDICT on pull request ID of WORKSPACE/REPO.
 VERDICT is `approve', `request-changes' or `decline'.  The call is
 `POST /repositories/<ws>/<repo>/pullrequests/<id>/<verdict>',
 synchronous, with no body.  A failure signals
 `pr-review-bitbucket-error'."
+  (unless (memq verdict '(approve request-changes decline))
+    (error "Unknown verdict: %S" verdict))
   (pr-review-bitbucket--api
-   (format "/repositories/%s/%s/pullrequests/%s/%s" workspace repo id
-           (pcase verdict
-             ('approve "approve")
-             ('request-changes "request-changes")
-             ('decline "decline")
-             (_ (error "Unknown verdict: %S" verdict))))
+   (format "/repositories/%s/%s/pullrequests/%s/%s" workspace repo id verdict)
    nil "POST"))
 
 ;;;; The adapter
@@ -420,30 +398,20 @@ synchronous, with no body.  A failure signals
   "Return the name of Bitbucket."
   "Bitbucket")
 
-(cl-defmethod pr-review-host-parse-link ((_host (eql bitbucket)) text)
-  "Parse TEXT with `pr-review-bitbucket-parse-link'."
-  (pr-review-bitbucket-parse-link text))
-
-(cl-defmethod pr-review-host-link ((_host (eql bitbucket)) workspace repo id)
-  "Return `pr-review-bitbucket-link' of WORKSPACE, REPO and ID."
-  (pr-review-bitbucket-link workspace repo id))
-
-(cl-defmethod pr-review-host-origin-names-p ((_host (eql bitbucket)) url workspace repo)
-  "Return `pr-review-bitbucket-origin-names-p' of URL, WORKSPACE and REPO."
-  (pr-review-bitbucket-origin-names-p url workspace repo))
-
 (cl-defmethod pr-review-host-pull-request ((_host (eql bitbucket)) workspace repo id
                                            &optional callback)
   "Return the facts of pull request ID of WORKSPACE/REPO, read with `bkt'.
-With CALLBACK, read asynchronously; see `pr-review-host-pull-request'."
-  (if callback
-      (pr-review-bitbucket-pull-request
-       workspace repo id
-       (lambda (json error)
-         (funcall callback (and (not error) (pr-review-bitbucket-pull-request-facts json))
-                  error)))
-    (pr-review-bitbucket-pull-request-facts
-     (pr-review-bitbucket-pull-request workspace repo id))))
+The API object is the JSON of `/repositories/<ws>/<repo>/pullrequests/<id>';
+see `pr-review-bitbucket-pull-request-facts' for its facts.  With
+CALLBACK, read asynchronously; see `pr-review-host-pull-request'."
+  (let ((path (format "/repositories/%s/%s/pullrequests/%s" workspace repo id)))
+    (if callback
+        (pr-review-bitbucket--api
+         path
+         (lambda (json error)
+           (funcall callback (and (not error) (pr-review-bitbucket-pull-request-facts json))
+                    error)))
+      (pr-review-bitbucket-pull-request-facts (pr-review-bitbucket--api path)))))
 
 (cl-defmethod pr-review-host-current-user ((_host (eql bitbucket)))
   "Return the account uuid of the Bitbucket user, `.uuid' of `/user'."
@@ -455,30 +423,11 @@ FACTS are its facts."
   (pr-review-bitbucket--check-not-fork workspace repo id facts)
   (pr-review-bitbucket--check-state id facts))
 
-(cl-defmethod pr-review-host-fetch-refspecs ((_host (eql bitbucket)) workspace repo id facts)
-  "Return `pr-review-bitbucket--fetch-refspecs' of WORKSPACE, REPO, ID and FACTS."
-  (pr-review-bitbucket--fetch-refspecs workspace repo id facts))
-
-(cl-defmethod pr-review-host-post-comment ((_host (eql bitbucket)) workspace repo id
-                                           place body drafts)
-  "Post BODY at PLACE on pull request ID of WORKSPACE/REPO, as a draft with DRAFTS.
-See `pr-review-bitbucket-post-comment'."
-  (pr-review-bitbucket-post-comment workspace repo id place body drafts))
-
-(cl-defmethod pr-review-host-verdict ((_host (eql bitbucket)) workspace repo id verdict)
-  "Give VERDICT on pull request ID of WORKSPACE/REPO.
-See `pr-review-bitbucket-verdict'."
-  (pr-review-bitbucket-verdict workspace repo id verdict))
-
 ;; Open check 2 of the peer review spec: the public API has no call that
 ;; publishes draft comments; "Finish review" in the browser does.
 (cl-defmethod pr-review-host-capabilities ((_host (eql bitbucket)))
   "Return the capabilities of Bitbucket: a verdict does not publish drafts."
   (list :publish-drafts nil))
-
-(cl-defmethod pr-review-host-error-message ((_host (eql bitbucket)) id what text)
-  "Return `pr-review-bitbucket-error-message' of ID, WHAT and TEXT."
-  (pr-review-bitbucket-error-message id what text))
 
 (provide 'pr-review-bitbucket)
 ;;; pr-review-bitbucket.el ends here

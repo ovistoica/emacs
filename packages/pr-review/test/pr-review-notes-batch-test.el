@@ -195,6 +195,16 @@ Check that nothing still requires this namespace.
                                     "each note. If the file changed\nsince, find the code by its "
                                     "text; `git diff <commit> -- <file>` shows what moved.")))))
 
+  (it "says nothing of \"@\" when no note is outdated, whatever their commits"
+    (let ((text (pr-review-notes-batch-text
+                 pr-review-notes-batch-test-facts
+                 (list (pr-review-notes-batch-test-note
+                        :id 1 :file "a.clj" :commit "0123456789abcdef0123456789abcdef01234567")
+                       (pr-review-notes-batch-test-note :id 2 :file "b.clj")))))
+      (expect text :not :to-match "@")
+      (expect text :not :to-match "Line numbers belong")
+      (expect text :not :to-match "the commit named on each note")))
+
   (it "names no worktree path, only repository-relative paths"
     (let ((text (pr-review-notes-batch-text
                  pr-review-notes-batch-test-facts
