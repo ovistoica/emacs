@@ -65,6 +65,73 @@
               "Submodule: sql/pg_bitemporal a1b2c3d → e4f5a6b (not reviewed here)"
               "Submodule: vendor/lib 0000000 → 1234567 (not reviewed here)"))))
 
+(describe "Wrapping the description"
+  (it "splits a long paragraph at the last space before the width"
+    (expect (pr-review-magit-wrap-markdown
+             "The quick brown fox jumps over the lazy dog and runs away." 20)
+            :to-equal "The quick brown fox\njumps over the lazy\ndog and runs away."))
+
+  (it "continues a long list item under its text"
+    (expect (pr-review-magit-wrap-markdown
+             (concat "- The quick brown fox jumps over the lazy dog.\n"
+                     "  1. One two three four five six seven.")
+             20)
+            :to-equal (concat "- The quick brown\n  fox jumps over the\n  lazy dog.\n"
+                              "  1. One two three\n     four five six\n     seven.")))
+
+  (it "continues a block quote with its marker"
+    (expect (pr-review-magit-wrap-markdown "> The quick brown fox jumps over the lazy dog." 20)
+            :to-equal "> The quick brown\n> fox jumps over the\n> lazy dog."))
+
+  (it "leaves fenced code blocks and table rows alone"
+    (let ((text (concat "```clojure\n(defn the-quick-brown-fox [jumps over the lazy dog])\n```\n"
+                        "  ~~~\n  ``` the quick brown fox jumps over the lazy dog\n  ~~~\n"
+                        "| the quick brown fox | jumps over the lazy dog |")))
+      (expect (pr-review-magit-wrap-markdown text 20) :to-equal text))
+    (expect (pr-review-magit-wrap-markdown
+             "```\ncode code code code code\n```\nThe quick brown fox jumps" 20)
+            :to-equal "```\ncode code code code code\n```\nThe quick brown fox\njumps"))
+
+  (it "splits a word longer than the width at the first space after it"
+    (expect (pr-review-magit-wrap-markdown
+             "See https://example.com/a/very/long/link/to/somewhere for it" 20)
+            :to-equal "See\nhttps://example.com/a/very/long/link/to/somewhere\nfor it")
+    (expect (pr-review-magit-wrap-markdown "https://example.com/a/very/long/link" 20)
+            :to-equal "https://example.com/a/very/long/link"))
+
+  (it "changes no short line and joins no lines"
+    (expect (pr-review-magit-wrap-markdown "Short.\nAlso short.\n\n- item" 20)
+            :to-equal "Short.\nAlso short.\n\n- item"))
+
+  (it "makes no empty line from trailing spaces"
+    (expect (pr-review-magit-wrap-markdown "Short words here.        " 20)
+            :to-equal "Short words here.        "))
+
+  (it "wraps the current buffer, inserting only plain newlines and spaces"
+    (with-temp-buffer
+      (insert (propertize "- The quick brown fox jumps" 'face 'bold))
+      (pr-review-magit-wrap-region 20)
+      (expect (buffer-string) :to-equal "- The quick brown\n  fox jumps")
+      (expect (get-text-property 1 'face) :to-be 'bold)
+      (expect (text-properties-at 18) :to-be nil))))
+
+(describe "The wrap width of the description"
+  (it "is the option when it is set"
+    (let ((pr-review-description-fill-column 60))
+      (expect (pr-review-magit-description-width) :to-equal 60)))
+
+  (it "is 80 when no window shows the buffer"
+    (let ((pr-review-description-fill-column nil))
+      (with-temp-buffer
+        (expect (pr-review-magit-description-width) :to-equal 80))))
+
+  (it "is the body width of the window minus the indent"
+    (let ((pr-review-description-fill-column nil))
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'get-buffer-window) (lambda (&rest _) 'a-window))
+                  ((symbol-function 'window-body-width) (lambda (&rest _) 100)))
+          (expect (pr-review-magit-description-width) :to-equal 98))))))
+
 (describe "The review status buffer"
   :var (fixture worktree)
   (before-each
@@ -132,6 +199,20 @@
                 :to-equal "Description")
         (expect (buffer-substring-no-properties (oref section content) (oref section end))
                 :to-equal "  Changes **two** things.\n\n  - one\n  - two\n\n"))))
+
+  (it "wraps the description, then indents it"
+    (pr-review-fixture-with-environment
+      (let* ((file (pr-review-git-state-file worktree))
+             (state (pr-review-git-read-state file)))
+        (pr-review-git-write-state
+         file (plist-put state :description
+                         "The quick brown fox jumps.\r\n\r\n- over the lazy dog today")))
+      (let ((pr-review-description-fill-column 20))
+        (pr-review-status-fixture-show worktree))
+      (let ((section (pr-review-status-fixture-section 'pr-review-description)))
+        (expect (buffer-substring-no-properties (oref section content) (oref section end))
+                :to-equal (concat "  The quick brown fox\n  jumps.\n\n"
+                                  "  - over the lazy dog\n    today\n\n")))))
 
   (it "leaves the description out when it is empty"
     (pr-review-fixture-with-environment

@@ -219,6 +219,133 @@ ref `tip' of the review; the submodules are those that change from its
 
 ;;;; Description and commits
 
+(defcustom pr-review-description-fill-column nil
+  "Fixed wrap width of the description in the review status buffer, or nil.
+The width counts the columns of the Markdown text, without the
+indent of the section.  When nil, the description wraps at the body
+width of the window that shows the status buffer, minus that indent,
+or at 80 columns when no window shows it."
+  :type '(choice (const nil) natnum)
+  :group 'pr-review)
+
+(defconst pr-review-magit--description-indent "  "
+  "Indent of each line of the description in the review status buffer.")
+
+(defconst pr-review-magit--line-prefix-regexp
+  "\\( *\\(?:> ?\\)*\\)\\(\\(?:[-*+]\\|[0-9]+[.)]\\) +\\)?"
+  "Regexp for the prefix of a Markdown line, matched at its start.
+Group 1 is the indent and the block quote markers, which a
+continuation line repeats.  Group 2 is the list item marker, which a
+continuation line replaces with spaces.")
+
+(defconst pr-review-magit--fence-regexp
+  "\\` *\\(?:> ?\\)*\\(`\\{3,\\}\\|~\\{3,\\}\\)"
+  "Regexp for a line that opens or closes a fenced code block.")
+
+(defun pr-review-magit--split-line (width)
+  "Split the line at point so that its parts fit in WIDTH columns.
+Point is at the start of the line.  The line is split at the last
+space before WIDTH; a word longer than WIDTH is split at the first
+space after it, or left whole.  Each continuation line starts with the
+prefix that `pr-review-magit--line-prefix-regexp' gives.  Leaves point
+at the start of the last part."
+  (looking-at pr-review-magit--line-prefix-regexp)
+  (let* ((marker (or (match-string-no-properties 2) ""))
+         (continuation (concat (match-string-no-properties 1)
+                               (make-string (length marker) ?\s)))
+         (start (- (match-end 0) (point)))
+         (done nil))
+    (while (not done)
+      (let* ((bol (point))
+             ;; Trailing spaces do not count: they show nothing.
+             (eol (save-excursion (end-of-line) (skip-chars-backward " " bol) (point)))
+             (text-start (+ bol start))
+             (split (and (> (- eol bol) width)
+                         (pr-review-magit--split-point text-start (+ bol width) eol))))
+        (if (not split)
+            (setq done t)
+          (goto-char split)
+          (delete-region (progn (skip-chars-backward " ") (point))
+                         (progn (skip-chars-forward " ") (point)))
+          (insert "\n" continuation)
+          (forward-line 0)
+          (setq start (length continuation)))))))
+
+(defun pr-review-magit--split-point (text-start limit eol)
+  "Return the position of a space to split the current line at, or nil.
+The text of the line starts at TEXT-START and ends at EOL, before any
+trailing spaces; LIMIT is the
+position of the wrap width.  The space is the last one at or before
+LIMIT, else the first one after it.  Either way it lies between text:
+a split never leaves an empty part."
+  (save-excursion
+    (let ((between-text-p
+           (lambda ()
+             (and (save-excursion (skip-chars-backward " " text-start)
+                                  (> (point) text-start))
+                  (save-excursion (skip-chars-forward " " eol)
+                                  (< (point) eol))))))
+      (or (and (< text-start limit)
+               (progn (goto-char (min (1+ limit) eol))
+                      (cl-loop while (search-backward " " text-start t)
+                               when (funcall between-text-p)
+                               return (point))))
+          (progn (goto-char (max text-start limit))
+                 (cl-loop while (search-forward " " eol t)
+                          when (progn (backward-char) (funcall between-text-p))
+                          return (point)
+                          do (forward-char)))))))
+
+(defun pr-review-magit-wrap-region (width &optional start end)
+  "Wrap the Markdown lines from START to END of the current buffer at WIDTH.
+START and END default to the whole buffer.  Each line longer than
+WIDTH columns is split at the last space before WIDTH; a word longer
+than WIDTH is split at the first space after it, or left whole.  Lines
+are only split, never joined.  A continuation line keeps the indent of
+its list item and the `> ' of a block quote.  Lines of a fenced code
+block and table rows (lines that start with `|') are left alone.
+
+Only newlines and spaces are inserted, with no text properties, so the
+buffer may be fontified before."
+  (save-excursion
+    (let ((end (copy-marker (or end (point-max))))
+          fence)
+      (goto-char (or start (point-min)))
+      (forward-line 0)
+      (while (< (point) end)
+        (let ((line (buffer-substring-no-properties (point) (line-end-position))))
+          (cond
+           (fence
+            (when (and (string-match pr-review-magit--fence-regexp line)
+                       (eq (aref (match-string 1 line) 0) (aref fence 0))
+                       (>= (length (match-string 1 line)) (length fence)))
+              (setq fence nil)))
+           ((string-match pr-review-magit--fence-regexp line)
+            (setq fence (match-string 1 line)))
+           ((string-match-p "\\` *|" line))
+           (t (pr-review-magit--split-line width))))
+        (forward-line 1))
+      (set-marker end nil))))
+
+(defun pr-review-magit-wrap-markdown (text width)
+  "Return the Markdown TEXT with its lines wrapped at WIDTH columns.
+See `pr-review-magit-wrap-region'."
+  (with-temp-buffer
+    (insert text)
+    (pr-review-magit-wrap-region width)
+    (buffer-string)))
+
+(defun pr-review-magit-description-width ()
+  "Return the wrap width of the description in the current status buffer.
+It is `pr-review-description-fill-column' when set, else the body width
+of the window that shows the buffer, minus the indent of the
+description, else 80."
+  (or pr-review-description-fill-column
+      (when-let* ((window (get-buffer-window (current-buffer) t)))
+        (max 1 (- (window-body-width window)
+                  (length pr-review-magit--description-indent))))
+      80))
+
 (defun pr-review-magit--indent (text indent)
   "Return TEXT with each line that is not empty prefixed with INDENT.
 Line ends `\\r\\n' become `\\n', and blank lines at the end go."
@@ -228,12 +355,17 @@ Line ends `\\r\\n' become `\\n', and blank lines at the end go."
 
 (defun pr-review-magit-insert-description ()
   "Insert the description of the pull request, as raw Markdown, indented.
-It starts collapsed.  Nothing is inserted when the description is empty."
+Its lines are wrapped at `pr-review-magit-description-width'.  It starts
+collapsed.  Nothing is inserted when the description is empty."
   (when-let* ((text (plist-get (pr-review-magit--state) :description))
               ((not (string-blank-p text))))
-    (magit-insert-section (pr-review-description nil t)
-      (magit-insert-heading "Description")
-      (insert (pr-review-magit--indent text "  ") "\n\n"))))
+    (let ((width (pr-review-magit-description-width)))
+      (magit-insert-section (pr-review-description nil t)
+        (magit-insert-heading "Description")
+        (insert (pr-review-magit--indent
+                 (pr-review-magit-wrap-markdown (string-replace "\r\n" "\n" text) width)
+                 pr-review-magit--description-indent)
+                "\n\n")))))
 
 (defun pr-review-magit--commits (range)
   "Return the commits of RANGE, oldest first, as (HASH SHORT SUBJECT BODY)."
