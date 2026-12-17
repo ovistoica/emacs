@@ -92,6 +92,22 @@
              "```\ncode code code code code\n```\nThe quick brown fox jumps" 20)
             :to-equal "```\ncode code code code code\n```\nThe quick brown fox\njumps"))
 
+  (it "closes a fence only with a fence of the same character, as long, with no info string"
+    (let ((text (concat "```\n```python\ncode code code code code\n``\n~~~~\n"
+                        "code code code code code\n````  \nThe quick brown fox jumps")))
+      (expect (pr-review-magit-wrap-markdown text 20)
+              :to-equal (concat "```\n```python\ncode code code code code\n``\n~~~~\n"
+                                "code code code code code\n````  \nThe quick brown fox\njumps")))
+    (expect (pr-review-magit-wrap-markdown
+             "````\n```\ncode code code code code\n````\ncode code code code code" 20)
+            :to-equal "````\n```\ncode code code code code\n````\ncode code code code\ncode"))
+
+  (it "opens a fence only with at most 3 spaces of indent after the quote markers"
+    (expect (pr-review-magit-wrap-markdown
+             "    ```\nThe quick brown fox jumps\n> ```\n> code code code code code" 20)
+            :to-equal (concat "    ```\nThe quick brown fox\njumps\n"
+                              "> ```\n> code code code code code")))
+
   (it "splits a word longer than the width at the first space after it"
     (expect (pr-review-magit-wrap-markdown
              "See https://example.com/a/very/long/link/to/somewhere for it" 20)

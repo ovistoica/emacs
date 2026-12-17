@@ -234,16 +234,35 @@ or at 80 columns when no window shows it."
 (defconst pr-review-magit--description-indent "  "
   "Indent of each line of the description in the review status buffer.")
 
+(defconst pr-review-magit--quote-prefix-regexp
+  "\\(?: \\{0,3\\}> ?\\)*"
+  "Regexp for the block quote markers at the start of a Markdown line.
+It has no group.")
+
 (defconst pr-review-magit--line-prefix-regexp
-  "\\( *\\(?:> ?\\)*\\)\\(\\(?:[-*+]\\|[0-9]+[.)]\\) +\\)?"
+  (concat "\\(" pr-review-magit--quote-prefix-regexp " *\\)"
+          "\\(\\(?:[-*+]\\|[0-9]+[.)]\\) +\\)?")
   "Regexp for the prefix of a Markdown line, matched at its start.
 Group 1 is the indent and the block quote markers, which a
 continuation line repeats.  Group 2 is the list item marker, which a
 continuation line replaces with spaces.")
 
 (defconst pr-review-magit--fence-regexp
-  "\\` *\\(?:> ?\\)*\\(`\\{3,\\}\\|~\\{3,\\}\\)"
-  "Regexp for a line that opens or closes a fenced code block.")
+  (concat "\\`" pr-review-magit--quote-prefix-regexp
+          " \\{0,3\\}\\(`\\{3,\\}\\|~\\{3,\\}\\)")
+  "Regexp for a line that opens a fenced code block.
+Group 1 is the fence.  As in CommonMark, it has at most 3 spaces of
+indent after the block quote markers.")
+
+(defun pr-review-magit--closing-fence-p (line fence)
+  "Return non-nil when LINE closes the code block opened by FENCE.
+As in CommonMark, the closing fence has the character of FENCE, at
+least as many of it, at most 3 spaces of indent after the block quote
+markers, and nothing after it but spaces."
+  (string-match-p (concat "\\`" pr-review-magit--quote-prefix-regexp " \\{0,3\\}"
+                          (regexp-quote fence) (regexp-quote (substring fence 0 1)) "*"
+                          "[ \t]*\\'")
+                  line))
 
 (defun pr-review-magit--split-line (width)
   "Split the line at point so that its parts fit in WIDTH columns.
@@ -319,9 +338,7 @@ buffer may be fontified before."
         (let ((line (buffer-substring-no-properties (point) (line-end-position))))
           (cond
            (fence
-            (when (and (string-match pr-review-magit--fence-regexp line)
-                       (eq (aref (match-string 1 line) 0) (aref fence 0))
-                       (>= (length (match-string 1 line)) (length fence)))
+            (when (pr-review-magit--closing-fence-p line fence)
               (setq fence nil)))
            ((string-match pr-review-magit--fence-regexp line)
             (setq fence (match-string 1 line)))
