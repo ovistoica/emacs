@@ -19,8 +19,13 @@
   "The state of the fake code host, a plist.
 :origin is the remote URL that names the fake repository, :facts the
 facts plist of its pull request, :user the id of the current user and
-:fail a list of the operations that fail: `pull-request' and
-`current-user'.
+:fail a list of the operations that fail: `pull-request',
+`current-user' and `verdict'.
+
+A verdict is recorded in :verdicts, oldest first, as the symbol
+`approve', `request-changes' or `decline'; a failed one records
+nothing.  :capabilities is the plist of `pr-review-host-capabilities',
+nil (drafts are not published by a verdict) by default.
 
 Posting a comment counts :comment-calls up and records the comment in
 :comments, oldest first, as (:id ID :place PLACE :body BODY :drafts
@@ -126,6 +131,18 @@ DRAFTS asks for a draft.  See `pr-review-fake-host' for the switches."
       (list :id comment-id
             :link (format "fake:%s/%s/%s/comments/%s" workspace repo id comment-id)
             :pending (and drafts (not (plist-get pr-review-fake-host :publishes-drafts)))))))
+
+(cl-defmethod pr-review-host-verdict ((_host (eql fake)) _workspace _repo _id verdict)
+  "Record VERDICT in :verdicts, or fail when `verdict' is in :fail."
+  (when (pr-review-fake-host--fails-p 'verdict)
+    (signal 'pr-review-fake-host-error (pr-review-fake-host--error 'verdict)))
+  (setq pr-review-fake-host
+        (plist-put pr-review-fake-host :verdicts
+                   (append (plist-get pr-review-fake-host :verdicts) (list verdict)))))
+
+(cl-defmethod pr-review-host-capabilities ((_host (eql fake)))
+  "Return the :capabilities of `pr-review-fake-host'."
+  (plist-get pr-review-fake-host :capabilities))
 
 (cl-defmethod pr-review-host-check ((_host (eql fake)) _workspace _repo _id _facts)
   "Accept every pull request of the fake host."

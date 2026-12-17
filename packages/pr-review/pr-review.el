@@ -1316,7 +1316,7 @@ suffix to the Notes or the Review group."
     ("u" "Undo the last refresh" pr-review-undo-refresh)
     ("o" "Open a review" pr-review-open)]])
 
-;; The Review group ends as g u t i a s o f, the order of the spec.
+;; The Review group ends as g u t i a s V o f, the order of the spec.
 (transient-append-suffix 'pr-review-menu "u" '("s" "Submit notes" pr-review-submit))
 
 (transient-insert-suffix 'pr-review-menu "s"
@@ -1326,6 +1326,145 @@ suffix to the Notes or the Review group."
   '("t" "Toggle agent or peer review" pr-review-toggle-kind))
 
 (transient-append-suffix 'pr-review-menu "v" '("r" "Reopen sent note" pr-review-note-reopen))
+
+;;;; Verdict
+
+;; In a peer review, the reviewer approves, requests changes or declines
+;; the pull request from Emacs.  `pr-review-verdict-flow' is the flow
+;; from the waiting drafts on, which the finish of a peer review reuses;
+;; `pr-review-verdict' adds the refusals.
+
+(defconst pr-review-verdict-choices
+  '(("Approve" . approve)
+    ("Request changes" . request-changes)
+    ("Decline" . decline)
+    ("No verdict" . none))
+  "The choices of a verdict, with the verdict of `pr-review-host-verdict'.")
+
+(defconst pr-review-verdict-reports
+  '((approve . "approved")
+    (request-changes . "changes requested")
+    (decline . "declined"))
+  "The report of each verdict, after `#N '.")
+
+(defconst pr-review-verdict-draft-choices
+  '(("Open the pull request in the browser" . browser)
+    ("Give the verdict from Emacs anyway" . emacs)
+    ("No verdict" . none))
+  "The choices when draft comments wait, the first is the default.")
+
+(defun pr-review-verdict-default (notes)
+  "Return the default choice of a verdict on a review with NOTES.
+NOTES is a list of notes.  It is `Request changes' when one of them
+was posted to the code host (see `pr-review-notes-posted-p'), else
+`Approve'.  This function is pure."
+  (if (seq-some #'pr-review-notes-posted-p notes) "Request changes" "Approve"))
+
+(defun pr-review-verdict-waiting-drafts (notes)
+  "Return the number of NOTES posted as draft comments that still wait.
+NOTES is a list of notes; a waiting draft has :pending in its :sent
+mark.  A pending comment is visible only to its author, so the notes'
+sent marks are read, not the code host.  This function is pure."
+  (seq-count (lambda (note) (plist-get (plist-get note :sent) :pending)) notes))
+
+(defun pr-review--verdict-drafts-choice (host count)
+  "Ask what to do about COUNT draft comments that wait on HOST.
+Return `browser', `emacs' or `none'."
+  (let* ((default (caar pr-review-verdict-draft-choices))
+         (text (format "%d draft %s waiting. %s publishes them only with %s"
+                       count (if (= count 1) "comment is" "comments are")
+                       (pr-review-host-name host) "Finish review in the browser."))
+         (answer (completing-read
+                  (concat text " " (format-prompt "What now" default))
+                  (mapcar #'car pr-review-verdict-draft-choices) nil t nil nil default)))
+    (cdr (assoc answer pr-review-verdict-draft-choices))))
+
+(defun pr-review--verdict-give (host state verdict)
+  "Give VERDICT on the pull request of the review whose state is STATE.
+HOST is its code host.  A failed call is a `user-error' with the host's
+message; see `pr-review-host-error-message'."
+  (let ((id (plist-get state :id)))
+    (condition-case err
+        (pr-review-host-verdict host (plist-get state :workspace) (plist-get state :repo)
+                                id verdict)
+      (pr-review-host-error
+       (pr-review--host-error host id "verdict" (plist-get (cdr err) :err))))
+    (message "#%s %s" id (alist-get verdict pr-review-verdict-reports))))
+
+(defun pr-review-verdict-flow (review)
+  "Ask for the verdict on the pull request of REVIEW and give it.
+REVIEW is a plist with :git-dir, as `pr-review--current-review' gives;
+its worktree may be gone.  The caller has checked that it is a peer
+review of an open pull request.
+
+When draft comments of the review wait and the code host does not
+publish them with a verdict (see `pr-review-host-capabilities'), first
+offer the browser, where the reviewer publishes them and gives the
+verdict, the verdict from Emacs anyway, or no verdict.  Then ask:
+approve, request changes, decline or no verdict; see
+`pr-review-verdict-default'.  Decline asks a second time.
+
+Return the outcome: `approve', `request-changes' or `decline' when that
+verdict was given, `browser' when the browser was opened instead, or
+`none' when no verdict was given.  A failed call to the code host
+signals a `user-error', so a caller such as the finish stops there."
+  (let* ((git-dir (plist-get review :git-dir))
+         (state (pr-review-git-read-state (pr-review-git-state-file-in git-dir)))
+         (host (pr-review-host-of state))
+         (id (plist-get state :id))
+         (notes (plist-get (pr-review-notes-read git-dir) :notes))
+         (waiting (pr-review-verdict-waiting-drafts notes))
+         (step (if (and (> waiting 0)
+                        (not (plist-get (pr-review-host-capabilities host) :publish-drafts)))
+                   (pr-review--verdict-drafts-choice host waiting)
+                 'emacs)))
+    (pcase step
+      ('browser
+       (browse-url (pr-review-host-link host (plist-get state :workspace)
+                                        (plist-get state :repo) id))
+       (message "#%s: give the verdict with Finish review in the browser" id)
+       'browser)
+      ('none
+       (message "#%s: no verdict" id)
+       'none)
+      (_
+       (let* ((default (pr-review-verdict-default notes))
+              (answer (completing-read (format-prompt "Verdict on #%s" default id)
+                                       (mapcar #'car pr-review-verdict-choices)
+                                       nil t nil nil default))
+              (verdict (cdr (assoc answer pr-review-verdict-choices)))
+              ;; The spec's wording asks first, then warns, so the
+              ;; prompt does not end with the question mark.
+              (decline-prompt (format "Decline #%s? %s may not let it be reopened. "
+                                      id (pr-review-host-name host))))
+         (cond ((or (eq verdict 'none)
+                    (and (eq verdict 'decline) (not (yes-or-no-p decline-prompt))))
+                (message "#%s: no verdict" id)
+                'none)
+               (t
+                (pr-review--verdict-give host state verdict)
+                verdict)))))))
+
+;;;###autoload
+(defun pr-review-verdict ()
+  "Approve, request changes on or decline the pull request of this review.
+Only in a peer review, and only for an open pull request: a merged or
+declined one has no verdict.  When draft comments of this review
+wait, offer the browser first: the code host may publish them only
+there.  See `pr-review-verdict-flow'."
+  (interactive)
+  (let* ((review (pr-review--current-review))
+         (state (pr-review--chat-state review)))
+    (unless (eq (pr-review-git-kind state) 'peer)
+      (user-error "Verdicts are for peer reviews"))
+    (when (member (plist-get state :state) pr-review--closed-states)
+      (user-error "#%s is %s: no verdict" (plist-get state :id)
+                  (downcase (plist-get state :state))))
+    (pr-review-check-interrupted (plist-get review :worktree))
+    (pr-review-verdict-flow review)))
+
+(transient-append-suffix 'pr-review-menu "s"
+  '("V" "Give the verdict" pr-review-verdict :if pr-review-peer-review-p))
 
 ;;;; Source buffers and the implementing worktree
 
