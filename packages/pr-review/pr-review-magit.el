@@ -123,13 +123,15 @@ in REVIEWED, and partly reviewed when it is in both.  The text reads
 
 (defun pr-review-magit-header-lines (facts)
   "Return the lines of the header of a review status buffer, top to bottom.
-FACTS is a plist with :id, :title, :author, :source and :destination
+FACTS is a plist with :id, :title, :author, :kind (see
+`pr-review-git-kind'), :source and :destination
 \(branch names), :tip and :subject (short hash and subject of the
 reviewed commit), :link, :progress (see `pr-review-magit-progress-text'),
 :state (`OPEN', `MERGED' or `DECLINED') and :submodules, a list of
 \(PATH OLD NEW) with the short hashes of each changed submodule.
 
-The lines are `Review:', `Author:', `Branch:', `Tip:', `Link:' and
+The lines are `Review:', `Author:', `Kind:' (`Agent review' or `Peer
+review'), `Branch:', `Tip:', `Link:' and
 `Progress:', then `State:' only when the pull request is merged or
 declined, then one `Submodule:' line per changed submodule."
   (let ((hash (lambda (text) (propertize text 'font-lock-face 'magit-hash)))
@@ -139,6 +141,9 @@ declined, then one `Submodule:' line per changed submodule."
             "Review:" (funcall hash (format "#%s" (plist-get facts :id))) " "
             (propertize (or (plist-get facts :title) "") 'font-lock-face 'bold))
            (pr-review-magit--header-line "Author:" (or (plist-get facts :author) ""))
+           (pr-review-magit--header-line "Kind:" (if (eq (pr-review-git-kind facts) 'peer)
+                                                     "Peer review"
+                                                   "Agent review"))
            (pr-review-magit--header-line
             "Branch:" (funcall branch (plist-get facts :source)) " → "
             (funcall branch (plist-get facts :destination)))

@@ -226,7 +226,7 @@ see `pr-review-host-fetch-refspecs'."
   (append (pr-review-host-fetch-refspecs host workspace repo id facts) facts))
 
 ;;;###autoload
-(defun pr-review-open (link)
+(defun pr-review-open (link &optional flip)
   "Open a new review of the Bitbucket pull request at LINK, or return to one.
 LINK is a link, or a review plist of `pr-review-list-reviews'.
 Interactively, choose among the existing reviews of every clone, or type
@@ -237,15 +237,21 @@ A review that exists opens its status buffer as it is, with no fetch.
 For a new one, fetch the pull request into private refs of the local
 clone and open a review worktree next to the clone, with every change of
 the pull request unstaged, in a Magit status buffer.  No branch and no
-remote-tracking ref of the clone moves."
-  (interactive (list (pr-review--read-review)))
+remote-tracking ref of the clone moves.
+
+A new review is a peer review when someone else than the current user
+of the code host wrote the pull request, else an agent review.  With a
+prefix argument FLIP, it is the other kind.  FLIP does nothing on a
+review that exists; `pr-review-toggle-kind' changes its kind."
+  (interactive (list (pr-review--read-review) current-prefix-arg))
   (if (consp link)
       (pr-review--open-existing link)
-    (pr-review--open-link link)))
+    (pr-review--open-link link flip)))
 
-(defun pr-review--open-link (link)
+(defun pr-review--open-link (link &optional flip)
   "Open the review of the pull request at LINK, new or existing.
-The host of `pr-review-hosts' that parses LINK owns it."
+The host of `pr-review-hosts' that parses LINK owns it.  FLIP is the
+prefix argument of `pr-review-open'."
   (let* ((parsed (or (pr-review-host-read-link link)
                      (user-error "Not a %s pull request link: %s"
                                  (mapconcat #'pr-review-host-name pr-review-hosts " or ")
@@ -256,21 +262,41 @@ The host of `pr-review-hosts' that parses LINK owns it."
          (id (plist-get parsed :id)))
     (if-let* ((review (pr-review--find-review workspace repo id)))
         (pr-review--open-existing review)
-      (pr-review--open-new host workspace repo id))))
+      (pr-review--open-new host workspace repo id flip))))
 
-(defun pr-review--open-new (host workspace repo id)
+(defun pr-review--detect-kind (host facts)
+  "Return the kind of a new review of the pull request with FACTS on HOST.
+It is `peer' when the :author-id of FACTS is not the current user of
+HOST (see `pr-review-host-current-user'), else `agent'.  When the
+current user cannot be read, return `unknown': the caller opens an agent
+review and says how to toggle it."
+  (let ((user (condition-case nil
+                  (pr-review-host-current-user host)
+                (pr-review-host-error nil))))
+    (cond ((not user) 'unknown)
+          ((equal user (plist-get facts :author-id)) 'agent)
+          (t 'peer))))
+
+(defun pr-review--open-new (host workspace repo id &optional flip)
   "Open a new review of pull request ID of WORKSPACE/REPO on the code HOST.
 The review stores HOST as :host, and the canonical link of the pull
 request (see `pr-review-host-link'), whatever path, query or fragment
-the link typed by the user had."
+the link typed by the user had.  It stores the kind of
+`pr-review--detect-kind' as :kind, or the other kind when FLIP is
+non-nil."
   (pr-review-git-check-version)
   (pr-review-magit-check-internals)
   (let* ((clone (pr-review-find-clone workspace repo host))
          (facts (pr-review--read-pull-request host workspace repo id)))
     (pr-review-host-check host workspace repo id facts)
     (setq facts (pr-review--fetch-facts host workspace repo id facts))
-    (let* ((state (list :link (pr-review-host-link host workspace repo id)
-                        :host host
+    (let* ((detected (pr-review--detect-kind host facts))
+           (kind (if (eq detected 'peer)
+                     (if flip 'agent 'peer)
+                   (if flip 'peer 'agent)))
+           (hint (and (eq detected 'unknown) (not flip)))
+           (state (list :link (pr-review-host-link host workspace repo id)
+                        :host host :kind kind
                         :workspace workspace :repo repo :id id :clone clone
                         :source (plist-get facts :source)
                         :destination (plist-get facts :destination)
@@ -287,7 +313,8 @@ the link typed by the user had."
                                       (pr-review--git-step-name (plist-get (cdr err) :args))
                                       (plist-get (cdr err) :err))))))
       (pr-review-magit-show worktree)
-      (message "#%s: review opened in %s" id (abbreviate-file-name worktree))
+      (message "#%s: review opened in %s%s" id (abbreviate-file-name worktree)
+               (if hint ". Type C-c r t if this is a peer review" ""))
       ;; After the message above, so that its text stays in the echo area.
       (pr-review-check-implementing-worktree worktree))))
 
@@ -1006,9 +1033,11 @@ in the compose buffer never change the stored notes."
 (defun pr-review-attach-chat ()
   "Attach this review to an ECA chat, which becomes its target chat.
 Choose the chat from the same list as `pr-review-submit'.  Nothing is
-sent; the next submit goes to that chat while it is open."
+sent; the next submit goes to that chat while it is open.  A peer
+review has no chat: it refuses."
   (interactive)
   (let ((review (pr-review--current-review)))
+    (pr-review--refuse-in-peer-review review)
     (pr-review-check-interrupted (plist-get review :worktree))
     (let ((records (pr-review--chat-records review)))
       (unless records
@@ -1018,6 +1047,48 @@ sent; the next submit goes to that chat while it is open."
         (message "#%s is attached to the chat %s"
                  (plist-get (pr-review--chat-state review) :id)
                  (plist-get record :title))))))
+
+;;;; The kind of a review
+
+(defun pr-review--kind (review)
+  "Return the kind of REVIEW, a plist of `pr-review--current-review'.
+See `pr-review-git-kind'."
+  (pr-review-git-kind (pr-review--chat-state review)))
+
+(defun pr-review--refuse-in-peer-review (review)
+  "Signal a `user-error' when REVIEW is a peer review.
+REVIEW is a plist of `pr-review--current-review'.  The commands about
+agents, such as `pr-review-attach-chat', call it first."
+  (when (eq (pr-review--kind review) 'peer)
+    (user-error "Not in a peer review")))
+
+(defun pr-review-agent-review-p ()
+  "Return non-nil when `default-directory' is not in a peer review.
+That is in an agent review, or outside a review worktree.  It is the
+`:if' of the agent-only suffixes of `pr-review-menu'."
+  (not (pr-review-peer-review-p)))
+
+(defun pr-review-peer-review-p ()
+  "Return non-nil when `default-directory' is in a peer review.
+It is the `:if' of the peer-only suffixes of `pr-review-menu'."
+  (when-let* ((review (pr-review-git-review-worktree)))
+    (eq (pr-review--kind review) 'peer)))
+
+;;;###autoload
+(defun pr-review-toggle-kind ()
+  "Toggle this review between an agent review and a peer review.
+It writes :kind in `pr-review.eld' and redraws the status buffer.
+Nothing else changes: unsent notes stay unsent, sent notes keep their
+marks and the target chat stays stored, so toggling back loses nothing."
+  (interactive)
+  (let* ((review (pr-review--current-review))
+         (file (pr-review-git-state-file-in (plist-get review :git-dir)))
+         (state (pr-review-git-read-state file))
+         (kind (if (eq (pr-review-git-kind state) 'peer) 'agent 'peer)))
+    (pr-review-git-write-state file (plist-put state :kind kind))
+    (pr-review-magit-refresh-status (plist-get review :worktree))
+    (message "#%s is now %s" (plist-get state :id)
+             (if (eq kind 'peer) "a peer review" "an agent review"))))
 
 ;;;; Menu
 
@@ -1037,10 +1108,14 @@ suffix to the Notes or the Review group."
     ("u" "Undo the last refresh" pr-review-undo-refresh)
     ("o" "Open a review" pr-review-open)]])
 
-;; The Review group ends as g u i a s o f, the order of the spec.
+;; The Review group ends as g u t i a s o f, the order of the spec.
 (transient-append-suffix 'pr-review-menu "u" '("s" "Submit notes" pr-review-submit))
 
-(transient-insert-suffix 'pr-review-menu "s" '("a" "Attach to a chat" pr-review-attach-chat))
+(transient-insert-suffix 'pr-review-menu "s"
+  '("a" "Attach to a chat" pr-review-attach-chat :if pr-review-agent-review-p))
+
+(transient-append-suffix 'pr-review-menu "u"
+  '("t" "Toggle agent or peer review" pr-review-toggle-kind))
 
 (transient-append-suffix 'pr-review-menu "v" '("r" "Reopen sent note" pr-review-note-reopen))
 
@@ -1087,9 +1162,11 @@ From a source buffer of the review worktree, a hunk or a file section of
 the review status buffer, visit the same file in the worktree that has
 the source branch checked out, at the line that matches after the
 agent's commits and uncommitted edits there.  A line that was removed
-there maps to the nearest line.  It only visits."
+there maps to the nearest line.  It only visits.  A peer review has no
+implementing worktree: it refuses."
   (interactive)
   (let* ((worktree (file-name-as-directory (pr-review--current-worktree)))
+         (_ (pr-review--refuse-in-peer-review (pr-review--current-review)))
          (_ (pr-review-check-interrupted worktree))
          (place (pr-review--implementing-place worktree))
          (file (car place))
@@ -1110,7 +1187,8 @@ there maps to the nearest line.  It only visits."
         (forward-line (1- line))))))
 
 (transient-insert-suffix 'pr-review-menu "a"
-  '("i" "Visit in the implementing worktree" pr-review-visit-implementing-file))
+  '("i" "Visit in the implementing worktree" pr-review-visit-implementing-file
+    :if pr-review-agent-review-p))
 
 (defun pr-review-implementing-text (ahead dirty)
   "Return what to tell about the implementing worktree, or nil.
@@ -1127,12 +1205,14 @@ non-nil when it has uncommitted changes to tracked files."
 (defun pr-review-implementing-check-text (worktree &rest _)
   "Return what to tell about the implementing worktree of the review WORKTREE.
 The text of `pr-review-implementing-text', or nil.  Only for an open
-pull request, and only when exactly one implementing worktree matches:
-the check never asks.  Nothing is fetched.  The rest of the arguments
+pull request of an agent review, and only when exactly one implementing
+worktree matches: the check never asks.  A peer review has no
+implementing worktree.  Nothing is fetched.  The rest of the arguments
 are ignored, so this function is on `pr-review-after-refresh-functions',
 which shows the text under the refresh report."
   (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
-    (when (equal (plist-get state :state) "OPEN")
+    (when (and (equal (plist-get state :state) "OPEN")
+               (eq (pr-review-git-kind state) 'agent))
       (pcase (pr-review--implementing-candidates worktree)
         (`(,implementing)
          (when-let* ((commit (pr-review--reviewed-commit
@@ -1154,13 +1234,16 @@ it is information only."
   "Tell where to edit instead of inserting into a read-only review buffer.
 When the buffer is writable, insert CHAR N times as `self-insert-command'
 does.  Otherwise signal a `user-error' that points to `C-c r i', or to a
-review note when the pull request has no implementing worktree."
+review note in a peer review or when the pull request has no
+implementing worktree."
   (interactive (list (prefix-numeric-value current-prefix-arg) last-command-event))
   (if (not buffer-read-only)
       (progn
         (setq this-command #'self-insert-command)
         (self-insert-command n char))
-    (user-error "%s" (if (pr-review--implementing-candidates (pr-review--current-worktree))
+    (user-error "%s" (if (and (not (pr-review-peer-review-p))
+                              (pr-review--implementing-candidates
+                               (pr-review--current-worktree)))
                          "Read-only. Type C-c r i to visit the implementing worktree"
                        "Read-only: review worktree. Write a review note instead."))))
 
