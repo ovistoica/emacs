@@ -128,13 +128,16 @@ FACTS is a plist with :id, :title, :author, :kind (see
 `pr-review-git-kind'), :source and :destination
 \(branch names), :tip and :subject (short hash and subject of the
 reviewed commit), :link, :progress (see `pr-review-magit-progress-text'),
-:state (`OPEN', `MERGED' or `DECLINED') and :submodules, a list of
-\(PATH OLD NEW) with the short hashes of each changed submodule.
+:state (`open', `merged' or `closed'), :host (the code host, `bitbucket'
+when nil) and :submodules, a list of \(PATH OLD NEW) with the short
+hashes of each changed submodule.
 
 The lines are `Review:', `Author:', `Kind:' (`Agent review' or `Peer
 review'), `Branch:', `Tip:', `Link:' and
 `Progress:', then `State:' only when the pull request is merged or
-declined, then one `Submodule:' line per changed submodule."
+closed, in capitals with the host's word (see
+`pr-review-host-state-name'), then one `Submodule:' line per changed
+submodule."
   (let ((hash (lambda (text) (propertize text 'font-lock-face 'magit-hash)))
         (branch (lambda (text) (propertize text 'font-lock-face 'magit-branch-remote))))
     (append
@@ -153,9 +156,11 @@ declined, then one `Submodule:' line per changed submodule."
             "Link:" (propertize (plist-get facts :link) 'font-lock-face 'link))
            (pr-review-magit--header-line
             "Progress:" (propertize (plist-get facts :progress) 'font-lock-face 'success)))
-     (when (member (plist-get facts :state) pr-review-host-closed-states)
+     (when (memq (plist-get facts :state) pr-review-host-closed-states)
        (list (pr-review-magit--header-line
-              "State:" (propertize (plist-get facts :state) 'font-lock-face 'warning))))
+              "State:" (propertize (upcase (pr-review-host-state-name
+                                            (pr-review-host-of facts) (plist-get facts :state)))
+                                   'font-lock-face 'warning))))
      (mapcar (pcase-lambda (`(,path ,old ,new))
                (pr-review-magit--header-line
                 "Submodule:" path " " (funcall hash old) " → " (funcall hash new)

@@ -157,7 +157,7 @@ and :destination (branch names) and :id."
                      :source (plist-get fixture :source)
                      :destination (plist-get fixture :destination)
                      :title "The fixture pull request" :author "Agent"
-                     :description "Changes." :state "OPEN")))
+                     :description "Changes." :state 'open)))
     (while fields
       (setq state (plist-put state (pop fields) (pop fields))))
     state))

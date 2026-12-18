@@ -341,23 +341,29 @@ the directory of the new worktree."
 
 (describe "pr-review-implementing-text"
   (it "says how many commits the implementing worktree is ahead"
-    (expect (pr-review-implementing-text 2 nil)
+    (expect (pr-review-implementing-text 'bitbucket 2 nil)
             :to-equal (concat "The implementing worktree is 2 commits ahead of Bitbucket. "
                               "This review shows Bitbucket."))
-    (expect (pr-review-implementing-text 1 nil)
+    (expect (pr-review-implementing-text 'bitbucket 1 nil)
             :to-equal (concat "The implementing worktree is 1 commit ahead of Bitbucket. "
                               "This review shows Bitbucket.")))
 
   (it "says when it has uncommitted changes, after the commits"
-    (expect (pr-review-implementing-text 0 t)
+    (expect (pr-review-implementing-text 'bitbucket 0 t)
             :to-equal "The implementing worktree has uncommitted changes.")
-    (expect (pr-review-implementing-text 2 t)
+    (expect (pr-review-implementing-text 'bitbucket 2 t)
             :to-equal (concat "The implementing worktree is 2 commits ahead of Bitbucket. "
                               "This review shows Bitbucket. "
                               "The implementing worktree has uncommitted changes.")))
 
   (it "says nothing when the implementing worktree equals Bitbucket"
-    (expect (pr-review-implementing-text 0 nil) :to-equal nil)))
+    (expect (pr-review-implementing-text 'bitbucket 0 nil) :to-equal nil))
+
+  (it "names the code host of the review"
+    (cl-defmethod pr-review-host-name ((_host (eql source-test))) "Elsewhere")
+    (expect (pr-review-implementing-text 'source-test 1 nil)
+            :to-equal (concat "The implementing worktree is 1 commit ahead of Elsewhere. "
+                              "This review shows Elsewhere."))))
 
 (defun pr-review-source-test--messages ()
   "Return the texts of the calls of the `message' spy."

@@ -30,6 +30,11 @@
   (it "reads the :host of a state file"
     (expect (pr-review-host-of '(:host fake :id 1)) :to-be 'fake)))
 
+(describe "pr-review-host-state-name"
+  (it "gives each host's own word for a state"
+    (expect (pr-review-host-state-name 'fake 'closed) :to-equal "closed")
+    (expect (pr-review-host-state-name 'bitbucket 'closed) :to-equal "declined")))
+
 (describe "pr-review-host-read-link"
   (it "gives the link to the first host of pr-review-hosts that parses it"
     (let ((pr-review-hosts '(fake bitbucket)))
@@ -96,7 +101,35 @@
             (projectile-known-projects (list clone)))
         (expect (pr-review-open (pr-review-fake-host-link fixture))
                 :to-throw 'user-error
-                '("#1: Fake request failed on the fake host: fake pull-request failed"))))))
+                '("#1: Fake request failed on the fake host: fake pull-request failed")))))
+
+  (it "finds a clone whose upstream, not origin, names the repository, and fetches from it"
+    (pr-review-fixture-with-environment
+      ;; The reviewer's clone: origin is the reviewer's fork, which lacks the
+      ;; pull request; upstream is the repository of the pull request.
+      (let ((fork (expand-file-name "fork.git" (plist-get fixture :root))))
+        (pr-review-fixture-git (plist-get fixture :root) "init" "-q" "--bare" fork)
+        (pr-review-fixture-git clone "remote" "rename" "origin" "upstream")
+        (pr-review-fixture-git clone "remote" "add" "origin" fork))
+      (spy-on 'message)
+      (let ((pr-review-hosts '(fake))
+            (pr-review-clone-directories nil)
+            (projectile-known-projects (list clone))
+            (worktree (pr-review-git-worktree-directory clone 1))
+            (agent (plist-get fixture :agent)))
+        (pr-review-open (pr-review-fake-host-link fixture))
+        (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                           :remote)
+                :to-equal "upstream")
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+                :to-equal (pr-review-fixture-git agent "rev-parse" pr-review-fixture-source))
+        (pr-review-fixture-agent-push fixture 'commit-on-top)
+        (let ((default-directory worktree))
+          (pr-review-refresh))
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+                :to-equal (pr-review-fixture-git agent "rev-parse" pr-review-fixture-source))
+        (expect (pr-review-fixture-git worktree "diff" "--name-only")
+                :to-match "added-later.txt")))))
 
 (describe "pr-review-chat-match-p through the review's host"
   (it "compares fake links by their canonical part"

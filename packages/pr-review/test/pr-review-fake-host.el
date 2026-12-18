@@ -20,17 +20,25 @@
 :origin is the remote URL that names the fake repository, :facts the
 facts plist of its pull request, :user the id of the current user and
 :fail a list of the operations that fail: `pull-request',
-`current-user' and `verdict'.
+`current-user', `verdict' and `waiting-drafts'.
 
 A verdict is recorded in :verdicts, oldest first, as the symbol
-`approve', `request-changes' or `decline'; a failed one records
-nothing.  :capabilities is the plist of `pr-review-host-capabilities',
-nil (drafts are not published by a verdict) by default.
+`approve', `request-changes', `comment' or `close'; a failed one
+records nothing; :verdict-commits gets the reviewed commit of each
+verdict.  :offered-verdicts is the list of
+`pr-review-host-verdicts'; by default Approve, Request changes and
+Decline (`close', with a question), as Bitbucket's.  :capabilities is
+the plist of `pr-review-host-capabilities', such as (:publish-drafts t
+:drafts-block-publishing t); nil (drafts are not published by a
+verdict) by default.  :waiting-drafts is the count of
+`pr-review-host-waiting-drafts', nil (the host cannot tell) by
+default.
 
 Posting a comment counts :comment-calls up and records the comment in
 :comments, oldest first, as (:id ID :place PLACE :body BODY :drafts
-DRAFTS).  :fail-comment N makes the Nth call fail, counted over all
-calls; a failed call records nothing.  :publishes-drafts non-nil
+DRAFTS :commit COMMIT), COMMIT the reviewed commit it was given.
+:fail-comment N makes the Nth call fail, counted over all calls; a
+failed call records nothing.  :publishes-drafts non-nil
 answers each comment as published, even when drafts were asked for.")
 
 (define-error 'pr-review-fake-host-error "Fake code host request failed"
@@ -47,7 +55,7 @@ opened by the user `{agent}'; the current user is `{agent}' too."
                            :author "Agent"
                            :author-id "{agent}"
                            :description "Changes for the fixture."
-                           :state "OPEN"
+                           :state 'open
                            :source (plist-get fixture :source)
                            :destination (plist-get fixture :destination)
                            :source-hash (substring (pr-review-fixture-git
@@ -78,6 +86,10 @@ opened by the user `{agent}'; the current user is `{agent}' too."
   "Return the name of the fake host."
   "Fake")
 
+(cl-defmethod pr-review-host-state-name ((_host (eql fake)) state)
+  "Return the fake host's word for STATE, its symbol's name: \"closed\"."
+  (format "%s" state))
+
 (cl-defmethod pr-review-host-parse-link ((_host (eql fake)) text)
   "Parse TEXT as a fake link `fake:<ws>/<repo>/<id>'."
   (let ((text (string-trim text)))
@@ -91,7 +103,7 @@ opened by the user `{agent}'; the current user is `{agent}' too."
   "Return the fake link of pull request ID of WORKSPACE/REPO."
   (format "fake:%s/%s/%s" workspace repo id))
 
-(cl-defmethod pr-review-host-origin-names-p ((_host (eql fake)) url _workspace _repo)
+(cl-defmethod pr-review-host-remote-names-p ((_host (eql fake)) url _workspace _repo)
   "Return non-nil when URL is the :origin of `pr-review-fake-host'."
   (and (stringp url)
        (equal (directory-file-name (expand-file-name url))
@@ -115,9 +127,10 @@ opened by the user `{agent}'; the current user is `{agent}' too."
   (plist-get pr-review-fake-host :user))
 
 (cl-defmethod pr-review-host-post-comment ((_host (eql fake)) workspace repo id
-                                           place body drafts)
+                                           commit place body drafts)
   "Record a comment with BODY at PLACE on pull request ID of WORKSPACE/REPO.
-DRAFTS asks for a draft.  See `pr-review-fake-host' for the switches."
+COMMIT is the reviewed commit, recorded only; DRAFTS asks for a draft.
+See `pr-review-fake-host' for the switches."
   (let ((call (1+ (or (plist-get pr-review-fake-host :comment-calls) 0))))
     (setq pr-review-fake-host (plist-put pr-review-fake-host :comment-calls call))
     (when (eql call (plist-get pr-review-fake-host :fail-comment))
@@ -127,18 +140,42 @@ DRAFTS asks for a draft.  See `pr-review-fake-host' for the switches."
             (plist-put pr-review-fake-host :comments
                        (append (plist-get pr-review-fake-host :comments)
                                (list (list :id comment-id :place place :body body
-                                           :drafts drafts)))))
+                                           :drafts drafts :commit commit)))))
       (list :id comment-id
             :link (format "fake:%s/%s/%s/comments/%s" workspace repo id comment-id)
             :pending (and drafts (not (plist-get pr-review-fake-host :publishes-drafts)))))))
 
-(cl-defmethod pr-review-host-verdict ((_host (eql fake)) _workspace _repo _id verdict)
-  "Record VERDICT in :verdicts, or fail when `verdict' is in :fail."
+(defconst pr-review-fake-host-default-verdicts
+  '((:verdict approve :label "Approve" :report "approved")
+    (:verdict request-changes :label "Request changes" :report "changes requested")
+    (:verdict close :label "Decline" :report "declined"
+              :confirm "Decline #%s? Fake cannot reopen a declined pull request. "))
+  "The verdicts of the fake host when :offered-verdicts is nil.")
+
+(cl-defmethod pr-review-host-verdicts ((_host (eql fake)))
+  "Return the :offered-verdicts of `pr-review-fake-host', or the default."
+  (or (plist-get pr-review-fake-host :offered-verdicts)
+      pr-review-fake-host-default-verdicts))
+
+(cl-defmethod pr-review-host-waiting-drafts ((_host (eql fake)) _workspace _repo _id)
+  "Return the :waiting-drafts of `pr-review-fake-host'.
+Fail when `waiting-drafts' is in :fail."
+  (when (pr-review-fake-host--fails-p 'waiting-drafts)
+    (signal 'pr-review-fake-host-error (pr-review-fake-host--error 'waiting-drafts)))
+  (plist-get pr-review-fake-host :waiting-drafts))
+
+(cl-defmethod pr-review-host-verdict ((_host (eql fake)) _workspace _repo _id commit verdict)
+  "Record VERDICT in :verdicts, or fail when `verdict' is in :fail.
+COMMIT, the reviewed commit, is recorded in :verdict-commits."
   (when (pr-review-fake-host--fails-p 'verdict)
     (signal 'pr-review-fake-host-error (pr-review-fake-host--error 'verdict)))
   (setq pr-review-fake-host
         (plist-put pr-review-fake-host :verdicts
-                   (append (plist-get pr-review-fake-host :verdicts) (list verdict)))))
+                   (append (plist-get pr-review-fake-host :verdicts) (list verdict))))
+  (setq pr-review-fake-host
+        (plist-put pr-review-fake-host :verdict-commits
+                   (append (plist-get pr-review-fake-host :verdict-commits)
+                           (list commit)))))
 
 (cl-defmethod pr-review-host-capabilities ((_host (eql fake)))
   "Return the :capabilities of `pr-review-fake-host'."

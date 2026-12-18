@@ -47,37 +47,92 @@
   (it "matches an SSH origin"
     (expect (pr-review-host-choose-clones
              'bitbucket
-             '(("~/workspace/kapital/" . "git@ssh.bitbucket.org:ohanainc/kapital.git")
-               ("~/workspace/other/" . "git@bitbucket.org:ohanainc/other.git"))
+             '(("~/workspace/kapital/"
+                ("origin" . "git@ssh.bitbucket.org:ohanainc/kapital.git"))
+               ("~/workspace/other/" ("origin" . "git@bitbucket.org:ohanainc/other.git")))
              "ohanainc" "kapital")
             :to-equal '("~/workspace/kapital/")))
 
   (it "matches an HTTPS origin, with or without user and .git"
     (expect (pr-review-host-choose-clones
              'bitbucket
-             '(("/a/" . "https://ovi@bitbucket.org/ohanainc/kapital.git")
-               ("/b/" . "https://bitbucket.org/ohanainc/kapital")
-               ("/c/" . "ssh://git@bitbucket.org/ohanainc/kapital.git/"))
+             '(("/a/" ("origin" . "https://ovi@bitbucket.org/ohanainc/kapital.git"))
+               ("/b/" ("origin" . "https://bitbucket.org/ohanainc/kapital"))
+               ("/c/" ("origin" . "ssh://git@bitbucket.org/ohanainc/kapital.git/")))
              "ohanainc" "kapital")
             :to-equal '("/a/" "/b/" "/c/")))
 
-  (it "returns nil when no origin names the repository"
+  (it "matches a clone by any of its remotes, not only origin"
     (expect (pr-review-host-choose-clones
              'bitbucket
-             '(("/a/" . "git@bitbucket.org:ohanainc/kapital-old.git")
-               ("/b/" . "git@bitbucket.org:other/kapital.git")
-               ("/c/" . "git@bitbucket.org:xohanainc/kapital.git")
-               ("/d/" . nil))
+             '(("/fork/" ("origin" . "git@bitbucket.org:ovi/kapital.git")
+                ("upstream" . "git@bitbucket.org:ohanainc/kapital.git"))
+               ("/other/" ("origin" . "git@bitbucket.org:ovi/kapital.git")))
+             "ohanainc" "kapital")
+            :to-equal '("/fork/")))
+
+  (it "returns nil when no remote names the repository"
+    (expect (pr-review-host-choose-clones
+             'bitbucket
+             '(("/a/" ("origin" . "git@bitbucket.org:ohanainc/kapital-old.git"))
+               ("/b/" ("origin" . "git@bitbucket.org:other/kapital.git")
+                ("upstream" . "git@bitbucket.org:xohanainc/kapital.git"))
+               ("/d/"))
              "ohanainc" "kapital")
             :to-be nil))
 
   (it "lets the override alist win over the match"
     (expect (pr-review-host-choose-clones
              'bitbucket
-             '(("/a/" . "git@bitbucket.org:ohanainc/kapital.git"))
+             '(("/a/" ("origin" . "git@bitbucket.org:ohanainc/kapital.git")))
              "ohanainc" "kapital"
              '(("ohanainc/other" . "/x/") ("ohanainc/kapital" . "/y/")))
             :to-equal '("/y/"))))
+
+(describe "pr-review-host-remote-names-p on Bitbucket"
+  (it "is non-nil for a remote URL that names the repository"
+    (expect (pr-review-host-remote-names-p
+             'bitbucket "git@bitbucket.org:ohanainc/kapital.git" "ohanainc" "kapital")
+            :to-be-truthy)
+    (expect (pr-review-host-remote-names-p
+             'bitbucket "git@bitbucket.org:ovi/kapital.git" "ohanainc" "kapital")
+            :not :to-be-truthy)))
+
+(describe "pr-review-host-review-remote on Bitbucket"
+  (it "is the one remote that names the repository"
+    (expect (pr-review-host-review-remote
+             'bitbucket
+             '(("origin" . "git@bitbucket.org:ovi/kapital.git")
+               ("upstream" . "git@bitbucket.org:ohanainc/kapital.git"))
+             "ohanainc" "kapital")
+            :to-equal "upstream"))
+
+  (it "is origin when several remotes name the repository"
+    (expect (pr-review-host-review-remote
+             'bitbucket
+             '(("mirror" . "git@bitbucket.org:ohanainc/kapital.git")
+               ("origin" . "https://bitbucket.org/ohanainc/kapital"))
+             "ohanainc" "kapital")
+            :to-equal "origin"))
+
+  (it "is else the first remote that names it, in the order given"
+    (expect (pr-review-host-review-remote
+             'bitbucket
+             '(("a" . "git@bitbucket.org:ohanainc/kapital.git")
+               ("b" . "https://bitbucket.org/ohanainc/kapital")
+               ("origin" . "git@bitbucket.org:ovi/kapital.git"))
+             "ohanainc" "kapital")
+            :to-equal "a"))
+
+  (it "is origin, else the first remote, when no remote names the repository"
+    (expect (pr-review-host-review-remote
+             'bitbucket
+             '(("a" . "/a") ("origin" . "/o"))
+             "ohanainc" "kapital")
+            :to-equal "origin")
+    (expect (pr-review-host-review-remote 'bitbucket '(("a" . "/a") ("b" . "/b"))
+                                          "ohanainc" "kapital")
+            :to-equal "a")))
 
 (defconst pr-review-bitbucket-test--ssh-stderr
   (concat "ssh: Could not resolve hostname bitbucket.org: Name or service not known\n"
@@ -150,19 +205,41 @@
                         :author "Ovi Stoica"
                         :author-id "{x}"
                         :description "Line one\nLine two"
-                        :state "OPEN"
+                        :state open
                         :source "CHM-881-currencies"
                         :destination "main"
                         :source-hash "0123456789ab"
                         :destination-hash "ba9876543210"
                         :source-repository "ohanainc/kapital"
+                        :from-fork nil
                         :closed-by nil)))
 
   (it "names who closed a merged or declined pull request"
     (expect (plist-get (pr-review-bitbucket-pull-request-facts
                         '((state . "MERGED") (closed_by (display_name . "Ann Lee"))))
                        :closed-by)
-            :to-equal "Ann Lee")))
+            :to-equal "Ann Lee"))
+
+  (it "reads the states pr-review knows as symbols, and keeps another as its string"
+    (expect (mapcar (lambda (state)
+                      (plist-get (pr-review-bitbucket-pull-request-facts
+                                  `((state . ,state)))
+                                 :state))
+                    '("OPEN" "MERGED" "DECLINED" "SUPERSEDED"))
+            :to-equal '(open merged closed "SUPERSEDED")))
+
+  (it "says a pull request is from a fork when its source repository is another"
+    (expect (plist-get (pr-review-bitbucket-pull-request-facts
+                        '((source (repository (full_name . "someone/kapital")))
+                          (destination (repository (full_name . "ohanainc/kapital")))))
+                       :from-fork)
+            :not :to-be nil)))
+
+(describe "The Bitbucket state names"
+  (it "says open, merged and declined"
+    (expect (mapcar (apply-partially #'pr-review-host-state-name 'bitbucket)
+                    '(open merged closed))
+            :to-equal '("open" "merged" "declined"))))
 
 (describe "The Bitbucket adapter"
   (it "reads the current user as the uuid of GET /user"
@@ -171,12 +248,20 @@
     (expect (pr-review-host-current-user 'bitbucket) :to-equal "{u-1}")
     (expect 'pr-review-bitbucket--api :to-have-been-called-with "/user"))
 
+  (it "still refuses a pull request from a fork"
+    (expect (pr-review-host-check 'bitbucket "ohanainc" "kapital" 7
+                                  '(:state open :source-repository "someone/kapital"
+                                           :from-fork t))
+            :to-throw 'user-error
+            (list (concat "#7 comes from the fork someone/kapital. "
+                          "pr-review reviews only branches of ohanainc/kapital."))))
+
   (it "gives the facts of a pull request, with the author id"
     (spy-on 'pr-review-bitbucket--api
             :and-return-value '((state . "OPEN") (author (display_name . "A") (uuid . "{a}"))))
     (let ((facts (pr-review-host-pull-request 'bitbucket "ws" "repo" 7)))
       (expect (plist-get facts :author-id) :to-equal "{a}")
-      (expect (plist-get facts :state) :to-equal "OPEN"))
+      (expect (plist-get facts :state) :to-be 'open))
     (expect 'pr-review-bitbucket--api
             :to-have-been-called-with "/repositories/ws/repo/pullrequests/7"))
 
@@ -202,7 +287,7 @@
               (links
                (html
                 (href . "https://bitbucket.org/ws/repo/pull-requests/7/_/diff#comment-4242")))))
-    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7
+    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7 "0123abc"
                                          '(:file "src/a.clj" :side new :first 3 :last 5)
                                          "Use a constant." t)
             :to-equal '(:id 4242
@@ -219,7 +304,7 @@
   (it "reads a comment that came back published as not pending"
     (spy-on 'pr-review-bitbucket--api
             :and-return-value '((id . 5) (pending) (links (html (href . "L")))))
-    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7 nil "Hi." t)
+    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7 "0123abc" nil "Hi." t)
             :to-equal '(:id 5 :link "L" :pending nil))))
 
 (describe "pr-review-bitbucket-comment-request"
@@ -317,6 +402,19 @@
                         (method . "POST") (input (content (raw . "Hi")))))
     (expect (with-current-buffer "*pr-review-log*" (buffer-string))
             :to-match "api /repositories/ws/repo/pullrequests/1/comments -X POST --input"))
+
+  ;; Regression: while another process keeps sending output, as an ECA
+  ;; chat or a language server does, Emacs may never run the sentinel of
+  ;; the finished `bkt' process; the call froze Emacs until C-g.
+  (it "returns while another process keeps sending output"
+    (let ((noise (make-process :name "pr-review-test-noise" :connection-type 'pipe
+                               :noquery t :command '("yes" "noise")
+                               :filter #'ignore)))
+      (unwind-protect
+          (expect (with-timeout (5 'hung)
+                    (alist-get 'state (pr-review-bitbucket--api "/user")))
+                  :to-equal "OPEN")
+        (delete-process noise))))
 
   (it "calls the callback with the result when run asynchronously"
     (let (calls)

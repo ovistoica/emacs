@@ -38,7 +38,7 @@ It is `https://bitbucket.org/<ws>/<repo>/pull-requests/<id>', with no
 path, query or fragment after the id."
   (format "https://bitbucket.org/%s/%s/pull-requests/%s" workspace repo id))
 
-(cl-defmethod pr-review-host-origin-names-p ((_host (eql bitbucket)) url workspace repo)
+(cl-defmethod pr-review-host-remote-names-p ((_host (eql bitbucket)) url workspace repo)
   "Return non-nil when the remote URL names WORKSPACE/REPO.
 URL may be in SSH form (`git@host:ws/repo.git', `ssh://git@host/ws/repo')
 or in HTTPS form (`https://user@host/ws/repo.git').  The host is not
@@ -114,22 +114,33 @@ and quotes the first line of STDERR."
 JSON is the alist that `pr-review-bitbucket--api' returns for
 `/repositories/<ws>/<repo>/pullrequests/<id>'.  The result is a plist
 with :title, :author, :author-id (the account uuid of the author),
-:description, :state, :source and :destination (branch names),
-:source-hash, :destination-hash (short hashes), :source-repository (the
-full name of the source repository) and :closed-by (the name of who
-merged or declined it)."
-  (let ((get (apply-partially #'pr-review-bitbucket--get json)))
+:description, :state (see `pr-review-bitbucket--state'), :source and
+:destination (branch names), :source-hash, :destination-hash (short
+hashes), :source-repository (the full name of the source repository),
+:from-fork (non-nil when it is not the destination repository, the pull
+request's) and :closed-by (the name of who merged or declined it)."
+  (let* ((get (apply-partially #'pr-review-bitbucket--get json))
+         (source-repository (funcall get 'source 'repository 'full_name))
+         (repository (funcall get 'destination 'repository 'full_name)))
     (list :title (funcall get 'title)
           :author (funcall get 'author 'display_name)
           :author-id (funcall get 'author 'uuid)
           :description (funcall get 'description)
-          :state (funcall get 'state)
+          :state (pr-review-bitbucket--state (funcall get 'state))
           :source (funcall get 'source 'branch 'name)
           :destination (funcall get 'destination 'branch 'name)
           :source-hash (funcall get 'source 'commit 'hash)
           :destination-hash (funcall get 'destination 'commit 'hash)
-          :source-repository (funcall get 'source 'repository 'full_name)
+          :source-repository source-repository
+          :from-fork (pr-review-host-from-fork-p source-repository repository)
           :closed-by (funcall get 'closed_by 'display_name))))
+
+(defun pr-review-bitbucket--state (state)
+  "Return the facts' :state for STATE, the `state' of the API.
+`OPEN', `MERGED' and `DECLINED' are `open', `merged' and `closed'; see
+`pr-review-host-bitbucket-states'.  Another, such as `SUPERSEDED',
+stays the string, which `pr-review-host-check-state' refuses."
+  (alist-get state pr-review-host-bitbucket-states state nil #'equal))
 
 ;;;; bkt
 
@@ -180,10 +191,12 @@ PATH)."
     (funcall callback result error)))
 
 (defun pr-review-bitbucket--start (arguments callback)
-  "Start `bkt' with ARGUMENTS and return its process.
+  "Start `bkt' with ARGUMENTS and return (PROCESS . FINISH).
 ARGUMENTS are those of `pr-review-bitbucket--arguments'.  CALLBACK is
 called as in `pr-review-bitbucket--finish' when the process ends or
-after `pr-review-bitbucket-timeout' seconds."
+after `pr-review-bitbucket-timeout' seconds.  FINISH, a function of
+the process, ends the call once the process has ended; the sentinel
+calls it, and `pr-review-host-wait' when the sentinel is late."
   (let* ((default-directory (expand-file-name "~/"))
          (program (or (executable-find pr-review-bitbucket-program)
                       (user-error "Cannot find `%s' on `exec-path'"
@@ -192,6 +205,23 @@ after `pr-review-bitbucket-timeout' seconds."
          (out-buffer (generate-new-buffer " *pr-review-bkt*" t))
          (timed-out nil)
          (timer nil)
+         (finish
+          (pr-review-host-finish-once
+           (lambda (process)
+             (when timer (cancel-timer timer))
+             (let ((out (with-current-buffer out-buffer (buffer-string)))
+                   (err (with-temp-buffer
+                          (insert-file-contents err-file)
+                          (buffer-string))))
+               (kill-buffer out-buffer)
+               (delete-file err-file)
+               (if timed-out
+                   (pr-review-bitbucket--finish
+                    arguments "" (format "bkt timed out after %s s\n%s"
+                                         pr-review-bitbucket-timeout err)
+                    "timeout" callback)
+                 (pr-review-bitbucket--finish
+                  arguments out err (process-exit-status process) callback))))))
          (process
           (make-process
            :name "pr-review-bkt"
@@ -206,26 +236,13 @@ after `pr-review-bitbucket-timeout' seconds."
            :sentinel
            (lambda (process _event)
              (unless (process-live-p process)
-               (when timer (cancel-timer timer))
-               (let ((out (with-current-buffer out-buffer (buffer-string)))
-                     (err (with-temp-buffer
-                            (insert-file-contents err-file)
-                            (buffer-string))))
-                 (kill-buffer out-buffer)
-                 (delete-file err-file)
-                 (if timed-out
-                     (pr-review-bitbucket--finish
-                      arguments "" (format "bkt timed out after %s s\n%s"
-                                           pr-review-bitbucket-timeout err)
-                      "timeout" callback)
-                   (pr-review-bitbucket--finish
-                    arguments out err (process-exit-status process) callback))))))))
+               (funcall finish process))))))
     (setq timer (run-at-time pr-review-bitbucket-timeout nil
                              (lambda ()
                                (when (process-live-p process)
                                  (setq timed-out t)
                                  (delete-process process)))))
-    process))
+    (cons process finish)))
 
 (defun pr-review-bitbucket--api (path &optional callback method body)
   "Run `bkt api PATH' and return its parsed JSON.
@@ -245,16 +262,13 @@ plist.
 This is the only function that runs `bkt'.  The command line and the
 error output go to `*pr-review-log*'."
   (if callback
-      (pr-review-bitbucket--start (pr-review-bitbucket--arguments path method body) callback)
+      (car (pr-review-bitbucket--start (pr-review-bitbucket--arguments path method body)
+                                       callback))
     (let* ((outcome nil)
-           (process (pr-review-bitbucket--start
+           (started (pr-review-bitbucket--start
                      (pr-review-bitbucket--arguments path method body)
                      (lambda (result error) (setq outcome (list result error))))))
-      (unwind-protect
-          (while (not outcome)
-            (accept-process-output process 0.05))
-        (when (process-live-p process)
-          (delete-process process)))
+      (pr-review-host-wait (car started) (cdr started) (lambda () outcome))
       (when (cadr outcome)
         (signal 'pr-review-bitbucket-error (cadr outcome)))
       (car outcome))))
@@ -293,14 +307,6 @@ FACTS are its facts, see `pr-review-bitbucket-pull-request-facts'."
                                id source-repository
                                (format "pr-review reviews only branches of %s." full-name))))))
 
-(defun pr-review-bitbucket--check-state (id facts)
-  "Signal a `user-error' when pull request ID is in no state pr-review knows.
-FACTS are its facts."
-  (let ((state (plist-get facts :state)))
-    (unless (member state (cons "OPEN" pr-review-host-closed-states))
-      (user-error "%s" (format "#%s is %s. pr-review knows only open, merged and declined %s"
-                               id state "pull requests.")))))
-
 ;;;; Merged and declined pull requests
 
 ;; An open pull request is fetched by its branch names.  A merged or
@@ -315,7 +321,7 @@ FACTS are its facts."
 ;; serves any commit by full SHA (facts.md), so this SHA fetch would
 ;; serve it with no extra code.  Not tried on Bitbucket (no such pull
 ;; request to try); the spec refuses it anyway, in
-;; `pr-review-bitbucket--check-state'.
+;; the `pr-review-host-check' of Bitbucket.
 
 (cl-defmethod pr-review-host-fetch-refspecs ((_host (eql bitbucket)) workspace repo id facts)
   "Return what to fetch for pull request ID of WORKSPACE/REPO, or nil.
@@ -324,7 +330,7 @@ For a merged or declined pull request, return (:fetch-source S
 :destination-hash of FACTS (see `pr-review-bitbucket-full-sha').  For
 another, return nil: its branches are fetched.  A failed expansion is a
 `user-error' that names the hash."
-  (when (member (plist-get facts :state) pr-review-host-closed-states)
+  (when (memq (plist-get facts :state) pr-review-host-closed-states)
     (let ((expand
            (lambda (hash)
              (condition-case err
@@ -365,9 +371,10 @@ This function is pure."
             (when drafts (list (cons 'pending t))))))
 
 (cl-defmethod pr-review-host-post-comment ((_host (eql bitbucket)) workspace repo id
-                                           place body drafts)
+                                           _commit place body drafts)
   "Post a comment with BODY at PLACE on pull request ID of WORKSPACE/REPO.
-See `pr-review-host-post-comment' for PLACE, DRAFTS and the value.  The
+See `pr-review-host-post-comment' for PLACE, DRAFTS and the value; the
+reviewed commit is not needed.  The
 call is `POST /repositories/<ws>/<repo>/pullrequests/<id>/comments',
 synchronous.  A failure signals `pr-review-bitbucket-error'."
   (let ((json (pr-review-bitbucket--api
@@ -380,23 +387,49 @@ synchronous.  A failure signals `pr-review-bitbucket-error'."
 
 ;;;; Verdict
 
-(cl-defmethod pr-review-host-verdict ((_host (eql bitbucket)) workspace repo id verdict)
+;; Bitbucket Cloud has no way to reopen a declined pull request, so
+;; Decline asks first.
+(cl-defmethod pr-review-host-verdicts ((_host (eql bitbucket)))
+  "Return the verdicts of Bitbucket: Approve, Request changes, Decline."
+  '((:verdict approve :label "Approve" :report "approved")
+    (:verdict request-changes :label "Request changes" :report "changes requested")
+    (:verdict close :label "Decline" :report "declined"
+              :confirm "Decline #%s? Bitbucket cannot reopen a declined pull request. ")))
+
+(defconst pr-review-bitbucket--verdict-calls
+  '((approve . "approve") (request-changes . "request-changes") (close . "decline"))
+  "The last part of the API path of each verdict Bitbucket has.")
+
+(cl-defmethod pr-review-host-verdict ((_host (eql bitbucket)) workspace repo id _commit
+                                      verdict)
   "Give VERDICT on pull request ID of WORKSPACE/REPO.
-VERDICT is `approve', `request-changes' or `decline'.  The call is
-`POST /repositories/<ws>/<repo>/pullrequests/<id>/<verdict>',
-synchronous, with no body.  A failure signals
+VERDICT is `approve', `request-changes' or `close'; the reviewed commit
+is not used.  The call is
+`POST /repositories/<ws>/<repo>/pullrequests/<id>/<call>', with CALL
+`approve', `request-changes' or `decline', synchronous, with no body.
+Bitbucket has no verdict `comment'.  A failure signals
 `pr-review-bitbucket-error'."
-  (unless (memq verdict '(approve request-changes decline))
-    (error "Unknown verdict: %S" verdict))
-  (pr-review-bitbucket--api
-   (format "/repositories/%s/%s/pullrequests/%s/%s" workspace repo id verdict)
-   nil "POST"))
+  (let ((call (alist-get verdict pr-review-bitbucket--verdict-calls)))
+    (unless call
+      (error "Bitbucket has no verdict %S" verdict))
+    (pr-review-bitbucket--api
+     (format "/repositories/%s/%s/pullrequests/%s/%s" workspace repo id call)
+     nil "POST")))
 
 ;;;; The adapter
 
 (cl-defmethod pr-review-host-name ((_host (eql bitbucket)))
   "Return the name of Bitbucket."
   "Bitbucket")
+
+(cl-defmethod pr-review-host-state-name ((_host (eql bitbucket)) state)
+  "Return Bitbucket's word for STATE: \"open\", \"merged\" or \"declined\".
+Another STATE, a string of the API, is returned in lower case."
+  (pcase state
+    ('open "open")
+    ('merged "merged")
+    ('closed "declined")
+    (_ (downcase (format "%s" state)))))
 
 (cl-defmethod pr-review-host-pull-request ((_host (eql bitbucket)) workspace repo id
                                            &optional callback)
@@ -421,13 +454,21 @@ CALLBACK, read asynchronously; see `pr-review-host-pull-request'."
   "Refuse pull request ID of WORKSPACE/REPO from a fork or in an unknown state.
 FACTS are its facts."
   (pr-review-bitbucket--check-not-fork workspace repo id facts)
-  (pr-review-bitbucket--check-state id facts))
+  (pr-review-host-check-state 'bitbucket id facts))
 
 ;; Open check 2 of the peer review spec: the public API has no call that
 ;; publishes draft comments; "Finish review" in the browser does.
 (cl-defmethod pr-review-host-capabilities ((_host (eql bitbucket)))
-  "Return the capabilities of Bitbucket: a verdict does not publish drafts."
-  (list :publish-drafts nil))
+  "Return the capabilities of Bitbucket.
+A verdict does not publish drafts, and waiting drafts do not block a
+published comment."
+  (list :publish-drafts nil :drafts-block-publishing nil))
+
+;; A draft comment is visible only to its author, and the API has no
+;; list of them.
+(cl-defmethod pr-review-host-waiting-drafts ((_host (eql bitbucket)) _workspace _repo _id)
+  "Return nil: Bitbucket cannot tell how many draft comments wait."
+  nil)
 
 (provide 'pr-review-bitbucket)
 ;;; pr-review-bitbucket.el ends here

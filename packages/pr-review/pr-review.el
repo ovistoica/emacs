@@ -1,4 +1,4 @@
-;;; pr-review.el --- Review Bitbucket pull requests in Magit -*- lexical-binding: t; -*-
+;;; pr-review.el --- Review pull requests of a code host in Magit -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Ovi Stoica
 
@@ -12,7 +12,7 @@
 
 ;;; Commentary:
 
-;; Review a Bitbucket pull request in Magit.  `pr-review-open' reads the link
+;; Review a pull request of a code host in Magit.  `pr-review-open' reads the link
 ;; of a pull request, fetches it into private refs of the local clone, and
 ;; opens a review worktree next to the clone in which every change of the
 ;; pull request is unstaged.  The reviewer stages hunks to mark them as
@@ -23,8 +23,10 @@
 (require 'transient)
 (require 'pr-review-git)
 (require 'pr-review-host)
-;; The Bitbucket adapter: its methods of the generics of `pr-review-host'.
+;; The Bitbucket and GitHub adapters: their methods of the generics of
+;; `pr-review-host'.
 (require 'pr-review-bitbucket)
+(require 'pr-review-github)
 (require 'pr-review-notes)
 (require 'pr-review-magit)
 
@@ -49,19 +51,19 @@ An entry here wins over the search among Projectile's known projects."
   "Return the directory of the main clone of WORKSPACE/REPO on HOST.
 HOST is a code host symbol, `bitbucket' when nil.  Use
 `pr-review-clone-directories' when it names the repository.  Else look
-among Projectile's known projects for main clones whose
-`remote.origin.url' names WORKSPACE/REPO.  When several match, ask with
+among Projectile's known projects for main clones with a remote, any
+remote, whose URL names WORKSPACE/REPO.  When several match, ask with
 `completing-read', the clone fetched most recently first.  Signal a
 `user-error' when none matches."
   (let* ((projects (and (boundp 'projectile-known-projects)
                         (mapcar #'expand-file-name projectile-known-projects)))
          (candidates
           (unless (assoc (concat workspace "/" repo) pr-review-clone-directories)
-            (mapcar (lambda (project) (cons project (pr-review-git-origin-url project)))
+            (mapcar (lambda (project) (cons project (pr-review-git-remotes project)))
                     (seq-filter #'pr-review-git-main-clone-p projects))))
          (clones (seq-sort-by #'pr-review--fetch-time-key #'>
                               (pr-review-host-choose-clones
-                               (or host (pr-review-host-of nil))
+                               (or host pr-review-host-default)
                                candidates workspace repo pr-review-clone-directories))))
     (pcase clones
       ('() (user-error "No local clone of %s/%s among Projectile projects" workspace repo))
@@ -213,7 +215,7 @@ See `pr-review-host-pull-request'.  A failed request becomes a
      (pr-review--host-error host id (concat (pr-review-host-name host) " request")
                             (plist-get (cdr err) :err)))))
 
-;; Pull requests in a state that is not open, such as merged or declined,
+;; Pull requests in a state that is not open, such as merged or closed,
 ;; are read and fetched too; how is the host's, in
 ;; `pr-review-host-fetch-refspecs'.
 (defun pr-review--fetch-facts (host workspace repo id facts)
@@ -224,7 +226,7 @@ see `pr-review-host-fetch-refspecs'."
 
 ;;;###autoload
 (defun pr-review-open (link &optional flip)
-  "Open a new review of the Bitbucket pull request at LINK, or return to one.
+  "Open a new review of the pull request at LINK, or return to one.
 LINK is a link, or a review plist of `pr-review-list-reviews'.
 Interactively, choose among the existing reviews of every clone, or type
 or paste a link; the default is the link at point, else the newest link
@@ -237,8 +239,10 @@ the pull request unstaged, in a Magit status buffer.  No branch and no
 remote-tracking ref of the clone moves.
 
 A new review is a peer review when someone else than the current user
-of the code host wrote the pull request, else an agent review.  With a
-prefix argument FLIP, it is the other kind.  FLIP does nothing on a
+of the code host wrote the pull request, else an agent review.  For the
+current user's own pull request from a fork, ask which kind, Agent
+review first.  With a prefix argument FLIP, it is the other kind, with
+no question.  FLIP does nothing on a
 review that exists; `pr-review-toggle-kind' changes its kind."
   (interactive (list (pr-review--read-review) current-prefix-arg))
   (if (consp link)
@@ -267,14 +271,24 @@ It is `peer' when the :author-id of FACTS is not the current user of
 HOST (see `pr-review-host-current-user'), else `agent'.  When the
 current user cannot be read, or it or the author is nil or empty,
 return `unknown': the caller opens an agent review and says how to
-toggle it."
+toggle it.  An id is a string (Bitbucket's uuid) or a number (GitHub's
+user id)."
   (let ((user (condition-case nil
                   (pr-review-host-current-user host)
                 (pr-review-host-error nil)))
         (author (plist-get facts :author-id)))
-    (cond ((or (string-empty-p (or user "")) (string-empty-p (or author ""))) 'unknown)
+    (cond ((or (member user '(nil "")) (member author '(nil ""))) 'unknown)
           ((equal user author) 'agent)
           (t 'peer))))
+
+(defun pr-review--read-kind (id)
+  "Ask the kind of a new review of pull request ID; return `agent' or `peer'.
+Agent review is the default, so that `RET' takes it."
+  (if (equal (completing-read (format "Kind of review #%s: " id)
+                              '("Agent review" "Peer review") nil t nil nil "Agent review")
+             "Peer review")
+      'peer
+    'agent))
 
 (defun pr-review--open-new (host workspace repo id &optional flip)
   "Open a new review of pull request ID of WORKSPACE/REPO on the code HOST.
@@ -282,7 +296,10 @@ The review stores HOST as :host, and the canonical link of the pull
 request (see `pr-review-host-link'), whatever path, query or fragment
 the link typed by the user had.  It stores the kind of
 `pr-review--detect-kind' as :kind, or the other kind when FLIP is
-non-nil."
+non-nil, and the remote that names the repository as :remote (see
+`pr-review-host-review-remote'); the review fetches from it.  The
+current user's own pull request from a fork (:from-fork of its facts)
+may be either kind: without FLIP, ask which, see `pr-review--read-kind'."
   (pr-review-git-check-version)
   (pr-review-magit-check-internals)
   (let* ((clone (pr-review-find-clone workspace repo host))
@@ -291,11 +308,16 @@ non-nil."
     (setq facts (pr-review--fetch-facts host workspace repo id facts))
     (let* ((detected (pr-review--detect-kind host facts))
            (kind (let ((kind (if (eq detected 'unknown) 'agent detected)))
-                   (if flip (pr-review-git-other-kind kind) kind)))
+                   (cond (flip (pr-review-git-other-kind kind))
+                         ((and (eq detected 'agent) (plist-get facts :from-fork))
+                          (pr-review--read-kind id))
+                         (t kind))))
            (hint (and (eq detected 'unknown) (not flip)))
            (state (list :link (pr-review-host-link host workspace repo id)
                         :host host :kind kind
                         :workspace workspace :repo repo :id id :clone clone
+                        :remote (pr-review-host-review-remote
+                                 host (pr-review-git-remotes clone) workspace repo)
                         :source (plist-get facts :source)
                         :destination (plist-get facts :destination)
                         :title (plist-get facts :title)
@@ -789,7 +811,7 @@ opens; the offer comes again next time."
   "Whether to ask the code host about the pull request of a new review buffer.
 When non-nil, each time a review status buffer is created the pull
 request is read in the background, and one echo-area line says when it
-has new commits or was merged or declined."
+has new commits or was merged or closed."
   :type 'boolean
   :group 'pr-review)
 
@@ -801,21 +823,21 @@ callback: the facts of the pull request and nil, or nil and an error
 plist.  HOST is the code host, `bitbucket' when nil.  Nil means there
 is nothing to say: the pull request is open and its source commit is
 the reviewed commit."
-  (if error
-      (format "#%s: could not reach %s" id
-              (pr-review-host-name (or host (pr-review-host-of nil))))
-    (let* ((state (plist-get facts :state))
-           (hash (plist-get facts :source-hash))
-           (newer (not (and (stringp hash) (stringp reviewed)
-                            (string-prefix-p hash reviewed))))
-           (name (plist-get facts :closed-by)))
-      (if (member state pr-review-host-closed-states)
-          (concat (format "#%s was %s" id (downcase state))
-                  (when name (format " by %s" name))
-                  "."
-                  (when newer " Type R for its final version, C-c r f to finish."))
-        (when newer
-          (format "#%s has new commits. Type R to refresh." id))))))
+  (let ((host (or host pr-review-host-default)))
+    (if error
+        (format "#%s: could not reach %s" id (pr-review-host-name host))
+      (let* ((state (plist-get facts :state))
+             (hash (plist-get facts :source-hash))
+             (newer (not (and (stringp hash) (stringp reviewed)
+                              (string-prefix-p hash reviewed))))
+             (name (plist-get facts :closed-by)))
+        (if (memq state pr-review-host-closed-states)
+            (concat (format "#%s was %s" id (pr-review-host-state-name host state))
+                    (when name (format " by %s" name))
+                    "."
+                    (when newer " Type R for its final version, C-c r f to finish."))
+          (when newer
+            (format "#%s has new commits. Type R to refresh." id)))))))
 
 (defun pr-review--background-check (worktree)
   "Ask the code host in the background about the pull request of WORKTREE.
@@ -957,6 +979,25 @@ code host; its source commit must be the reviewed commit."
       (user-error "%s" (format "#%s has new commits on %s. Type R to refresh, then submit."
                                id (pr-review-host-name host))))))
 
+(defun pr-review--post-check-no-drafts (review state)
+  "Signal a `user-error' when draft comments wait and block publishing.
+REVIEW is a plist of `pr-review--current-review', STATE its
+`pr-review.eld'.  Only a host with :drafts-block-publishing (see
+`pr-review-host-capabilities') refuses a published comment while the
+reviewer's drafts wait; publishing them with the verdict `Comment' is
+the way out."
+  (let ((host (pr-review-host-of state)))
+    (when (plist-get (pr-review-host-capabilities host) :drafts-block-publishing)
+      (let ((waiting (pr-review--waiting-drafts
+                      host state
+                      (plist-get (pr-review-notes-read (plist-get review :git-dir)) :notes))))
+        (when (> waiting 0)
+          ;; The text ends with a period, so it goes through "%s".
+          (user-error "%s" (format (concat "#%s has %s waiting on %s. Post as drafts,"
+                                           " or publish them with C-c r V, Comment.")
+                                   (plist-get state :id) (pr-review--drafts-text waiting)
+                                   (pr-review-host-name host))))))))
+
 (defun pr-review--post-choose (review state)
   "Ask how to submit the notes of REVIEW, and store the answer as :post-mode.
 STATE is its `pr-review.eld'.  Return `drafts', `published' or `copy'."
@@ -1016,6 +1057,7 @@ number."
          (mode-text (if drafts "drafts" "published"))
          (title (format "%s (%s)" name mode-text))
          (stamp (format-time-string "%FT%T%:z"))
+         (commit (pr-review--review-ref review state "tip"))
          (total (length notes))
          (number 0)
          batch published failure)
@@ -1028,7 +1070,8 @@ number."
         (condition-case err
             (let ((answer (pr-review-host-post-comment
                            host (plist-get state :workspace) (plist-get state :repo) id
-                           (plist-get comment :place) (plist-get comment :body) drafts)))
+                           commit (plist-get comment :place) (plist-get comment :body)
+                           drafts)))
               (unless batch
                 (setq batch (pr-review-notes-next-batch git-dir)))
               (pr-review-notes-mark-one-sent
@@ -1077,6 +1120,8 @@ so a caller such as the finish stops there."
       (user-error "No unsent review notes"))
     (pr-review--post-check-current review state)
     (let ((mode (pr-review--post-choose review state)))
+      (when (eq mode 'published)
+        (pr-review--post-check-no-drafts review state))
       (list :mode mode
             :batch (if (eq mode 'copy)
                        (pr-review--copy-batch review (pr-review--unsent-batch review))
@@ -1140,7 +1185,7 @@ or a fragment after the id does not matter, another id does.  HOST is
 `bitbucket' when nil."
   (when-let* ((key key)
               (link link)
-              (host (or host (pr-review-host-of nil)))
+              (host (or host pr-review-host-default))
               (parsed (pr-review-host-parse-link host link))
               (canonical (pr-review-host-link host
                                               (plist-get parsed :workspace)
@@ -1340,23 +1385,30 @@ suffix to the Notes or the Review group."
 
 ;;;; Verdict
 
-;; In a peer review, the reviewer approves, requests changes or declines
-;; the pull request from Emacs.  `pr-review-verdict-flow' is the flow
+;; In a peer review, the reviewer gives one of the code host's verdicts
+;; (`pr-review-host-verdicts') from Emacs, such as approve, request
+;; changes, comment or close.  `pr-review-verdict-flow' is the flow
 ;; from the waiting drafts on, which the finish of a peer review reuses;
 ;; `pr-review-verdict' adds the refusals.
 
-(defconst pr-review-verdict-choices
-  '(("Approve" . approve)
-    ("Request changes" . request-changes)
-    ("Decline" . decline)
-    ("No verdict" . none))
-  "The choices of a verdict, with the verdict of `pr-review-host-verdict'.")
+(defun pr-review-verdict-choices (verdicts)
+  "Return the choices of a verdict among VERDICTS, as (LABEL . SYMBOL).
+VERDICTS is the list of `pr-review-host-verdicts'; `No verdict', with
+the symbol `none', comes last.  This function is pure."
+  (append (mapcar (lambda (verdict)
+                    (cons (plist-get verdict :label) (plist-get verdict :verdict)))
+                  verdicts)
+          '(("No verdict" . none))))
 
-(defconst pr-review-verdict-reports
-  '((approve . "approved")
-    (request-changes . "changes requested")
-    (decline . "declined"))
-  "The report of each verdict, after `#N '.")
+(defun pr-review-verdict--find (verdicts verdict)
+  "Return the plist of VERDICT among VERDICTS of `pr-review-host-verdicts'."
+  (seq-find (lambda (plist) (eq (plist-get plist :verdict) verdict)) verdicts))
+
+(defun pr-review-verdict-report (verdicts verdict)
+  "Return the report of VERDICT among VERDICTS, the text after `#N '.
+VERDICTS is the list of `pr-review-host-verdicts'.  This function is
+pure."
+  (plist-get (pr-review-verdict--find verdicts verdict) :report))
 
 (defconst pr-review-verdict-draft-choices
   '(("Open the pull request in the browser" . browser)
@@ -1371,12 +1423,32 @@ was posted to the code host (see `pr-review-notes-posted-p'), else
 `Approve'.  This function is pure."
   (if (seq-some #'pr-review-notes-posted-p notes) "Request changes" "Approve"))
 
-(defun pr-review-verdict-waiting-drafts (notes)
-  "Return the number of NOTES posted as draft comments that still wait.
-NOTES is a list of notes; a waiting draft has :pending in its :sent
-mark.  A pending comment is visible only to its author, so the notes'
-sent marks are read, not the code host.  This function is pure."
-  (seq-count (lambda (note) (plist-get (plist-get note :sent) :pending)) notes))
+(defun pr-review-verdict-waiting-drafts (notes &optional host-count)
+  "Return the number of draft comments of the review that still wait.
+HOST-COUNT is the count of `pr-review-host-waiting-drafts'; when it is
+non-nil, it is the number.  Otherwise count the NOTES posted as draft
+comments that still wait: a list of notes, where a waiting draft has
+:pending in its :sent mark.  This function is pure."
+  (or host-count
+      (seq-count (lambda (note) (plist-get (plist-get note :sent) :pending)) notes)))
+
+(defun pr-review--waiting-drafts (host state notes)
+  "Return the number of draft comments that wait on HOST.
+STATE is the review's `pr-review.eld', NOTES its notes.  Ask HOST
+first; see `pr-review-verdict-waiting-drafts'.  A failed request is a
+`user-error' with the host's message; see `pr-review-host-error-message'."
+  (let ((id (plist-get state :id)))
+    (pr-review-verdict-waiting-drafts
+     notes (condition-case err
+               (pr-review-host-waiting-drafts host (plist-get state :workspace)
+                                              (plist-get state :repo) id)
+             (pr-review-host-error
+              (pr-review--host-error host id (concat (pr-review-host-name host) " request")
+                                     (plist-get (cdr err) :err)))))))
+
+(defun pr-review--drafts-text (count)
+  "Return \"COUNT draft comments\", singular for one."
+  (format "%d draft %s" count (if (= count 1) "comment" "comments")))
 
 (defun pr-review--verdict-drafts-choice (host count)
   "Ask what to do about COUNT draft comments that wait on HOST.
@@ -1390,17 +1462,18 @@ Return `browser', `emacs' or `none'."
                   (mapcar #'car pr-review-verdict-draft-choices) nil t nil nil default)))
     (cdr (assoc answer pr-review-verdict-draft-choices))))
 
-(defun pr-review--verdict-give (host state verdict)
+(defun pr-review--verdict-give (host state commit verdict)
   "Give VERDICT on the pull request of the review whose state is STATE.
-HOST is its code host.  A failed call is a `user-error' with the host's
-message; see `pr-review-host-error-message'."
+HOST is its code host, COMMIT the reviewed commit.  A failed call is a
+`user-error' with the host's message; see
+`pr-review-host-error-message'."
   (let ((id (plist-get state :id)))
     (condition-case err
         (pr-review-host-verdict host (plist-get state :workspace) (plist-get state :repo)
-                                id verdict)
+                                id commit verdict)
       (pr-review-host-error
        (pr-review--host-error host id "verdict" (plist-get (cdr err) :err))))
-    (message "#%s %s" id (alist-get verdict pr-review-verdict-reports))))
+    (message "#%s %s" id (pr-review-verdict-report (pr-review-host-verdicts host) verdict))))
 
 (defun pr-review-verdict-flow (review)
   "Ask for the verdict on the pull request of REVIEW and give it.
@@ -1408,27 +1481,59 @@ REVIEW is a plist with :git-dir, as `pr-review--current-review' gives;
 its worktree may be gone.  The caller has checked that it is a peer
 review of an open pull request.
 
-When draft comments of the review wait and the code host does not
-publish them with a verdict (see `pr-review-host-capabilities'), first
-offer the browser, where the reviewer publishes them and gives the
-verdict, the verdict from Emacs anyway, or no verdict.  Then ask:
-approve, request changes, decline or no verdict; see
-`pr-review-verdict-default'.  Decline asks a second time.
+The draft comments that wait are counted by the code host when it can
+tell, else from the notes' sent marks; see
+`pr-review-verdict-waiting-drafts'.  When some wait and the host does
+not publish them with a verdict (see `pr-review-host-capabilities'),
+first offer the browser, where the reviewer publishes them and gives
+the verdict, the verdict from Emacs anyway, or no verdict.  Then ask
+for one of the host's verdicts (see `pr-review-host-verdicts') or no
+verdict; see `pr-review-verdict-default'.  A verdict with a :confirm
+question asks a second time.  `Comment' with no waiting draft is a
+`user-error'.  After a verdict other than `close' on a host that
+publishes drafts with it, the notes' drafts are marked published.  No
+verdict while drafts wait says that they stay visible only to the
+reviewer.
 
-Return the outcome: `approve', `request-changes' or `decline' when that
-verdict was given, `browser' when the browser was opened instead, or
-`none' when no verdict was given.  A failed call to the code host
-signals a `user-error', so a caller such as the finish stops there."
+Return the outcome: the verdict symbol when that verdict was given,
+`browser' when the browser was opened instead, or `none' when no
+verdict was given.  A failed call to the code host signals a
+`user-error', so a caller such as the finish stops there."
   (let* ((git-dir (plist-get review :git-dir))
          (state (pr-review-git-read-state (pr-review-git-state-file-in git-dir)))
          (host (pr-review-host-of state))
-         (id (plist-get state :id))
          (notes (plist-get (pr-review-notes-read git-dir) :notes))
-         (waiting (pr-review-verdict-waiting-drafts notes))
-         (step (if (and (> waiting 0)
-                        (not (plist-get (pr-review-host-capabilities host) :publish-drafts)))
+         (waiting (pr-review--waiting-drafts host state notes))
+         (publishes (plist-get (pr-review-host-capabilities host) :publish-drafts))
+         (step (if (and (> waiting 0) (not publishes))
                    (pr-review--verdict-drafts-choice host waiting)
-                 'emacs)))
+                 'emacs))
+         (outcome (pr-review--verdict-choose host state notes waiting step
+                                             (lambda ()
+                                               ;; The refs are shared, so the clone
+                                               ;; reads them when the worktree is gone.
+                                               (pr-review--reviewed-commit
+                                                (if (file-directory-p
+                                                     (or (plist-get review :worktree) ""))
+                                                    review
+                                                  (list :git-dir git-dir
+                                                        :worktree (plist-get state :clone))))))))
+    (when (and publishes (not (memq outcome '(none browser close))))
+      (pr-review-notes-mark-drafts-published git-dir))
+    (when (and (eq outcome 'none) (> waiting 0))
+      (message "%s %s visible only to you" (pr-review--drafts-text waiting)
+               (if (= waiting 1) "stays" "stay")))
+    outcome))
+
+(defun pr-review--verdict-choose (host state notes waiting step commit-fn)
+  "Go on with the verdict on the pull request of STATE after the drafts STEP.
+HOST is its code host, NOTES the review's notes, WAITING the number of
+waiting draft comments.  STEP is `browser', `none' or `emacs', the
+answer of `pr-review--verdict-drafts-choice'.  COMMIT-FN is a thunk, a
+function of no argument that returns the reviewed commit; it is called
+only when a verdict is given.  Return the outcome of
+`pr-review-verdict-flow'."
+  (let ((id (plist-get state :id)))
     (pcase step
       ('browser
        (browse-url (pr-review-host-link host (plist-get state :workspace)
@@ -1439,40 +1544,41 @@ signals a `user-error', so a caller such as the finish stops there."
        (message "#%s: no verdict" id)
        'none)
       (_
-       (let* ((default (pr-review-verdict-default notes))
+       (let* ((verdicts (pr-review-host-verdicts host))
+              (choices (pr-review-verdict-choices verdicts))
+              (default (pr-review-verdict-default notes))
               (answer (completing-read (format-prompt "Verdict on #%s" default id)
-                                       (mapcar #'car pr-review-verdict-choices)
-                                       nil t nil nil default))
-              (verdict (cdr (assoc answer pr-review-verdict-choices)))
-              ;; The spec's wording asks first, then warns, so the
-              ;; prompt does not end with the question mark.  Bitbucket
-              ;; Cloud has no way to reopen a declined pull request.
-              (decline-prompt
-               (format "Decline #%s? %s cannot reopen a declined pull request. "
-                       id (pr-review-host-name host))))
+                                       (mapcar #'car choices) nil t nil nil default))
+              (verdict (cdr (assoc answer choices)))
+              (confirm (plist-get (pr-review-verdict--find verdicts verdict) :confirm)))
+         (when (and (eq verdict 'comment) (zerop waiting))
+           (user-error "No draft comments to publish"))
          (cond ((or (eq verdict 'none)
-                    (and (eq verdict 'decline) (not (yes-or-no-p decline-prompt))))
+                    (and confirm (not (yes-or-no-p (format confirm id)))))
                 (message "#%s: no verdict" id)
                 'none)
                (t
-                (pr-review--verdict-give host state verdict)
+                (pr-review--verdict-give host state (funcall commit-fn) verdict)
                 verdict)))))))
 
 ;;;###autoload
 (defun pr-review-verdict ()
-  "Approve, request changes on or decline the pull request of this review.
-Only in a peer review, and only for an open pull request: a merged or
-declined one has no verdict.  When draft comments of this review
-wait, offer the browser first: the code host may publish them only
-there.  See `pr-review-verdict-flow'."
+  "Give one of the code host's verdicts on the pull request of this review.
+Such as approve, request changes, comment or close.  Only in a peer
+review, and only for an open pull request: a merged or closed one has
+no verdict.  On a code host that publishes draft comments with a
+verdict, such as GitHub, the verdict publishes them; on one that does
+not, such as Bitbucket, offer the browser first when they wait.  See
+`pr-review-verdict-flow'."
   (interactive)
   (let* ((review (pr-review--current-review))
          (state (pr-review--chat-state review)))
     (unless (pr-review-git-peer-review-p state)
       (user-error "Verdicts are for peer reviews"))
-    (when (member (plist-get state :state) pr-review-host-closed-states)
+    (when (memq (plist-get state :state) pr-review-host-closed-states)
       (user-error "#%s is %s: no verdict" (plist-get state :id)
-                  (downcase (plist-get state :state))))
+                  (pr-review-host-state-name (pr-review-host-of state)
+                                             (plist-get state :state))))
     (pr-review-check-interrupted (plist-get review :worktree))
     (pr-review-verdict-flow review)))
 
@@ -1550,16 +1656,18 @@ implementing worktree: it refuses."
   '("i" "Visit in the implementing worktree" pr-review-visit-implementing-file
     :if pr-review-agent-review-p))
 
-(defun pr-review-implementing-text (ahead dirty)
+(defun pr-review-implementing-text (host ahead dirty)
   "Return what to tell about the implementing worktree, or nil.
+HOST is the code host of the review, named with `pr-review-host-name'.
 AHEAD is the number of its commits after the reviewed commit; DIRTY is
 non-nil when it has uncommitted changes to tracked files."
-  (let ((parts (delq nil
-                     (list (and (> ahead 0)
-                                (format (concat "The implementing worktree is %d %s ahead "
-                                                "of Bitbucket. This review shows Bitbucket.")
-                                        ahead (if (= ahead 1) "commit" "commits")))
-                           (and dirty "The implementing worktree has uncommitted changes.")))))
+  (let* ((name (pr-review-host-name host))
+         (parts (delq nil
+                      (list (and (> ahead 0)
+                                 (format (concat "The implementing worktree is %d %s ahead "
+                                                 "of %s. This review shows %s.")
+                                         ahead (if (= ahead 1) "commit" "commits") name name))
+                            (and dirty "The implementing worktree has uncommitted changes.")))))
     (and parts (string-join parts " "))))
 
 (defun pr-review-implementing-check-text (worktree &rest _)
@@ -1571,14 +1679,15 @@ implementing worktree.  Nothing is fetched.  The rest of the arguments
 are ignored, so this function is on `pr-review-after-refresh-functions',
 which shows the text under the refresh report."
   (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
-    (when (and (equal (plist-get state :state) "OPEN")
+    (when (and (eq (plist-get state :state) 'open)
                (not (pr-review-git-peer-review-p state)))
       (pcase (pr-review--implementing-candidates worktree)
         (`(,implementing)
          (when-let* ((commit (pr-review--reviewed-commit
                               (list :worktree worktree :git-dir (pr-review-git-dir worktree))))
                      (found (pr-review-git-implementing-state implementing commit)))
-           (pr-review-implementing-text (plist-get found :ahead)
+           (pr-review-implementing-text (pr-review-host-of state)
+                                        (plist-get found :ahead)
                                         (plist-get found :dirty))))))))
 
 (defun pr-review-check-implementing-worktree (worktree)
@@ -1920,7 +2029,7 @@ finish did not happen."
                                 :worktree (if missing (plist-get state :clone) worktree))))
               (pr-review--copy-batch review (pr-review--unsent-batch review)))))
          (when (and peer
-                    (not (member (plist-get state :state) pr-review-host-closed-states)))
+                    (not (memq (plist-get state :state) pr-review-host-closed-states)))
            (pr-review-verdict-flow (list :git-dir git-dir :worktree worktree)))
          (condition-case err
              (pr-review-git-finish git-dir)

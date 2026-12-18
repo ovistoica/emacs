@@ -373,6 +373,82 @@ Unsent notes give (ID)."
                                   " note 2 (other.txt (whole file)). The author sees them."))
         (expect (nth 2 args) :to-be :warning))))
 
+  (it "passes the full SHA of the reviewed commit with each comment"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-post-test--open fixture))
+      (pr-review-notes-add (pr-review-git-dir worktree)
+                           '(:origin general :instruction "One."))
+      (pr-review-post-test--submit worktree)
+      (expect (plist-get (car (plist-get pr-review-fake-host :comments)) :commit)
+              :to-equal (pr-review-fixture-git (plist-get fixture :agent) "rev-parse"
+                                               (plist-get fixture :source)))))
+
+  (it "refuses to publish now while drafts wait on a host where they block it"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-post-test--open
+                      fixture :capabilities '(:publish-drafts t :drafts-block-publishing t)
+                      :waiting-drafts 3)
+            choice "Post and publish now")
+      (pr-review-post-test--add-notes worktree)
+      (expect (pr-review-post-test--submit worktree) :to-throw 'user-error)
+      (expect (plist-get pr-review-fake-host :comments) :to-be nil)
+      (expect (seq-every-p #'cdr (pr-review-post-test--sent worktree)) :to-be nil)))
+
+  (it "names the waiting drafts and the way out in the refusal"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-post-test--open
+                      fixture :capabilities '(:publish-drafts t :drafts-block-publishing t)
+                      :waiting-drafts 3)
+            choice "Post and publish now")
+      (pr-review-notes-add (pr-review-git-dir worktree)
+                           '(:origin general :instruction "One."))
+      (expect (condition-case err (pr-review-post-test--submit worktree)
+                (user-error (cadr err)))
+              :to-equal (concat "#1 has 3 draft comments waiting on Fake. Post as drafts,"
+                                " or publish them with C-c r V, Comment."))
+      (expect (plist-get pr-review-fake-host :comments) :to-be nil)))
+
+  (it "refuses to publish now, posting nothing, when counting the waiting drafts fails"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-post-test--open
+                      fixture :capabilities '(:publish-drafts t :drafts-block-publishing t)
+                      :fail '(waiting-drafts))
+            choice "Post and publish now")
+      (pr-review-post-test--add-notes worktree)
+      (expect (pr-review-post-test--submit worktree)
+              :to-throw 'user-error
+              '("#1: Fake request failed on the fake host: fake waiting-drafts failed"))
+      (expect (plist-get pr-review-fake-host :comments) :to-be nil)
+      (expect (seq-every-p #'cdr (pr-review-post-test--sent worktree)) :to-be nil)))
+
+  (it "publishes now when no draft waits, or when drafts do not block it"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-post-test--open
+                      fixture :capabilities '(:publish-drafts t :drafts-block-publishing t)
+                      :waiting-drafts 0)
+            choice "Post and publish now")
+      (pr-review-notes-add (pr-review-git-dir worktree)
+                           '(:origin general :instruction "One."))
+      (pr-review-post-test--submit worktree)
+      (expect (length (plist-get pr-review-fake-host :comments)) :to-equal 1)
+      (setq pr-review-fake-host (thread-first pr-review-fake-host
+                                              (plist-put :capabilities nil)
+                                              (plist-put :waiting-drafts 3)))
+      (pr-review-notes-add (pr-review-git-dir worktree)
+                           '(:origin general :instruction "Two."))
+      (pr-review-post-test--submit worktree)
+      (expect (length (plist-get pr-review-fake-host :comments)) :to-equal 2)))
+
+  (it "posts as drafts while drafts wait on a host where they block publishing"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-post-test--open
+                      fixture :capabilities '(:publish-drafts t :drafts-block-publishing t)
+                      :waiting-drafts 3))
+      (pr-review-notes-add (pr-review-git-dir worktree)
+                           '(:origin general :instruction "One."))
+      (pr-review-post-test--submit worktree)
+      (expect (length (plist-get pr-review-fake-host :comments)) :to-equal 1)))
+
   (it "refuses when the pull request has commits newer than the reviewed commit"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-post-test--open fixture))

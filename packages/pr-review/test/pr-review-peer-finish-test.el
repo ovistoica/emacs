@@ -121,12 +121,48 @@ FIELDS go to `pr-review-fake-host-setup'."
       (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(approve))
       (expect (file-exists-p worktree) :not :to-be-truthy)))
 
+  (it "keeps the worktree when counting the waiting drafts fails"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-peer-finish-test--open
+                      fixture 'peer :capabilities '(:publish-drafts t)
+                      :fail '(waiting-drafts)))
+      (expect (pr-review-peer-finish-test--finish worktree)
+              :to-throw 'user-error
+              '("#1: Fake request failed on the fake host: fake waiting-drafts failed"))
+      (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)
+      (expect (file-exists-p worktree) :to-be-truthy)
+      (expect (pr-review-git-read-state (pr-review-git-state-file worktree)) :to-be-truthy)
+      (expect (length (pr-review-peer-finish-test--refs clone)) :to-equal 3)))
+
+  (it "gives the verdict about the reviewed commit, read from the clone when the worktree is gone"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-peer-finish-test--open fixture 'peer))
+      (let ((tip (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip"))
+            (git-dir (pr-review-git-dir worktree)))
+        (delete-directory worktree t)
+        (expect (pr-review-finish-review (list :git-dir git-dir :worktree worktree))
+                :to-equal worktree)
+        (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(approve))
+        (expect (plist-get pr-review-fake-host :verdict-commits) :to-equal (list tip)))))
+
   (it "finishes without a verdict call on No verdict"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-peer-finish-test--open fixture 'peer)
             answers '("No verdict"))
       (pr-review-peer-finish-test--finish worktree)
       (expect (caar prompts) :to-equal "Verdict on #1 (default Approve): ")
+      (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)
+      (expect (file-exists-p worktree) :not :to-be-truthy)))
+
+  (it "warns on No verdict that the waiting drafts stay hidden, and finishes"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-peer-finish-test--open
+                      fixture 'peer :capabilities '(:publish-drafts t) :waiting-drafts 3)
+            answers '("No verdict"))
+      (spy-on 'message)
+      (pr-review-peer-finish-test--finish worktree)
+      (expect 'message :to-have-been-called-with
+              "%s %s visible only to you" "3 draft comments" "stay")
       (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)
       (expect (file-exists-p worktree) :not :to-be-truthy)))
 
@@ -164,7 +200,7 @@ FIELDS go to `pr-review-fake-host-setup'."
   (it "asks for no verdict on a merged pull request"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-peer-finish-test--open fixture 'peer))
-      (pr-review-peer-finish-test--set-state worktree :state "MERGED")
+      (pr-review-peer-finish-test--set-state worktree :state 'merged)
       (pr-review-peer-finish-test--finish worktree)
       (expect prompts :to-be nil)
       (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)

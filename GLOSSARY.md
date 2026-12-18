@@ -35,12 +35,12 @@ A review of the user's own pull request, which an agent implemented. Its **Batch
 _Avoid_: self review, own review
 
 **Peer review**:
-A review of a pull request that someone else wrote. Its **Batches** are **posted** to Bitbucket as comments.
+A review of a pull request that someone else wrote. Its **Batches** are **posted** to the **Code host** as comments.
 _Avoid_: human review, colleague review, external review
 
 **Review note**:
 The reviewer's text, written during a review and addressed to whoever acts on it: the agent in an **Agent review**, the pull request's author in a **Peer review**. It comes together with the place in the pull request it is about: a hunk, a line range, a whole file, or a passage of the description. A **General note** has no place.
-_Avoid_: comment (reserved for Bitbucket comments), feedback
+_Avoid_: comment (reserved for comments on the **Code host**), feedback
 
 **Description note**:
 A **Review note** about a passage of the pull request's description. It carries that passage as a quote, so it needs no file.
@@ -51,12 +51,16 @@ A **Review note** with no place: it is about the pull request as a whole, such a
 _Avoid_: empty note, PR note, free note
 
 **Batch**:
-The **Review notes** of one review that are sent together: as one message to the **Target chat**, copied as Markdown, or **posted** to Bitbucket.
+The **Review notes** of one review that are sent together: as one message to the **Target chat**, copied as Markdown, or **posted** to the **Code host**.
 _Avoid_: review, feedback, submission
 
 **Post**:
-To send a **Batch** of a **Peer review** to Bitbucket, one comment per **Review note**, each at the place the note is about.
-_Avoid_: publish (Bitbucket's word for making draft comments visible), upload
+To send a **Batch** of a **Peer review** to the **Code host**, one comment per **Review note**, each at the place the note is about, either as **Draft comments** or published at once.
+_Avoid_: publish (making **Draft comments** visible), upload
+
+**Draft comment**:
+A posted comment that only the reviewer sees until it is published on the **Code host**. Bitbucket publishes drafts only from its browser page; GitHub keeps them in the reviewer's pending review and publishes them with the **Verdict**.
+_Avoid_: pending comment, unpublished note
 
 **Sent note**:
 A **Review note** whose **Batch** was sent to a **Target chat**, copied as Markdown, or **posted**. It stays with the review, with the number it had in its batch, until **Finish**.
@@ -67,15 +71,19 @@ An unsent **Review note** whose lines the pull request's newer commits changed o
 _Avoid_: stale note, broken note
 
 **Verdict**:
-The reviewer's decision on the pull request of a **Peer review**, given on the **Code host**: approve, request changes or decline.
+The reviewer's decision on the pull request of a **Peer review**, given on the **Code host**: approve, request changes, or close it unmerged (Bitbucket calls this decline). On a host that can, a comment-only verdict publishes the **Draft comments** with no decision.
 _Avoid_: status, approval, review result
+
+**Closed pull request**:
+A pull request that ended without being merged. Bitbucket calls it declined and cannot reopen it; GitHub calls it closed and can reopen it. Together with merged pull requests, these are the pull requests a review shows as they last were.
+_Avoid_: declined (only Bitbucket's word), rejected, abandoned
 
 **Reopen**:
 To make a **Sent note** unsent again, so that it goes out in the next **Batch**.
 _Avoid_: resend, unsend
 
 **Reviewed commit**:
-The last commit of the pull request's source branch that a **Review worktree** shows. A refresh moves it to the newest one. For a merged or declined pull request it is the last source commit Bitbucket recorded.
+The last commit of the pull request's source branch that a **Review worktree** shows. A refresh moves it to the newest one. For a merged or **Closed pull request** it is the last source commit the **Code host** recorded.
 _Avoid_: PR head, review tip, source hash
 
 **Implementing chat**:

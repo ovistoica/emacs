@@ -40,7 +40,7 @@
   (before-each
     (setq facts (list :id 7 :title "T" :author "Ana" :source "s" :destination "main"
                       :tip "a1b2c3d" :subject "S" :link "fake:ws/repo/7"
-                      :progress "0 of 1 files reviewed" :state "OPEN")))
+                      :progress "0 of 1 files reviewed" :state 'open)))
 
   (it "comes after Author and reads Agent review for a review without :kind"
     (expect (seq-take (pr-review-magit-header-lines facts) 3)
@@ -134,6 +134,56 @@ of `pr-review-open'."
     (pr-review-fixture-with-environment
       (expect (pr-review-kind-test--open fixture nil :user "{reviewer}") :to-be 'peer)
       (expect (pr-review-kind-test--open fixture '(4) :user "{reviewer}") :to-be 'peer)))
+
+  (it "asks the kind of the reviewer's own pull request from a fork, Agent review first"
+    (pr-review-fixture-with-environment
+      (let ((facts (plist-get (pr-review-fake-host-setup fixture) :facts))
+            asked)
+        (spy-on 'completing-read :and-call-fake
+                (lambda (prompt collection &optional _pred _require _initial _hist default)
+                  (push (list prompt (all-completions "" collection) default) asked)
+                  default))
+        (expect (pr-review-kind-test--open fixture nil :user "{agent}"
+                                           :facts (plist-put (copy-sequence facts)
+                                                             :from-fork t))
+                :to-be 'agent)
+        (expect asked :to-equal '(("Kind of review #1: " ("Agent review" "Peer review")
+                                   "Agent review"))))))
+
+  (it "opens the reviewer's own pull request from a fork as a peer review when asked"
+    (pr-review-fixture-with-environment
+      (let ((facts (plist-get (pr-review-fake-host-setup fixture) :facts)))
+        (spy-on 'completing-read :and-return-value "Peer review")
+        (expect (pr-review-kind-test--open fixture nil :user "{agent}"
+                                           :facts (plist-put (copy-sequence facts)
+                                                             :from-fork t))
+                :to-be 'peer))))
+
+  (it "opens the reviewer's own pull request from a fork as a peer review with C-u, unasked"
+    (pr-review-fixture-with-environment
+      (let ((facts (plist-get (pr-review-fake-host-setup fixture) :facts)))
+        (spy-on 'completing-read)
+        (expect (pr-review-kind-test--open fixture '(4) :user "{agent}"
+                                           :facts (plist-put (copy-sequence facts)
+                                                             :from-fork t))
+                :to-be 'peer)
+        (expect 'completing-read :not :to-have-been-called))))
+
+  (it "does not ask for the reviewer's own pull request from the same repository"
+    (pr-review-fixture-with-environment
+      (spy-on 'completing-read)
+      (expect (pr-review-kind-test--open fixture nil :user "{agent}") :to-be 'agent)
+      (expect 'completing-read :not :to-have-been-called)))
+
+  (it "does not ask for someone else's pull request from a fork"
+    (pr-review-fixture-with-environment
+      (let ((facts (plist-get (pr-review-fake-host-setup fixture) :facts)))
+        (spy-on 'completing-read)
+        (expect (pr-review-kind-test--open fixture nil :user "{reviewer}"
+                                           :facts (plist-put (copy-sequence facts)
+                                                             :from-fork t))
+                :to-be 'peer)
+        (expect 'completing-read :not :to-have-been-called))))
 
   (it "checks the implementing worktree in an agent review"
     (pr-review-fixture-with-environment
