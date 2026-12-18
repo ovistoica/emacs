@@ -834,6 +834,30 @@ BODY is parsed; for a GraphQL call it is its variables."
               :to-throw 'pr-review-github-error
               '(:kind timeout :err "gh timed out after 0.3 s" :path "/slow"))))
 
+  ;; Regression: while another process keeps sending output, as an ECA
+  ;; chat or a language server does, Emacs may never run the sentinel of
+  ;; the finished `gh' process; the call froze Emacs until C-g.
+  (it "returns while another process keeps sending output"
+    (let ((noise (make-process :name "pr-review-test-noise" :connection-type 'pipe
+                               :noquery t :command '("yes" "noise")
+                               :filter #'ignore)))
+      (unwind-protect
+          (expect (with-timeout (5 'hung)
+                    (alist-get 'path (pr-review-github--api "/user")))
+                  :to-equal "/user")
+        (delete-process noise))))
+
+  (it "stops a call that runs longer than the timeout while another process sends output"
+    (let ((pr-review-github-timeout 0.3)
+          (noise (make-process :name "pr-review-test-noise" :connection-type 'pipe
+                               :noquery t :command '("yes" "noise")
+                               :filter #'ignore)))
+      (unwind-protect
+          (expect (with-timeout (5 'hung) (pr-review-github--api "/slow"))
+                  :to-throw 'pr-review-github-error
+                  '(:kind timeout :err "gh timed out after 0.3 s" :path "/slow"))
+        (delete-process noise))))
+
   (it "calls the callback with the result or the error when run asynchronously"
     (let (calls)
       (pr-review-github--api "/ok" (lambda (result error) (push (list result error) calls)))

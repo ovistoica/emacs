@@ -204,11 +204,13 @@ TEXT as `pr-review-github-error-text' gives it."
     (funcall callback result error)))
 
 (defun pr-review-github--start (arguments body callback)
-  "Start `gh' with ARGUMENTS, send it BODY, and return its process.
+  "Start `gh' with ARGUMENTS, send it BODY, and return (PROCESS . FINISH).
 ARGUMENTS are those of `pr-review-github--arguments'; BODY, a string or
 nil, goes to its standard input.  CALLBACK is called as in
 `pr-review-github--finish' when the process ends or after
-`pr-review-github-timeout' seconds."
+`pr-review-github-timeout' seconds.  FINISH, a function of the
+process, ends the call once the process has ended; the sentinel calls
+it, and `pr-review-host-wait' when the sentinel is late."
   (let* ((default-directory (expand-file-name "~/"))
          (program (or (executable-find pr-review-github-program)
                       (user-error "Cannot find `%s' on `exec-path'"
@@ -217,6 +219,19 @@ nil, goes to its standard input.  CALLBACK is called as in
          (out-buffer (generate-new-buffer " *pr-review-gh*" t))
          (timed-out nil)
          (timer nil)
+         (finish
+          (pr-review-host-finish-once
+           (lambda (process)
+             (when timer (cancel-timer timer))
+             (let ((out (with-current-buffer out-buffer (buffer-string)))
+                   (err (with-temp-buffer
+                          (insert-file-contents err-file)
+                          (buffer-string))))
+               (kill-buffer out-buffer)
+               (delete-file err-file)
+               (pr-review-github--finish
+                arguments out err (if timed-out 'timeout (process-exit-status process))
+                callback)))))
          (process
           (make-process
            :name "pr-review-gh"
@@ -231,16 +246,7 @@ nil, goes to its standard input.  CALLBACK is called as in
            :sentinel
            (lambda (process _event)
              (unless (process-live-p process)
-               (when timer (cancel-timer timer))
-               (let ((out (with-current-buffer out-buffer (buffer-string)))
-                     (err (with-temp-buffer
-                            (insert-file-contents err-file)
-                            (buffer-string))))
-                 (kill-buffer out-buffer)
-                 (delete-file err-file)
-                 (pr-review-github--finish
-                  arguments out err (if timed-out 'timeout (process-exit-status process))
-                  callback)))))))
+               (funcall finish process))))))
     (setq timer (run-at-time pr-review-github-timeout nil
                              (lambda ()
                                (when (process-live-p process)
@@ -249,7 +255,7 @@ nil, goes to its standard input.  CALLBACK is called as in
     (when body
       (process-send-string process body))
     (process-send-eof process)
-    process))
+    (cons process finish)))
 
 (defun pr-review-github--api (path &optional callback method body)
   "Run `gh api PATH' and return its parsed JSON.
@@ -271,16 +277,12 @@ This is the only function that runs `gh'.  The command line and the
 error output go to `*pr-review-log*'."
   (let ((arguments (pr-review-github--arguments path method body)))
     (if callback
-        (pr-review-github--start arguments body callback)
+        (car (pr-review-github--start arguments body callback))
       (let* ((outcome nil)
-             (process (pr-review-github--start
+             (started (pr-review-github--start
                        arguments body
                        (lambda (result error) (setq outcome (list result error))))))
-        (unwind-protect
-            (while (not outcome)
-              (accept-process-output process 0.05))
-          (when (process-live-p process)
-            (delete-process process)))
+        (pr-review-host-wait (car started) (cdr started) (lambda () outcome))
         (when (cadr outcome)
           (signal 'pr-review-github-error (cadr outcome)))
         (car outcome)))))
