@@ -60,6 +60,36 @@ id 1.  FIELDS is an alist of top-level keys that replace those."
   (pr-review-fixture-git (plist-get fixture :agent) "push" "-q" "-f" "origin"
                          (concat (plist-get fixture :source) ":refs/pull/1/head")))
 
+(defconst pr-review-github-open-test--pending
+  '((id . "PRR_new") (fullDatabaseId . "3591230000") (body . "") (comments (totalCount . 1)))
+  "The pending review the posting test adds.")
+
+(defconst pr-review-github-open-test--thread-link
+  "https://github.com/fixture/repo/pull/1#discussion_r4974647936"
+  "The link of the draft thread the posting test adds.")
+
+(defun pr-review-github-open-test--answer-graphql (query variables record pending)
+  "Return GitHub's answer to the GraphQL QUERY with VARIABLES.
+A mutation calls RECORD with VARIABLES.  The pending review query
+answers `pr-review-github-open-test--pending' when PENDING is
+non-nil, else no pending review."
+  (let ((case-fold-search nil))
+    (cond
+     ((string-match-p "addPullRequestReviewThread" query)
+      (funcall record variables)
+      `((data (addPullRequestReviewThread
+               (thread (comments (nodes ((fullDatabaseId . "4974647936")
+                                         (url . ,pr-review-github-open-test--thread-link)))))))))
+     ((string-match-p "addPullRequestReview" query)
+      (funcall record variables)
+      `((data (addPullRequestReview (pullRequestReview ,@pr-review-github-open-test--pending)))))
+     ((string-match-p "updatePullRequestReview" query)
+      (funcall record variables)
+      '((data (updatePullRequestReview (pullRequestReview (id . "PRR_new"))))))
+     (t
+      (let ((nodes (when pending (list pr-review-github-open-test--pending))))
+        `((data (repository (pullRequest (id . "PR_node") (reviews (nodes ,@nodes)))))))))))
+
 (describe "A GitHub pull request"
   :var (fixture clone worktree)
   (before-each
@@ -208,6 +238,83 @@ id 1.  FIELDS is an alist of top-level keys that replace those."
        (pr-review--background-check worktree)
        (expect 'message :to-have-been-called-with
                "%s" "#1 has new commits. Type R to refresh."))))
+
+  (it "posts a batch as drafts into a new pending review at the reviewed commit"
+    (pr-review-fixture-with-environment
+     (let ((pr-review-clone-directories nil)
+           (projectile-known-projects (list clone))
+           (pull (pr-review-github-open-test--pull fixture))
+           (mutations nil))
+       (pr-review-github-open-test--serve (lambda () pull) 2)
+       (pr-review-open pr-review-github-open-test--link)
+       (let* ((git-dir (pr-review-git-dir worktree))
+              (tip (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")))
+         (pr-review-notes-add git-dir `(:origin stock-hunk :side new :file "edited.txt"
+                                                :status modified :lines (5 . 5)
+                                                :code "edited line 5 CHANGED BY PR\n"
+                                                :instruction "Fix five." :commit ,tip))
+         (pr-review-notes-add git-dir '(:origin general :instruction "Overall fine."))
+         (spy-on 'completing-read :and-return-value "Post as drafts")
+         (spy-on 'pr-review-github--api
+                 :and-call-fake
+                 (lambda (path &optional _callback _method body)
+                   (if (equal path "graphql")
+                       (let ((json (json-parse-string body :object-type 'alist)))
+                         (pr-review-github-open-test--answer-graphql
+                          (alist-get 'query json) (alist-get 'variables json)
+                          (lambda (variables) (push variables mutations))
+                          mutations))
+                     pull)))
+         (let ((default-directory worktree))
+           (expect (pr-review-post-batch (pr-review--current-review))
+                   :to-equal '(:mode drafts :batch 1)))
+         (expect (reverse mutations)
+                 :to-equal `(((pullRequestId . "PR_node") (commitOID . ,tip))
+                             ((id . "PRR_new") (body . "Overall fine."))
+                             ((input (pullRequestReviewId . "PRR_new") (body . "Fix five.")
+                                     (path . "edited.txt") (line . 5) (side . "RIGHT")))))
+         (expect (mapcar (lambda (note)
+                           (let ((sent (plist-get note :sent)))
+                             (list (plist-get sent :target) (plist-get sent :target-title)
+                                   (plist-get sent :comment-id) (plist-get sent :comment-link)
+                                   (plist-get sent :pending))))
+                         (seq-sort-by (lambda (note) (plist-get note :id)) #'<
+                                      (plist-get (pr-review-notes-read git-dir) :notes)))
+                 :to-equal
+                 '((github "GitHub (drafts)" "4974647936"
+                           "https://github.com/fixture/repo/pull/1#discussion_r4974647936" t)
+                   (github "GitHub (drafts)" "3591230000"
+                           "https://github.com/fixture/repo/pull/1" t)))))))
+
+  (it "refuses to publish now while drafts wait in the pending review"
+    (pr-review-fixture-with-environment
+     (let ((pr-review-clone-directories nil)
+           (projectile-known-projects (list clone))
+           (pull (pr-review-github-open-test--pull fixture))
+           (mutations nil))
+       (pr-review-github-open-test--serve (lambda () pull) 2)
+       (pr-review-open pr-review-github-open-test--link)
+       (pr-review-notes-add (pr-review-git-dir worktree)
+                            '(:origin general :instruction "Overall fine."))
+       (spy-on 'completing-read :and-return-value "Post and publish now")
+       (spy-on 'pr-review-github--api
+               :and-call-fake
+               (lambda (path &optional _callback _method body)
+                 (if (equal path "graphql")
+                     (let ((json (json-parse-string body :object-type 'alist)))
+                       (pr-review-github-open-test--answer-graphql
+                        (alist-get 'query json) (alist-get 'variables json)
+                        (lambda (variables) (push variables mutations))
+                        t))
+                   (if (equal path "/repos/fixture/repo/pulls/1")
+                       pull
+                     (error "Unexpected path %s" path)))))
+       (let ((default-directory worktree))
+         (expect (pr-review-post-batch (pr-review--current-review))
+                 :to-throw 'user-error
+                 (list (concat "#1 has 1 draft comment waiting on GitHub. Post as drafts,"
+                               " or publish them with C-c r V, Comment."))))
+       (expect mutations :to-be nil))))
 
   (it "opens a closed pull request as GitHub last showed it"
     (pr-review-fixture-with-environment
