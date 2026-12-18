@@ -1,0 +1,170 @@
+;;; pr-review-github-open-test.el --- GitHub reviews on the fixture -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; `pr-review-open' on a GitHub link, with the real GitHub adapter and
+;; the git fixture; `pr-review-github--api' answers from memory.  The
+;; fixture's `origin' plays GitHub: it holds `refs/pull/1/head', and the
+;; reviewer's clone reaches it by a URL that ends in `fixture/repo.git'.
+
+;;; Code:
+
+(require 'buttercup)
+(require 'pr-review)
+(require 'pr-review-fixture
+         (expand-file-name "pr-review-fixture"
+                           (file-name-directory (or load-file-name buffer-file-name))))
+
+(defvar projectile-known-projects)
+
+(defconst pr-review-github-open-test--link "https://github.com/fixture/repo/pull/1/files"
+  "A link of the fixture's pull request on GitHub, with a path after the number.")
+
+(defun pr-review-github-open-test--pull (fixture &rest fields)
+  "Return the JSON of `GET /repos/fixture/repo/pulls/1' for FIXTURE.
+Its head is the agent's tip of the source branch, its author the user
+id 1.  FIELDS is an alist of top-level keys that replace those."
+  (let ((json (list (cons 'title "The fixture pull request")
+                    (cons 'body "Changes for the fixture.")
+                    (cons 'state "open")
+                    (cons 'merged nil)
+                    (list 'user (cons 'login "agent") (cons 'id 1))
+                    (list 'head (cons 'ref (plist-get fixture :source))
+                          (cons 'sha (pr-review-fixture-git (plist-get fixture :agent)
+                                                            "rev-parse"
+                                                            (plist-get fixture :source)))
+                          (list 'repo (cons 'full_name "fixture/repo")))
+                    (list 'base (cons 'ref "main")
+                          (cons 'sha (pr-review-fixture-git (plist-get fixture :agent)
+                                                            "rev-parse" "main"))
+                          (list 'repo (cons 'full_name "fixture/repo"))))))
+    (dolist (field fields json)
+      (setf (alist-get (car field) json) (cdr field)))))
+
+(defun pr-review-github-open-test--serve (pull user)
+  "Make `pr-review-github--api' answer the fixture's pull request with PULL.
+`GET /user' answers USER as the id; `GET .../issues/1' a closing by
+`ann'.  A call with a callback gets its answer through it."
+  (spy-on 'pr-review-github--api
+          :and-call-fake
+          (lambda (path &optional callback &rest _)
+            (let ((json (pcase path
+                          ("/repos/fixture/repo/pulls/1" (funcall pull))
+                          ("/repos/fixture/repo/issues/1" '((closed_by (login . "ann"))))
+                          ("/user" `((id . ,user)))
+                          (_ (error "Unexpected path %s" path)))))
+              (if callback (progn (funcall callback json nil) nil) json)))))
+
+(defun pr-review-github-open-test--push-pull-ref (fixture)
+  "Let FIXTURE's agent push its source branch to `refs/pull/1/head' of origin."
+  (pr-review-fixture-git (plist-get fixture :agent) "push" "-q" "-f" "origin"
+                         (concat (plist-get fixture :source) ":refs/pull/1/head")))
+
+(describe "A GitHub pull request"
+  :var (fixture clone worktree)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create)
+          clone (file-name-as-directory (plist-get fixture :clone))
+          worktree (pr-review-git-worktree-directory clone 1))
+    (pr-review-fixture-with-environment
+     ;; GitHub keeps refs/pull/1/head; the source branch is gone.
+     (pr-review-github-open-test--push-pull-ref fixture)
+     (pr-review-fixture-git (plist-get fixture :agent) "push" "-q" "origin" "--delete"
+                            (plist-get fixture :source))
+     (let ((github (expand-file-name "fixture/repo.git" (plist-get fixture :root))))
+       (make-directory (file-name-directory github))
+       (make-symbolic-link (plist-get fixture :origin) github)
+       (pr-review-fixture-git clone "remote" "set-url" "origin" github)))
+    (spy-on 'pr-review-magit-show)
+    (spy-on 'pr-review-bitbucket--api)
+    (spy-on 'message))
+  (after-each
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "is read by default"
+    (expect pr-review-hosts :to-equal '(bitbucket github)))
+
+  (it "opens as a peer review, fetched from refs/pull/1/head, then refreshes and undoes"
+    (pr-review-fixture-with-environment
+     (let* ((pr-review-clone-directories nil)
+            (projectile-known-projects (list clone))
+            (agent (plist-get fixture :agent))
+            (first-tip (pr-review-fixture-git agent "rev-parse" pr-review-fixture-source)))
+       (pr-review-github-open-test--serve
+        (lambda () (pr-review-github-open-test--pull fixture)) 2)
+       (pr-review-open pr-review-github-open-test--link)
+       (expect 'pr-review-magit-show :to-have-been-called-with worktree)
+       (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
+         (expect (plist-get state :host) :to-be 'github)
+         (expect (plist-get state :link) :to-equal "https://github.com/fixture/repo/pull/1")
+         (expect (plist-get state :kind) :to-be 'peer)
+         (expect (plist-get state :remote) :to-equal "origin")
+         (expect (plist-get state :state) :to-be 'open))
+       (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+               :to-equal first-tip)
+       (expect 'pr-review-bitbucket--api :not :to-have-been-called)
+       ;; The agent pushes again; GitHub moves refs/pull/1/head.
+       (pr-review-fixture-agent-push fixture 'commit-on-top)
+       (pr-review-github-open-test--push-pull-ref fixture)
+       (let ((default-directory worktree))
+         (pr-review-refresh))
+       (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+               :to-equal (pr-review-fixture-git agent "rev-parse" pr-review-fixture-source))
+       (expect (pr-review-fixture-git worktree "diff" "--name-only")
+               :to-match "added-later.txt")
+       (spy-on 'yes-or-no-p :and-return-value t)
+       (let ((default-directory worktree))
+         (pr-review-undo-refresh))
+       (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+               :to-equal first-tip))))
+
+  (it "opens the reviewer's own pull request as an agent review"
+    (pr-review-fixture-with-environment
+     (let ((pr-review-clone-directories nil)
+           (projectile-known-projects (list clone)))
+       (pr-review-github-open-test--serve
+        (lambda () (pr-review-github-open-test--pull fixture)) 1)
+       (pr-review-open pr-review-github-open-test--link)
+       (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                          :kind)
+               :to-be 'agent))))
+
+  (it "says in the background when the pull request has new commits"
+    (pr-review-fixture-with-environment
+     (let ((pr-review-clone-directories nil)
+           (projectile-known-projects (list clone))
+           (pull (pr-review-github-open-test--pull fixture)))
+       (pr-review-github-open-test--serve (lambda () pull) 2)
+       (pr-review-open pr-review-github-open-test--link)
+       (setq pull (pr-review-github-open-test--pull
+                   fixture '(head (ref . "feature/the-pr")
+                                  (sha . "0123456789abcdef0123456789abcdef01234567")
+                                  (repo (full_name . "fixture/repo")))))
+       (pr-review--background-check worktree)
+       (expect 'message :to-have-been-called-with
+               "%s" "#1 has new commits. Type R to refresh."))))
+
+  (it "opens a closed pull request as GitHub last showed it"
+    (pr-review-fixture-with-environment
+     (let* ((pr-review-clone-directories nil)
+            (projectile-known-projects (list clone))
+            ;; The destination branch is gone too: only its SHA is fetched.
+            (base `(base (ref . "gone-base")
+                         (sha . ,(pr-review-fixture-git (plist-get fixture :agent)
+                                                        "rev-parse" "main"))
+                         (repo (full_name . "fixture/repo")))))
+       (pr-review-github-open-test--serve
+        (lambda () (pr-review-github-open-test--pull fixture '(state . "closed") base)) 2)
+       (pr-review-open pr-review-github-open-test--link)
+       (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                          :state)
+               :to-be 'closed)
+       (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/dest")
+               :to-equal (pr-review-fixture-git (plist-get fixture :agent)
+                                                "rev-parse" "main"))
+       (pr-review--background-check worktree)
+       (expect 'message :to-have-been-called-with "%s" "#1 was closed by ann.")))))
+
+(provide 'pr-review-github-open-test)
+;;; pr-review-github-open-test.el ends here

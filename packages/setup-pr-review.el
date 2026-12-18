@@ -1,4 +1,4 @@
-;;; setup-pr-review.el --- Review Bitbucket pull requests in Magit -*- lexical-binding: t; -*-
+;;; setup-pr-review.el --- Review pull requests of a code host in Magit -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 

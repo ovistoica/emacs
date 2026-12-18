@@ -5,16 +5,18 @@
 ;; Every operation of pr-review on a code host, such as Bitbucket, goes
 ;; through the generic functions here.  Each takes the host symbol first,
 ;; and each host is an adapter of `(eql HOST)' methods:
-;; `pr-review-bitbucket' is the Bitbucket adapter.  This module holds the
-;; generics and the host registry; it calls no host and does not run `bkt'.
+;; `pr-review-bitbucket' is the Bitbucket adapter, `pr-review-github' the
+;; GitHub adapter.  This module holds the generics and the host registry;
+;; it calls no host and runs neither `bkt' nor `gh'.
 ;;
 ;; The facts plist of a pull request is what shared code reads of it,
-;; never the host's JSON: :title, :author, :author-id, :description,
-;; :state (the symbol `open', `merged' or `closed', or the host's string
-;; for a state pr-review refuses, which the host's check refuses before
-;; shared code sees it), :source and :destination (branch names),
-;; :source-hash and :destination-hash (short hashes),
-;; :source-repository, :from-fork (non-nil when the source repository is
+;; never the host's JSON: :title, :author, :author-id (a string or a
+;; number, compared with `equal' to `pr-review-host-current-user'),
+;; :description, :state (the symbol `open', `merged' or `closed', or the
+;; host's string for a state pr-review refuses, which the host's check
+;; refuses before shared code sees it), :source and :destination (branch
+;; names), :source-hash and :destination-hash (short or full hashes,
+;; compared as prefixes of full SHAs), :source-repository, :from-fork (non-nil when the source repository is
 ;; not the pull request's repository) and :closed-by (the name of who
 ;; merged or closed it).  `pr-review-host-state-name' gives the host's
 ;; word for a state.
@@ -25,7 +27,7 @@
 (require 'seq)
 (require 'subr-x)
 
-(defcustom pr-review-hosts '(bitbucket)
+(defcustom pr-review-hosts '(bitbucket github)
   "The code hosts whose pull request links pr-review reads, in order.
 Parsing a link tries each host in turn; the first that parses it owns
 the link.  Each host is a symbol with methods of the generics of
