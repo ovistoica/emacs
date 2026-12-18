@@ -961,6 +961,25 @@ code host; its source commit must be the reviewed commit."
       (user-error "%s" (format "#%s has new commits on %s. Type R to refresh, then submit."
                                id (pr-review-host-name host))))))
 
+(defun pr-review--post-check-no-drafts (review state)
+  "Signal a `user-error' when draft comments wait and block publishing.
+REVIEW is a plist of `pr-review--current-review', STATE its
+`pr-review.eld'.  Only a host with :drafts-block-publishing (see
+`pr-review-host-capabilities') refuses a published comment while the
+reviewer's drafts wait; publishing them with the verdict `Comment' is
+the way out."
+  (let ((host (pr-review-host-of state)))
+    (when (plist-get (pr-review-host-capabilities host) :drafts-block-publishing)
+      (let ((waiting (pr-review--waiting-drafts
+                      host state
+                      (plist-get (pr-review-notes-read (plist-get review :git-dir)) :notes))))
+        (when (> waiting 0)
+          ;; The text ends with a period, so it goes through "%s".
+          (user-error "%s" (format (concat "#%s has %s waiting on %s. Post as drafts,"
+                                           " or publish them with C-c r V, Comment.")
+                                   (plist-get state :id) (pr-review--drafts-text waiting)
+                                   (pr-review-host-name host))))))))
+
 (defun pr-review--post-choose (review state)
   "Ask how to submit the notes of REVIEW, and store the answer as :post-mode.
 STATE is its `pr-review.eld'.  Return `drafts', `published' or `copy'."
@@ -1020,6 +1039,7 @@ number."
          (mode-text (if drafts "drafts" "published"))
          (title (format "%s (%s)" name mode-text))
          (stamp (format-time-string "%FT%T%:z"))
+         (commit (pr-review--review-ref review state "tip"))
          (total (length notes))
          (number 0)
          batch published failure)
@@ -1032,7 +1052,8 @@ number."
         (condition-case err
             (let ((answer (pr-review-host-post-comment
                            host (plist-get state :workspace) (plist-get state :repo) id
-                           (plist-get comment :place) (plist-get comment :body) drafts)))
+                           commit (plist-get comment :place) (plist-get comment :body)
+                           drafts)))
               (unless batch
                 (setq batch (pr-review-notes-next-batch git-dir)))
               (pr-review-notes-mark-one-sent
@@ -1081,6 +1102,8 @@ so a caller such as the finish stops there."
       (user-error "No unsent review notes"))
     (pr-review--post-check-current review state)
     (let ((mode (pr-review--post-choose review state)))
+      (when (eq mode 'published)
+        (pr-review--post-check-no-drafts review state))
       (list :mode mode
             :batch (if (eq mode 'copy)
                        (pr-review--copy-batch review (pr-review--unsent-batch review))
@@ -1344,23 +1367,30 @@ suffix to the Notes or the Review group."
 
 ;;;; Verdict
 
-;; In a peer review, the reviewer approves, requests changes or declines
-;; the pull request from Emacs.  `pr-review-verdict-flow' is the flow
+;; In a peer review, the reviewer gives one of the code host's verdicts
+;; (`pr-review-host-verdicts') from Emacs, such as approve, request
+;; changes, comment or close.  `pr-review-verdict-flow' is the flow
 ;; from the waiting drafts on, which the finish of a peer review reuses;
 ;; `pr-review-verdict' adds the refusals.
 
-(defconst pr-review-verdict-choices
-  '(("Approve" . approve)
-    ("Request changes" . request-changes)
-    ("Decline" . decline)
-    ("No verdict" . none))
-  "The choices of a verdict, with the verdict of `pr-review-host-verdict'.")
+(defun pr-review-verdict-choices (verdicts)
+  "Return the choices of a verdict among VERDICTS, as (LABEL . SYMBOL).
+VERDICTS is the list of `pr-review-host-verdicts'; `No verdict', with
+the symbol `none', comes last.  This function is pure."
+  (append (mapcar (lambda (verdict)
+                    (cons (plist-get verdict :label) (plist-get verdict :verdict)))
+                  verdicts)
+          '(("No verdict" . none))))
 
-(defconst pr-review-verdict-reports
-  '((approve . "approved")
-    (request-changes . "changes requested")
-    (decline . "declined"))
-  "The report of each verdict, after `#N '.")
+(defun pr-review-verdict--find (verdicts verdict)
+  "Return the plist of VERDICT among VERDICTS of `pr-review-host-verdicts'."
+  (seq-find (lambda (plist) (eq (plist-get plist :verdict) verdict)) verdicts))
+
+(defun pr-review-verdict-report (verdicts verdict)
+  "Return the report of VERDICT among VERDICTS, the text after `#N '.
+VERDICTS is the list of `pr-review-host-verdicts'.  This function is
+pure."
+  (plist-get (pr-review-verdict--find verdicts verdict) :report))
 
 (defconst pr-review-verdict-draft-choices
   '(("Open the pull request in the browser" . browser)
@@ -1375,12 +1405,26 @@ was posted to the code host (see `pr-review-notes-posted-p'), else
 `Approve'.  This function is pure."
   (if (seq-some #'pr-review-notes-posted-p notes) "Request changes" "Approve"))
 
-(defun pr-review-verdict-waiting-drafts (notes)
-  "Return the number of NOTES posted as draft comments that still wait.
-NOTES is a list of notes; a waiting draft has :pending in its :sent
-mark.  A pending comment is visible only to its author, so the notes'
-sent marks are read, not the code host.  This function is pure."
-  (seq-count (lambda (note) (plist-get (plist-get note :sent) :pending)) notes))
+(defun pr-review-verdict-waiting-drafts (notes &optional host-count)
+  "Return the number of draft comments of the review that still wait.
+HOST-COUNT is the count of `pr-review-host-waiting-drafts'; when it is
+non-nil, it is the number.  Otherwise count the NOTES posted as draft
+comments that still wait: a list of notes, where a waiting draft has
+:pending in its :sent mark.  This function is pure."
+  (or host-count
+      (seq-count (lambda (note) (plist-get (plist-get note :sent) :pending)) notes)))
+
+(defun pr-review--waiting-drafts (host state notes)
+  "Return the number of draft comments that wait on HOST.
+STATE is the review's `pr-review.eld', NOTES its notes.  Ask HOST
+first; see `pr-review-verdict-waiting-drafts'."
+  (pr-review-verdict-waiting-drafts
+   notes (pr-review-host-waiting-drafts host (plist-get state :workspace)
+                                        (plist-get state :repo) (plist-get state :id))))
+
+(defun pr-review--drafts-text (count)
+  "Return \"COUNT draft comments\", singular for one."
+  (format "%d draft %s" count (if (= count 1) "comment" "comments")))
 
 (defun pr-review--verdict-drafts-choice (host count)
   "Ask what to do about COUNT draft comments that wait on HOST.
@@ -1404,7 +1448,7 @@ message; see `pr-review-host-error-message'."
                                 id verdict)
       (pr-review-host-error
        (pr-review--host-error host id "verdict" (plist-get (cdr err) :err))))
-    (message "#%s %s" id (alist-get verdict pr-review-verdict-reports))))
+    (message "#%s %s" id (pr-review-verdict-report (pr-review-host-verdicts host) verdict))))
 
 (defun pr-review-verdict-flow (review)
   "Ask for the verdict on the pull request of REVIEW and give it.
@@ -1412,27 +1456,48 @@ REVIEW is a plist with :git-dir, as `pr-review--current-review' gives;
 its worktree may be gone.  The caller has checked that it is a peer
 review of an open pull request.
 
-When draft comments of the review wait and the code host does not
-publish them with a verdict (see `pr-review-host-capabilities'), first
-offer the browser, where the reviewer publishes them and gives the
-verdict, the verdict from Emacs anyway, or no verdict.  Then ask:
-approve, request changes, decline or no verdict; see
-`pr-review-verdict-default'.  Decline asks a second time.
+The draft comments that wait are counted by the code host when it can
+tell, else from the notes' sent marks; see
+`pr-review-verdict-waiting-drafts'.  When some wait and the host does
+not publish them with a verdict (see `pr-review-host-capabilities'),
+first offer the browser, where the reviewer publishes them and gives
+the verdict, the verdict from Emacs anyway, or no verdict.  Then ask
+for one of the host's verdicts (see `pr-review-host-verdicts') or no
+verdict; see `pr-review-verdict-default'.  A verdict with a :confirm
+question asks a second time.  `Comment' with no waiting draft is a
+`user-error'.  After a verdict other than `close' on a host that
+publishes drafts with it, the notes' drafts are marked published.  No
+verdict while drafts wait says that they stay visible only to the
+reviewer.
 
-Return the outcome: `approve', `request-changes' or `decline' when that
-verdict was given, `browser' when the browser was opened instead, or
-`none' when no verdict was given.  A failed call to the code host
-signals a `user-error', so a caller such as the finish stops there."
+Return the outcome: the verdict symbol when that verdict was given,
+`browser' when the browser was opened instead, or `none' when no
+verdict was given.  A failed call to the code host signals a
+`user-error', so a caller such as the finish stops there."
   (let* ((git-dir (plist-get review :git-dir))
          (state (pr-review-git-read-state (pr-review-git-state-file-in git-dir)))
          (host (pr-review-host-of state))
-         (id (plist-get state :id))
          (notes (plist-get (pr-review-notes-read git-dir) :notes))
-         (waiting (pr-review-verdict-waiting-drafts notes))
-         (step (if (and (> waiting 0)
-                        (not (plist-get (pr-review-host-capabilities host) :publish-drafts)))
+         (waiting (pr-review--waiting-drafts host state notes))
+         (publishes (plist-get (pr-review-host-capabilities host) :publish-drafts))
+         (step (if (and (> waiting 0) (not publishes))
                    (pr-review--verdict-drafts-choice host waiting)
-                 'emacs)))
+                 'emacs))
+         (outcome (pr-review--verdict-choose host state notes waiting step)))
+    (when (and publishes (not (memq outcome '(none browser close))))
+      (pr-review-notes-mark-drafts-published git-dir))
+    (when (and (eq outcome 'none) (> waiting 0))
+      (message "%s %s visible only to you" (pr-review--drafts-text waiting)
+               (if (= waiting 1) "stays" "stay")))
+    outcome))
+
+(defun pr-review--verdict-choose (host state notes waiting step)
+  "Go on with the verdict on the pull request of STATE after the drafts STEP.
+HOST is its code host, NOTES the review's notes, WAITING the number of
+waiting draft comments.  STEP is `browser', `none' or `emacs', the
+answer of `pr-review--verdict-drafts-choice'.  Return the outcome of
+`pr-review-verdict-flow'."
+  (let ((id (plist-get state :id)))
     (pcase step
       ('browser
        (browse-url (pr-review-host-link host (plist-get state :workspace)
@@ -1443,19 +1508,17 @@ signals a `user-error', so a caller such as the finish stops there."
        (message "#%s: no verdict" id)
        'none)
       (_
-       (let* ((default (pr-review-verdict-default notes))
+       (let* ((verdicts (pr-review-host-verdicts host))
+              (choices (pr-review-verdict-choices verdicts))
+              (default (pr-review-verdict-default notes))
               (answer (completing-read (format-prompt "Verdict on #%s" default id)
-                                       (mapcar #'car pr-review-verdict-choices)
-                                       nil t nil nil default))
-              (verdict (cdr (assoc answer pr-review-verdict-choices)))
-              ;; The spec's wording asks first, then warns, so the
-              ;; prompt does not end with the question mark.  Bitbucket
-              ;; Cloud has no way to reopen a declined pull request.
-              (decline-prompt
-               (format "Decline #%s? %s cannot reopen a declined pull request. "
-                       id (pr-review-host-name host))))
+                                       (mapcar #'car choices) nil t nil nil default))
+              (verdict (cdr (assoc answer choices)))
+              (confirm (plist-get (pr-review-verdict--find verdicts verdict) :confirm)))
+         (when (and (eq verdict 'comment) (zerop waiting))
+           (user-error "No draft comments to publish"))
          (cond ((or (eq verdict 'none)
-                    (and (eq verdict 'decline) (not (yes-or-no-p decline-prompt))))
+                    (and confirm (not (yes-or-no-p (format confirm id)))))
                 (message "#%s: no verdict" id)
                 'none)
                (t

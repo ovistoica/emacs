@@ -279,7 +279,7 @@
               (links
                (html
                 (href . "https://bitbucket.org/ws/repo/pull-requests/7/_/diff#comment-4242")))))
-    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7
+    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7 "0123abc"
                                          '(:file "src/a.clj" :side new :first 3 :last 5)
                                          "Use a constant." t)
             :to-equal '(:id 4242
@@ -296,7 +296,7 @@
   (it "reads a comment that came back published as not pending"
     (spy-on 'pr-review-bitbucket--api
             :and-return-value '((id . 5) (pending) (links (html (href . "L")))))
-    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7 nil "Hi." t)
+    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7 "0123abc" nil "Hi." t)
             :to-equal '(:id 5 :link "L" :pending nil))))
 
 (describe "pr-review-bitbucket-comment-request"

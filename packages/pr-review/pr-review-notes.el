@@ -1023,6 +1023,23 @@ is gone."
                   note))
               (plist-get notes :notes))))))
 
+(defun pr-review-notes-mark-drafts-published (git-dir)
+  "Mark the draft comments of the review of GIT-DIR as published.
+Each note whose sent mark has :pending t gets :pending nil; the rest
+of its mark stays.  A verdict that publishes the drafts calls this."
+  (pr-review-notes-update
+   git-dir
+   (lambda (notes)
+     (pr-review-notes--put
+      notes :notes
+      (mapcar (lambda (note)
+                (let ((sent (plist-get note :sent)))
+                  (if (plist-get sent :pending)
+                      (plist-put (copy-sequence note) :sent
+                                 (plist-put (copy-sequence sent) :pending nil))
+                    note)))
+              (plist-get notes :notes))))))
+
 (defun pr-review-notes-posted-p (note)
   "Return non-nil when NOTE was posted as a comment on a code host.
 Its sent mark then has :comment-id.  A note sent to a chat or copied as
