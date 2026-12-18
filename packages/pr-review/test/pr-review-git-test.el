@@ -58,7 +58,33 @@
     (let ((state (list :description (make-string 5000 ?x) :id 1)))
       (let ((print-length 2) (print-level 1))
         (pr-review-git-write-state file state))
-      (expect (pr-review-git-read-state file) :to-equal state))))
+      (expect (pr-review-git-read-state file) :to-equal state)))
+
+  (it "reads a review without :remote, written before it, as fetching from origin"
+    (pr-review-git-write-state
+     file '(:link "https://bitbucket.org/ws/repo/pull-requests/1"
+            :workspace "ws" :repo "repo" :id 1 :clone "/c/"))
+    (expect (pr-review-git-remote-of (pr-review-git-read-state file)) :to-equal "origin")
+    (expect (pr-review-git-remote-of '(:id 1 :remote "upstream")) :to-equal "upstream")))
+
+(describe "pr-review-git-remotes"
+  :var (root)
+  (before-each (setq root (file-name-as-directory (make-temp-file "pr-review-remotes-" t))))
+  (after-each (delete-directory root t))
+
+  (it "returns every remote and its URL, in `git remote' order"
+    (pr-review-fixture-git root "init" "-q")
+    (pr-review-fixture-git root "remote" "add" "zed" "/z.git")
+    (pr-review-fixture-git root "remote" "add" "origin" "git@host:fork/repo.git")
+    (pr-review-fixture-git root "remote" "add" "my.upstream" "git@host:ws/repo.git")
+    (expect (pr-review-git-remotes root)
+            :to-equal '(("my.upstream" . "git@host:ws/repo.git")
+                        ("origin" . "git@host:fork/repo.git")
+                        ("zed" . "/z.git"))))
+
+  (it "returns nil for a clone without remotes"
+    (pr-review-fixture-git root "init" "-q")
+    (expect (pr-review-git-remotes root) :to-be nil)))
 
 (defun pr-review-git-test--state (fixture &rest fields)
   "Return the state plist that opens FIXTURE's review, with FIELDS replaced."
@@ -139,6 +165,29 @@
         ;; The state file.
         (expect (pr-review-git-read-state (pr-review-git-state-file worktree))
                 :to-equal state))))
+
+  (it "fetches a source that is a full ref, as GitHub's refs/pull/N/head"
+    (pr-review-fixture-with-environment
+      (let ((agent (plist-get fixture :agent)))
+        (pr-review-fixture-git agent "push" "-q" "origin"
+                               (concat pr-review-fixture-source ":refs/pull/1/head"))
+        (pr-review-git-open (pr-review-git-test--state fixture :source "gone")
+                            "refs/pull/1/head" "main")
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+                :to-equal (pr-review-fixture-git agent "rev-parse" pr-review-fixture-source))
+        (expect (pr-review-fixture-git worktree "diff" "--name-only")
+                :to-match "new-unreviewed.txt"))))
+
+  (it "fetches from the :remote of the review"
+    (pr-review-fixture-with-environment
+      (let ((fork (expand-file-name "fork.git" (plist-get fixture :root))))
+        (pr-review-fixture-git (plist-get fixture :root) "init" "-q" "--bare" fork)
+        (pr-review-fixture-git clone "remote" "rename" "origin" "upstream")
+        (pr-review-fixture-git clone "remote" "add" "origin" fork)
+        (pr-review-git-open (pr-review-git-test--state fixture :remote "upstream"))
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+                :to-equal (pr-review-fixture-git (plist-get fixture :agent) "rev-parse"
+                                                 pr-review-fixture-source)))))
 
   (it "changes nothing when the fetch fails"
     (pr-review-fixture-with-environment
@@ -971,6 +1020,21 @@ A failing `post-checkout' hook of the clone stops `git restore'."
         (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
           (expect (plist-get state :title) :to-equal "Retitled")
           (expect (plist-member state :refresh-in-progress) :not :to-be-truthy)))))
+
+  (it "restarts from the :remote of the review"
+    (pr-review-fixture-with-environment
+      (let ((fork (expand-file-name "fork.git" (plist-get fixture :root)))
+            (state-file (pr-review-git-state-file worktree)))
+        (pr-review-fixture-git (plist-get fixture :root) "init" "-q" "--bare" fork)
+        (pr-review-fixture-git clone "remote" "rename" "origin" "upstream")
+        (pr-review-fixture-git clone "remote" "add" "origin" fork)
+        (pr-review-git-write-state
+         state-file (plist-put (pr-review-git-read-state state-file) :remote "upstream"))
+        (pr-review-fixture-agent-push fixture 'commit-on-top)
+        (pr-review-git-restart worktree (pr-review-git-test--facts fixture))
+        (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+                :to-equal (pr-review-fixture-git (plist-get fixture :agent) "rev-parse"
+                                                 pr-review-fixture-source)))))
 
   (it "restarts a review whose refs are gone, and removes a stray new file"
     (pr-review-fixture-with-environment

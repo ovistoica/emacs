@@ -49,15 +49,15 @@ An entry here wins over the search among Projectile's known projects."
   "Return the directory of the main clone of WORKSPACE/REPO on HOST.
 HOST is a code host symbol, `bitbucket' when nil.  Use
 `pr-review-clone-directories' when it names the repository.  Else look
-among Projectile's known projects for main clones whose
-`remote.origin.url' names WORKSPACE/REPO.  When several match, ask with
+among Projectile's known projects for main clones with a remote, any
+remote, whose URL names WORKSPACE/REPO.  When several match, ask with
 `completing-read', the clone fetched most recently first.  Signal a
 `user-error' when none matches."
   (let* ((projects (and (boundp 'projectile-known-projects)
                         (mapcar #'expand-file-name projectile-known-projects)))
          (candidates
           (unless (assoc (concat workspace "/" repo) pr-review-clone-directories)
-            (mapcar (lambda (project) (cons project (pr-review-git-origin-url project)))
+            (mapcar (lambda (project) (cons project (pr-review-git-remotes project)))
                     (seq-filter #'pr-review-git-main-clone-p projects))))
          (clones (seq-sort-by #'pr-review--fetch-time-key #'>
                               (pr-review-host-choose-clones
@@ -282,7 +282,8 @@ The review stores HOST as :host, and the canonical link of the pull
 request (see `pr-review-host-link'), whatever path, query or fragment
 the link typed by the user had.  It stores the kind of
 `pr-review--detect-kind' as :kind, or the other kind when FLIP is
-non-nil."
+non-nil, and the remote that names the repository as :remote (see
+`pr-review-host-review-remote'); the review fetches from it."
   (pr-review-git-check-version)
   (pr-review-magit-check-internals)
   (let* ((clone (pr-review-find-clone workspace repo host))
@@ -296,6 +297,8 @@ non-nil."
            (state (list :link (pr-review-host-link host workspace repo id)
                         :host host :kind kind
                         :workspace workspace :repo repo :id id :clone clone
+                        :remote (pr-review-host-review-remote
+                                 host (pr-review-git-remotes clone) workspace repo)
                         :source (plist-get facts :source)
                         :destination (plist-get facts :destination)
                         :title (plist-get facts :title)

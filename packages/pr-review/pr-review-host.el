@@ -61,9 +61,10 @@ Return (:workspace WS :repo REPO :id ID), with ID a number, or nil.")
 (cl-defgeneric pr-review-host-link (host workspace repo id)
   "Return the canonical link of pull request ID of WORKSPACE/REPO on HOST.")
 
-(cl-defgeneric pr-review-host-origin-names-p (host url workspace repo)
+(cl-defgeneric pr-review-host-remote-names-p (host url workspace repo)
   "Return non-nil when the remote URL names WORKSPACE/REPO of HOST.
-It chooses the local clone of a pull request.")
+It chooses the local clone of a pull request, and the remote of a
+review that it fetches from.")
 
 (cl-defgeneric pr-review-host-pull-request (host workspace repo id &optional callback)
   "Read pull request ID of WORKSPACE/REPO from HOST and return its facts.
@@ -87,7 +88,9 @@ request from a fork, or in a state pr-review does not know, is refused.")
   "Return what to fetch for pull request ID of WORKSPACE/REPO on HOST.
 FACTS are its facts.  Return nil to fetch the branches :source and
 :destination of FACTS, else (:fetch-source S :fetch-destination D), what
-to fetch in their place, such as full SHAs.  A failure is a `user-error'.")
+to fetch in their place.  Each of S and D is a branch name, a full ref
+such as `refs/pull/7/head', or a full commit SHA.  A failure is a
+`user-error'.")
 
 (cl-defgeneric pr-review-host-post-comment (host workspace repo id place body drafts)
   "Post one comment with BODY on pull request ID of WORKSPACE/REPO on HOST.
@@ -128,21 +131,42 @@ Try each host in order; the first that parses TEXT owns it.  Return
                 (cons :host (cons host parsed))))
             pr-review-hosts))
 
+(defun pr-review-host--naming-remotes (host remotes workspace repo)
+  "Return the entries of REMOTES whose URL names WORKSPACE/REPO of HOST.
+REMOTES is an alist from a remote name to its URL.  See
+`pr-review-host-remote-names-p'."
+  (seq-filter (lambda (remote)
+                (pr-review-host-remote-names-p host (cdr remote) workspace repo))
+              remotes))
+
 (defun pr-review-host-choose-clones (host candidates workspace repo &optional overrides)
   "Return the clones among CANDIDATES that belong to WORKSPACE/REPO of HOST.
-CANDIDATES is a list of (DIRECTORY . ORIGIN-URL); ORIGIN-URL may be nil.
+CANDIDATES is a list of (DIRECTORY . REMOTES), where REMOTES is an alist
+from a remote name to its URL, as `pr-review-git-remotes' returns.
 OVERRIDES is an alist from \"<ws>/<repo>\" to a clone directory, as
 `pr-review-clone-directories'.  When it names WORKSPACE/REPO, return a
-list of that one directory.  Otherwise return the directories whose
-ORIGIN-URL names WORKSPACE/REPO (see `pr-review-host-origin-names-p'),
-in the order of CANDIDATES."
+list of that one directory.  Otherwise return the directories with a
+remote, any remote, whose URL names WORKSPACE/REPO (see
+`pr-review-host-remote-names-p'), in the order of CANDIDATES."
   (if-let* ((override (assoc (concat workspace "/" repo) overrides)))
       (list (cdr override))
     (mapcar #'car
             (seq-filter (lambda (candidate)
-                          (pr-review-host-origin-names-p
+                          (pr-review-host--naming-remotes
                            host (cdr candidate) workspace repo))
                         candidates))))
+
+(defun pr-review-host-review-remote (host remotes workspace repo)
+  "Return the name of the remote that a review of WORKSPACE/REPO fetches from.
+REMOTES is an alist from a remote name to its URL, in `git remote'
+order.  The remote is the one whose URL names WORKSPACE/REPO of HOST
+\(see `pr-review-host-remote-names-p'); `origin' when several do, else
+the first of them.  When none does, as for a clone of
+`pr-review-clone-directories', it is `origin', else the first remote,
+else nil."
+  (let ((names (mapcar #'car (or (pr-review-host--naming-remotes host remotes workspace repo)
+                                 remotes))))
+    (if (member "origin" names) "origin" (car names))))
 
 (defconst pr-review-host--word-separators "[][[:space:]\"'<>(){}`]+"
   "Regexp of the characters around a link inside a text.")

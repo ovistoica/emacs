@@ -47,37 +47,92 @@
   (it "matches an SSH origin"
     (expect (pr-review-host-choose-clones
              'bitbucket
-             '(("~/workspace/kapital/" . "git@ssh.bitbucket.org:ohanainc/kapital.git")
-               ("~/workspace/other/" . "git@bitbucket.org:ohanainc/other.git"))
+             '(("~/workspace/kapital/"
+                ("origin" . "git@ssh.bitbucket.org:ohanainc/kapital.git"))
+               ("~/workspace/other/" ("origin" . "git@bitbucket.org:ohanainc/other.git")))
              "ohanainc" "kapital")
             :to-equal '("~/workspace/kapital/")))
 
   (it "matches an HTTPS origin, with or without user and .git"
     (expect (pr-review-host-choose-clones
              'bitbucket
-             '(("/a/" . "https://ovi@bitbucket.org/ohanainc/kapital.git")
-               ("/b/" . "https://bitbucket.org/ohanainc/kapital")
-               ("/c/" . "ssh://git@bitbucket.org/ohanainc/kapital.git/"))
+             '(("/a/" ("origin" . "https://ovi@bitbucket.org/ohanainc/kapital.git"))
+               ("/b/" ("origin" . "https://bitbucket.org/ohanainc/kapital"))
+               ("/c/" ("origin" . "ssh://git@bitbucket.org/ohanainc/kapital.git/")))
              "ohanainc" "kapital")
             :to-equal '("/a/" "/b/" "/c/")))
 
-  (it "returns nil when no origin names the repository"
+  (it "matches a clone by any of its remotes, not only origin"
     (expect (pr-review-host-choose-clones
              'bitbucket
-             '(("/a/" . "git@bitbucket.org:ohanainc/kapital-old.git")
-               ("/b/" . "git@bitbucket.org:other/kapital.git")
-               ("/c/" . "git@bitbucket.org:xohanainc/kapital.git")
-               ("/d/" . nil))
+             '(("/fork/" ("origin" . "git@bitbucket.org:ovi/kapital.git")
+                ("upstream" . "git@bitbucket.org:ohanainc/kapital.git"))
+               ("/other/" ("origin" . "git@bitbucket.org:ovi/kapital.git")))
+             "ohanainc" "kapital")
+            :to-equal '("/fork/")))
+
+  (it "returns nil when no remote names the repository"
+    (expect (pr-review-host-choose-clones
+             'bitbucket
+             '(("/a/" ("origin" . "git@bitbucket.org:ohanainc/kapital-old.git"))
+               ("/b/" ("origin" . "git@bitbucket.org:other/kapital.git")
+                ("upstream" . "git@bitbucket.org:xohanainc/kapital.git"))
+               ("/d/"))
              "ohanainc" "kapital")
             :to-be nil))
 
   (it "lets the override alist win over the match"
     (expect (pr-review-host-choose-clones
              'bitbucket
-             '(("/a/" . "git@bitbucket.org:ohanainc/kapital.git"))
+             '(("/a/" ("origin" . "git@bitbucket.org:ohanainc/kapital.git")))
              "ohanainc" "kapital"
              '(("ohanainc/other" . "/x/") ("ohanainc/kapital" . "/y/")))
             :to-equal '("/y/"))))
+
+(describe "pr-review-host-remote-names-p on Bitbucket"
+  (it "is non-nil for a remote URL that names the repository"
+    (expect (pr-review-host-remote-names-p
+             'bitbucket "git@bitbucket.org:ohanainc/kapital.git" "ohanainc" "kapital")
+            :to-be-truthy)
+    (expect (pr-review-host-remote-names-p
+             'bitbucket "git@bitbucket.org:ovi/kapital.git" "ohanainc" "kapital")
+            :not :to-be-truthy)))
+
+(describe "pr-review-host-review-remote on Bitbucket"
+  (it "is the one remote that names the repository"
+    (expect (pr-review-host-review-remote
+             'bitbucket
+             '(("origin" . "git@bitbucket.org:ovi/kapital.git")
+               ("upstream" . "git@bitbucket.org:ohanainc/kapital.git"))
+             "ohanainc" "kapital")
+            :to-equal "upstream"))
+
+  (it "is origin when several remotes name the repository"
+    (expect (pr-review-host-review-remote
+             'bitbucket
+             '(("mirror" . "git@bitbucket.org:ohanainc/kapital.git")
+               ("origin" . "https://bitbucket.org/ohanainc/kapital"))
+             "ohanainc" "kapital")
+            :to-equal "origin"))
+
+  (it "is else the first remote that names it, in the order given"
+    (expect (pr-review-host-review-remote
+             'bitbucket
+             '(("a" . "git@bitbucket.org:ohanainc/kapital.git")
+               ("b" . "https://bitbucket.org/ohanainc/kapital")
+               ("origin" . "git@bitbucket.org:ovi/kapital.git"))
+             "ohanainc" "kapital")
+            :to-equal "a"))
+
+  (it "is origin, else the first remote, when no remote names the repository"
+    (expect (pr-review-host-review-remote
+             'bitbucket
+             '(("a" . "/a") ("origin" . "/o"))
+             "ohanainc" "kapital")
+            :to-equal "origin")
+    (expect (pr-review-host-review-remote 'bitbucket '(("a" . "/a") ("b" . "/b"))
+                                          "ohanainc" "kapital")
+            :to-equal "a")))
 
 (defconst pr-review-bitbucket-test--ssh-stderr
   (concat "ssh: Could not resolve hostname bitbucket.org: Name or service not known\n"

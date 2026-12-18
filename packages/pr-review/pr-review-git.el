@@ -233,9 +233,24 @@ Remote directories give nil."
   "Return non-nil when DIRECTORY is a main clone: its `.git' is a directory."
   (file-directory-p (expand-file-name ".git" directory)))
 
-(defun pr-review-git-origin-url (clone)
-  "Return `remote.origin.url' of CLONE, or nil."
-  (pr-review-git-string-or-nil clone "config" "--get" "remote.origin.url"))
+(defun pr-review-git-remotes (clone)
+  "Return the remotes of CLONE, an alist from a remote name to its URL.
+The order is that of `git remote', sorted by name.  A clone without
+remotes gives nil."
+  (let ((remotes nil))
+    (dolist (line (split-string (or (pr-review-git-string-or-nil
+                                     clone "config" "--get-regexp" "^remote\\..*\\.url$")
+                                    "")
+                                "\n" t))
+      (when (string-match "\\`remote\\.\\(.+\\)\\.url \\(.*\\)\\'" line)
+        (push (cons (match-string 1 line) (match-string 2 line)) remotes)))
+    (sort (nreverse remotes) (lambda (a b) (string< (car a) (car b))))))
+
+(defun pr-review-git-remote-of (state)
+  "Return the remote that the review whose `pr-review.eld' is STATE fetches from.
+It is its :remote; a review without it, written before it was stored,
+fetches from `origin'."
+  (or (plist-get state :remote) "origin"))
 
 (defun pr-review-git-fetch-time (clone)
   "Return the time CLONE last fetched (its `FETCH_HEAD'), or nil."
@@ -306,20 +321,24 @@ It is `<parent of CLONE>/<CLONE name>-worktrees/review-<ID>'."
 ;;;; Fetch
 
 (defun pr-review-git--remote-ref (name)
-  "Return what to fetch for NAME: a full commit SHA as it is, else its branch."
-  (if (string-match-p "\\`[0-9a-f]\\{40\\}\\'" name)
+  "Return what to fetch for NAME.
+A full commit SHA and a full ref (one that starts with `refs/') are
+fetched as they are; any other NAME is a branch, `refs/heads/NAME'."
+  (if (or (string-match-p "\\`[0-9a-f]\\{40\\}\\'" name)
+          (string-prefix-p "refs/" name))
       name
     (concat "refs/heads/" name)))
 
-(defun pr-review-git-fetch (clone id source destination)
+(defun pr-review-git-fetch (clone id source destination &optional remote)
   "Fetch SOURCE and DESTINATION of pull request ID into private refs of CLONE.
-They land in `refs/pr-review/ID/new-tip' and `new-dest'.  Each of SOURCE
-and DESTINATION is a branch name on `origin', or a full commit SHA (for
-a merged or closed pull request, whose branch may be gone).  No branch
-and no remote-tracking ref moves.  A failure signals
-`pr-review-git-error' and, as git does, updates neither ref."
+They land in `refs/pr-review/ID/new-tip' and `new-dest'.  They are
+fetched from REMOTE, `origin' when nil.  Each of SOURCE and DESTINATION
+is a branch name on REMOTE, a full ref such as `refs/pull/7/head', or a
+full commit SHA (for a merged or closed pull request, whose branch may
+be gone).  No branch and no remote-tracking ref moves.  A failure
+signals `pr-review-git-error' and, as git does, updates neither ref."
   (pr-review-git-string
-   clone "fetch" "--quiet" "--no-tags" "--refmap=" "origin"
+   clone "fetch" "--quiet" "--no-tags" "--refmap=" (or remote "origin")
    (format "+%s:%s" (pr-review-git--remote-ref source) (pr-review-git-ref id "new-tip"))
    (format "+%s:%s" (pr-review-git--remote-ref destination)
            (pr-review-git-ref id "new-dest"))))
@@ -344,15 +363,15 @@ and no remote-tracking ref moves.  A failure signals
 (defun pr-review-git-open (state &optional fetch-source fetch-destination)
   "Open the review worktree of the pull request that STATE describes.
 STATE is the plist written to `pr-review.eld'.  The step reads its :clone,
-:id, :source and :destination (branch names on `origin').  It fetches the
-two branches into private refs, without moving a branch or a remote-tracking
-ref, adds a locked worktree detached at the merge-base, with the files of
-the tip and every change unstaged, and writes STATE.  Return the worktree
-directory.
+:id, :remote (see `pr-review-git-remote-of'), :source and :destination
+\(branch names on that remote).  It fetches the two branches into private
+refs, without moving a branch or a remote-tracking ref, adds a locked
+worktree detached at the merge-base, with the files of the tip and every
+change unstaged, and writes STATE.  Return the worktree directory.
 
-FETCH-SOURCE and FETCH-DESTINATION, full SHAs, replace the branches in
-the fetch when given: a merged or closed pull request is fetched by
-SHA, since its source branch may be gone or may have moved on.
+FETCH-SOURCE and FETCH-DESTINATION, full SHAs or full refs, replace the
+branches in the fetch when given: a merged or closed pull request is
+fetched by SHA, since its source branch may be gone or may have moved on.
 
 A failing git call signals `pr-review-git-error'.  Before `worktree add' no
 ref of the review moved; after it, the worktree and its refs are removed."
@@ -368,7 +387,8 @@ ref of the review moved; after it, the worktree and its refs are removed."
     (unwind-protect
         (progn
           (pr-review-git-fetch clone id (or fetch-source (plist-get state :source))
-                               (or fetch-destination destination))
+                               (or fetch-destination destination)
+                               (pr-review-git-remote-of state))
           (setq tip (pr-review-git-string clone "rev-parse" "--verify"
                                           (concat new-tip "^{commit}")))
           (setq base (or (pr-review-git-string-or-nil clone "merge-base" new-dest tip)
@@ -669,9 +689,10 @@ to say are left out."
   "Refresh the review worktree WORKTREE to the newest version of its pull request.
 FACTS is the facts plist of the pull request read again from its code
 host (see `pr-review-host-pull-request').  Its :source and :destination
-are fetched; :fetch-source and :fetch-destination, full SHAs, replace
-them in the fetch when present.  The keys of `pr-review-git-fact-keys'
-are stored in `pr-review.eld'.
+are fetched from the :remote of the review (see
+`pr-review-git-remote-of'); :fetch-source and :fetch-destination, full
+SHAs or full refs, replace them in the fetch when present.  The keys
+of `pr-review-git-fact-keys' are stored in `pr-review.eld'.
 
 Reviewed hunks stay staged, only new changes are unstaged, and changes
 of the destination branch after a rebase appear in neither list.  Return
@@ -704,7 +725,8 @@ them changes a file, an index entry or a ref of the review."
           ;; Step 1: fetch.
           (pr-review-git-fetch clone id
                                (or (plist-get facts :fetch-source) source)
-                               (or (plist-get facts :fetch-destination) destination2))
+                               (or (plist-get facts :fetch-destination) destination2)
+                               (pr-review-git-remote-of state))
           (let* ((t2 (pr-review-git--commit clone id "new-tip"))
                  (dest2 (pr-review-git--commit clone id "new-dest"))
                  (b2 (or (pr-review-git-string-or-nil clone "merge-base" dest2 t2)
@@ -955,7 +977,8 @@ no history with the pull request, a `user-error'.  Return (:report TEXT
         (progn
           (pr-review-git-fetch clone id
                                (or (plist-get facts :fetch-source) source)
-                               (or (plist-get facts :fetch-destination) destination))
+                               (or (plist-get facts :fetch-destination) destination)
+                               (pr-review-git-remote-of state))
           (let* ((t2 (pr-review-git--commit clone id "new-tip"))
                  (dest2 (pr-review-git--commit clone id "new-dest"))
                  (b2 (or (pr-review-git-string-or-nil clone "merge-base" dest2 t2)
