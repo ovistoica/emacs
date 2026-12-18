@@ -91,7 +91,7 @@ opened by the user `{agent}'; the current user is `{agent}' too."
   "Return the fake link of pull request ID of WORKSPACE/REPO."
   (format "fake:%s/%s/%s" workspace repo id))
 
-(cl-defmethod pr-review-host-origin-names-p ((_host (eql fake)) url _workspace _repo)
+(cl-defmethod pr-review-host-remote-names-p ((_host (eql fake)) url _workspace _repo)
   "Return non-nil when URL is the :origin of `pr-review-fake-host'."
   (and (stringp url)
        (equal (directory-file-name (expand-file-name url))

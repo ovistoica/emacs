@@ -57,7 +57,7 @@
                 :to-equal
                 `(:link "https://bitbucket.org/fixture/repo/pull-requests/1"
                   :host bitbucket :kind agent
-                  :workspace "fixture" :repo "repo" :id 1 :clone ,clone
+                  :workspace "fixture" :repo "repo" :id 1 :clone ,clone :remote "origin"
                   :source "feature/the-pr" :destination "main"
                   :title "The fixture pull request" :author "Agent"
                   :description "Changes for the fixture.\n\nSecond paragraph."

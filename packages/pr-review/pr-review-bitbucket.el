@@ -38,7 +38,7 @@ It is `https://bitbucket.org/<ws>/<repo>/pull-requests/<id>', with no
 path, query or fragment after the id."
   (format "https://bitbucket.org/%s/%s/pull-requests/%s" workspace repo id))
 
-(cl-defmethod pr-review-host-origin-names-p ((_host (eql bitbucket)) url workspace repo)
+(cl-defmethod pr-review-host-remote-names-p ((_host (eql bitbucket)) url workspace repo)
   "Return non-nil when the remote URL names WORKSPACE/REPO.
 URL may be in SSH form (`git@host:ws/repo.git', `ssh://git@host/ws/repo')
 or in HTTPS form (`https://user@host/ws/repo.git').  The host is not
