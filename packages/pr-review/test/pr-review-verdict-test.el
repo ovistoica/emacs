@@ -397,9 +397,9 @@ FIELDS go to `pr-review-fake-host-setup'."
 (describe "The Bitbucket verdict"
   (it "posts to approve, request-changes or decline of the pull request, decline for close"
     (spy-on 'pr-review-bitbucket--api :and-return-value '((state . "OPEN")))
-    (pr-review-host-verdict 'bitbucket "ws" "repo" 7 'approve)
-    (pr-review-host-verdict 'bitbucket "ws" "repo" 7 'request-changes)
-    (pr-review-host-verdict 'bitbucket "ws" "repo" 7 'close)
+    (pr-review-host-verdict 'bitbucket "ws" "repo" 7 "f985999" 'approve)
+    (pr-review-host-verdict 'bitbucket "ws" "repo" 7 "f985999" 'request-changes)
+    (pr-review-host-verdict 'bitbucket "ws" "repo" 7 "f985999" 'close)
     (expect (spy-calls-all-args 'pr-review-bitbucket--api)
             :to-equal '(("/repositories/ws/repo/pullrequests/7/approve" nil "POST")
                         ("/repositories/ws/repo/pullrequests/7/request-changes" nil "POST")
@@ -407,7 +407,7 @@ FIELDS go to `pr-review-fake-host-setup'."
 
   (it "refuses the verdict comment, and calls nothing"
     (spy-on 'pr-review-bitbucket--api)
-    (expect (pr-review-host-verdict 'bitbucket "ws" "repo" 7 'comment)
+    (expect (pr-review-host-verdict 'bitbucket "ws" "repo" 7 "f985999" 'comment)
             :to-throw 'error '("Bitbucket has no verdict comment"))
     (expect 'pr-review-bitbucket--api :not :to-have-been-called))
 
