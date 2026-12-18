@@ -394,13 +394,287 @@ the answer through it."
                     (pr-review-host-verdicts 'github))
             :to-equal '("Approve" "Request changes" "Comment" "Close")))
 
-  (it "does not post, give a verdict or count drafts yet"
+  (it "does not give a verdict yet"
     (spy-on 'pr-review-github--api)
-    (expect (pr-review-host-post-comment 'github "owner" "repo" 7 "abc" nil "Hi." t)
-            :to-throw 'user-error)
     (expect (pr-review-host-verdict 'github "owner" "repo" 7 'approve) :to-throw 'user-error)
-    (expect (pr-review-host-waiting-drafts 'github "owner" "repo" 7) :to-throw 'user-error)
     (expect 'pr-review-github--api :not :to-have-been-called)))
+
+;;;; Posting
+
+(defconst pr-review-github-test--commit "f98599902f02d596e4df25a4ff03fb261ea124c0"
+  "The reviewed commit of the posting tests.")
+
+(describe "pr-review-github-comment-request"
+  (it "places a published comment on one new line"
+    (expect (pr-review-github-comment-request
+             pr-review-github-test--commit '(:file "README.md" :side new :first 20 :last 20)
+             "Hi.")
+            :to-equal `((body . "Hi.") (commit_id . ,pr-review-github-test--commit)
+                        (path . "README.md") (line . 20) (side . "RIGHT"))))
+
+  (it "places a published comment on a range of new lines"
+    (expect (pr-review-github-comment-request
+             pr-review-github-test--commit '(:file "README.md" :side new :first 21 :last 23)
+             "Hi.")
+            :to-equal `((body . "Hi.") (commit_id . ,pr-review-github-test--commit)
+                        (path . "README.md") (line . 23) (side . "RIGHT")
+                        (start_line . 21) (start_side . "RIGHT"))))
+
+  (it "places a published comment on old lines on the left side"
+    (expect (pr-review-github-comment-request
+             pr-review-github-test--commit '(:file "README.md" :side old :first 20 :last 20)
+             "Hi.")
+            :to-equal `((body . "Hi.") (commit_id . ,pr-review-github-test--commit)
+                        (path . "README.md") (line . 20) (side . "LEFT")))
+    (expect (pr-review-github-comment-request
+             pr-review-github-test--commit '(:file "README.md" :side old :first 18 :last 20)
+             "Hi.")
+            :to-equal `((body . "Hi.") (commit_id . ,pr-review-github-test--commit)
+                        (path . "README.md") (line . 20) (side . "LEFT")
+                        (start_line . 18) (start_side . "LEFT"))))
+
+  (it "places a published comment on a whole file"
+    (expect (pr-review-github-comment-request
+             pr-review-github-test--commit '(:file "README.md") "Hi.")
+            :to-equal `((body . "Hi.") (commit_id . ,pr-review-github-test--commit)
+                        (path . "README.md") (subject_type . "file")))))
+
+(describe "pr-review-github-thread-input"
+  (it "places a draft thread on one new line"
+    (expect (pr-review-github-thread-input
+             "PRR_1" '(:file "README.md" :side new :first 20 :last 20) "Hi.")
+            :to-equal '((pullRequestReviewId . "PRR_1") (body . "Hi.") (path . "README.md")
+                        (line . 20) (side . "RIGHT"))))
+
+  (it "places a draft thread on a range of new lines"
+    (expect (pr-review-github-thread-input
+             "PRR_1" '(:file "README.md" :side new :first 21 :last 23) "Hi.")
+            :to-equal '((pullRequestReviewId . "PRR_1") (body . "Hi.") (path . "README.md")
+                        (line . 23) (side . "RIGHT") (startLine . 21) (startSide . "RIGHT"))))
+
+  (it "places a draft thread on old lines on the left side"
+    (expect (pr-review-github-thread-input
+             "PRR_1" '(:file "README.md" :side old :first 20 :last 20) "Hi.")
+            :to-equal '((pullRequestReviewId . "PRR_1") (body . "Hi.") (path . "README.md")
+                        (line . 20) (side . "LEFT")))
+    (expect (pr-review-github-thread-input
+             "PRR_1" '(:file "README.md" :side old :first 18 :last 20) "Hi.")
+            :to-equal '((pullRequestReviewId . "PRR_1") (body . "Hi.") (path . "README.md")
+                        (line . 20) (side . "LEFT") (startLine . 18) (startSide . "LEFT"))))
+
+  (it "places a draft thread on a whole file"
+    (expect (pr-review-github-thread-input "PRR_1" '(:file "README.md") "Hi.")
+            :to-equal '((pullRequestReviewId . "PRR_1") (body . "Hi.") (path . "README.md")
+                        (subjectType . "FILE")))))
+
+(describe "pr-review-github-review-body"
+  (it "is the note's body when the old body is blank"
+    (expect (pr-review-github-review-body nil "General.") :to-equal "General.")
+    (expect (pr-review-github-review-body " \n" "General.") :to-equal "General."))
+
+  (it "adds the note's body after a rule"
+    (expect (pr-review-github-review-body "First." "Second.")
+            :to-equal "First.\n\n---\n\nSecond.")))
+
+(defun pr-review-github-test--pending (&optional body count)
+  "Return GitHub's answer to the pending review query.
+With COUNT, the reviewer has a pending review with BODY and COUNT
+comments; without, none (facts.md, live check 2)."
+  `((data (repository
+           (pullRequest
+            (id . "PR_kwDOQ1")
+            (reviews (nodes ,@(when count
+                                `(((id . "PRR_kwDOQ2") (fullDatabaseId . "3591234567")
+                                   (body . ,(or body ""))
+                                   (comments (totalCount . ,count))))))))))))
+
+(defconst pr-review-github-test--created
+  '((data (addPullRequestReview
+           (pullRequestReview (id . "PRR_kwDOnew") (fullDatabaseId . "3591230000")
+                              (body . "")))))
+  "GitHub's answer to `addPullRequestReview'.")
+
+(defconst pr-review-github-test--thread
+  `((data (addPullRequestReviewThread
+           (thread (comments (nodes ((fullDatabaseId . "4974647936")
+                                     (url . ,(concat "https://github.com/owner/repo/pull/7"
+                                                     "#discussion_r4974647936")))))))))
+  "GitHub's answer to `addPullRequestReviewThread' (facts.md, live check 2).")
+
+(defconst pr-review-github-test--null-thread
+  '((data (addPullRequestReviewThread (thread))))
+  "GitHub's answer to a thread outside the diff (facts.md, live check 2).")
+
+(defconst pr-review-github-test--updated
+  '((data (updatePullRequestReview (pullRequestReview (id . "PRR_kwDOQ2")))))
+  "GitHub's answer to `updatePullRequestReview'.")
+
+(defun pr-review-github-test--key (path body)
+  "Return the key of a call to PATH with BODY in the answers of the fake.
+A GraphQL call's key is the first of `addPullRequestReviewThread',
+`addPullRequestReview', `updatePullRequestReview' and `reviews' in its
+query; a REST call's key is its path."
+  (if (equal path "graphql")
+      (let ((query (alist-get 'query (json-parse-string body :object-type 'alist)))
+            (case-fold-search nil))
+        (and (string-match (rx (or "addPullRequestReviewThread" "addPullRequestReview"
+                                   "updatePullRequestReview" "reviews"))
+                           query)
+             (match-string 0 query)))
+    path))
+
+(defun pr-review-github-test--answer (&rest answers)
+  "Make `pr-review-github--api' answer each call with its JSON in ANSWERS.
+ANSWERS is a plist from a key (see `pr-review-github-test--key') to
+the JSON."
+  (spy-on 'pr-review-github--api
+          :and-call-fake
+          (lambda (path &optional _callback _method body)
+            (let ((key (pr-review-github-test--key path body)))
+              (or (plist-get answers key #'equal)
+                  (error "Unexpected call %s" key))))))
+
+(defun pr-review-github-test--calls ()
+  "Return the calls to `pr-review-github--api' as (KEY METHOD BODY).
+BODY is parsed; for a GraphQL call it is its variables."
+  (mapcar (lambda (args)
+            (pcase-let ((`(,path ,_callback ,method ,body) args))
+              (let ((json (and body (json-parse-string body :object-type 'alist))))
+                (list (pr-review-github-test--key path body) method
+                      (if (equal path "graphql") (alist-get 'variables json) json)))))
+          (spy-calls-all-args 'pr-review-github--api)))
+
+(describe "Posting a draft on GitHub"
+  (it "adds a thread to the pending review that exists"
+    (pr-review-github-test--answer "reviews" (pr-review-github-test--pending "" 2)
+                                   "addPullRequestReviewThread" pr-review-github-test--thread)
+    (expect (pr-review-host-post-comment
+             'github "owner" "repo" 7 pr-review-github-test--commit
+             '(:file "README.md" :side new :first 21 :last 23) "Hi." t)
+            :to-equal '(:id "4974647936"
+                            :link "https://github.com/owner/repo/pull/7#discussion_r4974647936"
+                            :pending t))
+    (expect (pr-review-github-test--calls)
+            :to-equal '(("reviews" "POST" ((owner . "owner") (repo . "repo") (number . 7)))
+                        ("addPullRequestReviewThread" "POST"
+                         ((input (pullRequestReviewId . "PRR_kwDOQ2") (body . "Hi.")
+                                 (path . "README.md") (line . 23) (side . "RIGHT")
+                                 (startLine . 21) (startSide . "RIGHT")))))))
+
+  (it "starts a pending review at the reviewed commit when there is none"
+    (pr-review-github-test--answer "reviews" (pr-review-github-test--pending)
+                                   "addPullRequestReview" pr-review-github-test--created
+                                   "addPullRequestReviewThread" pr-review-github-test--thread)
+    (expect (plist-get (pr-review-host-post-comment
+                        'github "owner" "repo" 7 pr-review-github-test--commit
+                        '(:file "README.md") "Hi." t)
+                       :id)
+            :to-equal "4974647936")
+    (expect (pr-review-github-test--calls)
+            :to-equal `(("reviews" "POST" ((owner . "owner") (repo . "repo") (number . 7)))
+                        ("addPullRequestReview" "POST"
+                         ((pullRequestId . "PR_kwDOQ1")
+                          (commitOID . ,pr-review-github-test--commit)))
+                        ("addPullRequestReviewThread" "POST"
+                         ((input (pullRequestReviewId . "PRR_kwDOnew") (body . "Hi.")
+                                 (path . "README.md") (subjectType . "FILE")))))))
+
+  (it "signals an error when GitHub adds no thread, for lines outside the diff"
+    (pr-review-github-test--answer "reviews" (pr-review-github-test--pending "" 0)
+                                   "addPullRequestReviewThread"
+                                   pr-review-github-test--null-thread)
+    (expect (pr-review-host-post-comment
+             'github "owner" "repo" 7 pr-review-github-test--commit
+             '(:file "README.md" :side new :first 5 :last 5) "Hi." t)
+            :to-throw 'pr-review-github-error
+            `(:kind other
+                    :err ,(concat "GitHub did not add the comment on README.md:"
+                                  " the lines are not part of the diff")
+                    :path "graphql")))
+
+  (it "puts a note with no place into the blank body of the pending review"
+    (pr-review-github-test--answer "reviews" (pr-review-github-test--pending "" 2)
+                                   "updatePullRequestReview" pr-review-github-test--updated)
+    (expect (pr-review-host-post-comment
+             'github "owner" "repo" 7 pr-review-github-test--commit nil "General." t)
+            :to-equal '(:id "3591234567" :link "https://github.com/owner/repo/pull/7"
+                            :pending t))
+    (expect (cadr (pr-review-github-test--calls))
+            :to-equal '("updatePullRequestReview" "POST"
+                        ((id . "PRR_kwDOQ2") (body . "General.")))))
+
+  (it "adds a note with no place after the body the pending review has"
+    (pr-review-github-test--answer "reviews" (pr-review-github-test--pending "First." 0)
+                                   "updatePullRequestReview" pr-review-github-test--updated)
+    (pr-review-host-post-comment
+     'github "owner" "repo" 7 pr-review-github-test--commit nil "General." t)
+    (expect (cadr (pr-review-github-test--calls))
+            :to-equal '("updatePullRequestReview" "POST"
+                        ((id . "PRR_kwDOQ2") (body . "First.\n\n---\n\nGeneral."))))))
+
+(describe "Posting a published comment on GitHub"
+  (it "posts a note on a file as a pull request comment at the reviewed commit"
+    (pr-review-github-test--answer
+     "/repos/owner/repo/pulls/7/comments"
+     '((id . 2591234567)
+       (html_url . "https://github.com/owner/repo/pull/7#discussion_r2591234567")))
+    (expect (pr-review-host-post-comment
+             'github "owner" "repo" 7 pr-review-github-test--commit
+             '(:file "README.md" :side old :first 20 :last 20) "Hi." nil)
+            :to-equal '(:id 2591234567
+                            :link "https://github.com/owner/repo/pull/7#discussion_r2591234567"
+                            :pending nil))
+    (expect (pr-review-github-test--calls)
+            :to-equal `(("/repos/owner/repo/pulls/7/comments" "POST"
+                         ((body . "Hi.") (commit_id . ,pr-review-github-test--commit)
+                          (path . "README.md") (line . 20) (side . "LEFT"))))))
+
+  (it "posts a note with no place as a comment on the conversation"
+    (pr-review-github-test--answer
+     "/repos/owner/repo/issues/7/comments"
+     '((id . 3712345678)
+       (html_url . "https://github.com/owner/repo/pull/7#issuecomment-3712345678")))
+    (expect (pr-review-host-post-comment
+             'github "owner" "repo" 7 pr-review-github-test--commit nil "General." nil)
+            :to-equal '(:id 3712345678
+                            :link "https://github.com/owner/repo/pull/7#issuecomment-3712345678"
+                            :pending nil))
+    (expect (pr-review-github-test--calls)
+            :to-equal '(("/repos/owner/repo/issues/7/comments" "POST"
+                         ((body . "General."))))))
+
+  (it "lets GitHub's refusal of a line reach the user"
+    (spy-on 'pr-review-github--api
+            :and-call-fake
+            (lambda (path &rest _)
+              (signal 'pr-review-github-error
+                      (list :kind 'other :err (pr-review-github-test--failure 'line-422)
+                            :path path))))
+    (expect (pr-review-host-post-comment
+             'github "owner" "repo" 7 pr-review-github-test--commit
+             '(:file "README.md" :side new :first 5 :last 5) "Hi." nil)
+            :to-throw 'pr-review-github-error
+            `(:kind other
+                    :err ,(concat "gh: Validation Failed (HTTP 422): "
+                                  "pull_request_review_thread.line: could not be resolved")
+                    :path "/repos/owner/repo/pulls/7/comments"))))
+
+(describe "The waiting drafts on GitHub"
+  (it "are none when the reviewer has no pending review"
+    (pr-review-github-test--answer "reviews" (pr-review-github-test--pending))
+    (expect (pr-review-host-waiting-drafts 'github "owner" "repo" 7) :to-equal 0))
+
+  (it "are the comments of the pending review"
+    (pr-review-github-test--answer "reviews" (pr-review-github-test--pending " \n" 3))
+    (expect (pr-review-host-waiting-drafts 'github "owner" "repo" 7) :to-equal 3))
+
+  (it "count a body that is not blank as one more"
+    (pr-review-github-test--answer "reviews" (pr-review-github-test--pending "General." 3))
+    (expect (pr-review-host-waiting-drafts 'github "owner" "repo" 7) :to-equal 4))
+
+  (it "count a body alone as one"
+    (pr-review-github-test--answer "reviews" (pr-review-github-test--pending "General." 0))
+    (expect (pr-review-host-waiting-drafts 'github "owner" "repo" 7) :to-equal 1)))
 
 (describe "pr-review-github--api"
   :var (dir)

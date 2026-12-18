@@ -5,8 +5,9 @@
 ;; The GitHub adapter: the `(eql github)' methods of the code host seam
 ;; `pr-review-host', for github.com.  Parsing a pull request link,
 ;; choosing the clone, every `gh' call, the facts of a pull request, the
-;; fork and state checks, what to fetch, and the sorting of `gh' and
-;; fetch errors into kinds.  `gh' runs only through
+;; fork and state checks, what to fetch, posting comments (drafts go into
+;; the reviewer's pending review), and the sorting of `gh' and fetch
+;; errors into kinds.  `gh' runs only through
 ;; `pr-review-github--api'.
 
 ;;; Code:
@@ -387,24 +388,219 @@ one."
         :fetch-destination (when (memq (plist-get facts :state) pr-review-host-closed-states)
                              (plist-get facts :destination-hash))))
 
+;;;; The pending review
+
+;; A reviewer has at most one pending review per pull request, and
+;; GitHub lists only the viewer's own (facts.md, live check 2).  Draft
+;; comments are its threads; General and Description notes go into its
+;; body, so they go out with the verdict.
+
+(defconst pr-review-github--pending-review-query
+  "query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      id
+      reviews(states: PENDING, first: 1) {
+        nodes { id fullDatabaseId body comments { totalCount } }
+      }
+    }
+  }
+}"
+  "The GraphQL query of a pull request's node id and the viewer's pending review.")
+
+(defconst pr-review-github--add-review-mutation
+  "mutation($pullRequestId: ID!, $commitOID: GitObjectID) {
+  addPullRequestReview(input: {pullRequestId: $pullRequestId, commitOID: $commitOID}) {
+    pullRequestReview { id fullDatabaseId body comments { totalCount } }
+  }
+}"
+  "The GraphQL mutation that starts a pending review, with no event.")
+
+(defconst pr-review-github--add-thread-mutation
+  "mutation($input: AddPullRequestReviewThreadInput!) {
+  addPullRequestReviewThread(input: $input) {
+    thread { comments(first: 1) { nodes { fullDatabaseId url } } }
+  }
+}"
+  "The GraphQL mutation that adds a draft thread to a pending review.")
+
+(defconst pr-review-github--update-review-mutation
+  "mutation($id: ID!, $body: String!) {
+  updatePullRequestReview(input: {pullRequestReviewId: $id, body: $body}) {
+    pullRequestReview { id }
+  }
+}"
+  "The GraphQL mutation that changes the body of a pending review.")
+
+(defun pr-review-github--pull-request-node (workspace repo id)
+  "Return the pull request ID of WORKSPACE/REPO with its pending review.
+The value is the `pullRequest' object of
+`pr-review-github--pending-review-query': `id' (the node id, the
+`.node_id' of REST) and `reviews.nodes', a list of the viewer's pending
+review or empty."
+  (pr-review-github--get
+   (pr-review-github--graphql pr-review-github--pending-review-query
+                              (list (cons 'owner workspace) (cons 'repo repo)
+                                    (cons 'number id)))
+   'data 'repository 'pullRequest))
+
+(defun pr-review-github-pending-review (workspace repo id)
+  "Return the reviewer's pending review of pull request ID of WORKSPACE/REPO.
+The value is an alist with `id' (the node id), `fullDatabaseId' (a
+string), `body' and `comments.totalCount', or nil when there is none."
+  (car (pr-review-github--get (pr-review-github--pull-request-node workspace repo id)
+                              'reviews 'nodes)))
+
+(defun pr-review-github--ensure-pending-review (workspace repo id commit)
+  "Return the reviewer's pending review of pull request ID of WORKSPACE/REPO.
+Start one at COMMIT, the reviewed commit, when there is none.  The
+value is as `pr-review-github-pending-review' gives it."
+  (let ((node (pr-review-github--pull-request-node workspace repo id)))
+    (or (car (pr-review-github--get node 'reviews 'nodes))
+        (pr-review-github--get
+         (pr-review-github--graphql
+          pr-review-github--add-review-mutation
+          (append (list (cons 'pullRequestId (pr-review-github--get node 'id)))
+                  (when commit (list (cons 'commitOID commit)))))
+         'data 'addPullRequestReview 'pullRequestReview))))
+
+(defun pr-review-github-review-body (old body)
+  "Return the body of a pending review whose body was OLD, with BODY added.
+It is OLD, a blank line, a line `---', a blank line and BODY; only BODY
+when OLD is nil or blank.  This function is pure."
+  (if (or (null old) (string-blank-p old))
+      body
+    (concat old "\n\n---\n\n" body)))
+
+(cl-defmethod pr-review-host-waiting-drafts ((_host (eql github)) workspace repo id)
+  "Return how many draft comments of the reviewer wait on pull request ID.
+ID is of WORKSPACE/REPO.  The count is the comments of the pending
+review, plus one when its body is not blank; 0 when there is none."
+  (if-let* ((review (pr-review-github-pending-review workspace repo id)))
+      (+ (or (pr-review-github--get review 'comments 'totalCount) 0)
+         (if (string-blank-p (or (pr-review-github--get review 'body) "")) 0 1))
+    0))
+
+;;;; Comments
+
+(defun pr-review-github--place-fields (place names)
+  "Return the fields that put a comment at PLACE, an alist.
+PLACE is a neutral place on a file of `pr-review-host-post-comment'.
+NAMES is the list of the field names for the line, the side, the
+first line, the first side and a comment on the whole file, and the
+value of the last.  Lines N to M give the line M on the side `RIGHT'
+\(new) or `LEFT' (old), plus the first line N on the same side when N <
+M; a whole file gives its field alone."
+  (pcase-let* ((`(,line ,side ,start-line ,start-side ,subject ,file-value) names)
+               (first (plist-get place :first))
+               (last (plist-get place :last))
+               (side-value (if (eq (plist-get place :side) 'old) "LEFT" "RIGHT")))
+    (if last
+        (append (list (cons line last) (cons side side-value))
+                (when (and first (< first last))
+                  (list (cons start-line first) (cons start-side side-value))))
+      (list (cons subject file-value)))))
+
+(defun pr-review-github-comment-request (commit place body)
+  "Return the JSON object that publishes a comment with BODY at PLACE.
+PLACE is a neutral place on a file of `pr-review-host-post-comment';
+COMMIT the reviewed commit.  The object, an alist for `json-serialize',
+is the body of `POST /repos/<owner>/<repo>/pulls/<n>/comments':
+`body', `commit_id', `path', and `line', `side', `start_line',
+`start_side', or `subject_type' \"file\".  This function is pure."
+  (append (list (cons 'body body))
+          (when commit (list (cons 'commit_id commit)))
+          (list (cons 'path (plist-get place :file)))
+          (pr-review-github--place-fields
+           place '(line side start_line start_side subject_type "file"))))
+
+(defun pr-review-github-thread-input (review place body)
+  "Return the input of `addPullRequestReviewThread' for BODY at PLACE.
+REVIEW is the node id of the pending review; PLACE a neutral place on a
+file of `pr-review-host-post-comment'.  The input, an alist for
+`json-serialize', has `pullRequestReviewId', `body', `path', and
+`line', `side', `startLine', `startSide', or `subjectType' \"FILE\".
+This function is pure."
+  (append (list (cons 'pullRequestReviewId review) (cons 'body body)
+                (cons 'path (plist-get place :file)))
+          (pr-review-github--place-fields
+           place '(line side startLine startSide subjectType "FILE"))))
+
+(defun pr-review-github--post-draft (workspace repo id commit place body)
+  "Add a draft with BODY at PLACE to the pending review of pull request ID.
+ID is of WORKSPACE/REPO; COMMIT is the reviewed commit, where a new
+pending review starts.  A note on a file is a thread; a note with
+PLACE nil goes into the review's body.  Return the value of
+`pr-review-host-post-comment'."
+  (let ((review (pr-review-github--ensure-pending-review workspace repo id commit)))
+    (if (null place)
+        (progn
+          (pr-review-github--graphql
+           pr-review-github--update-review-mutation
+           (list (cons 'id (pr-review-github--get review 'id))
+                 (cons 'body (pr-review-github-review-body
+                              (pr-review-github--get review 'body) body))))
+          (list :id (pr-review-github--get review 'fullDatabaseId)
+                :link (pr-review-host-link 'github workspace repo id)
+                :pending t))
+      (let* ((answer (pr-review-github--graphql
+                      pr-review-github--add-thread-mutation
+                      (list (cons 'input (pr-review-github-thread-input
+                                          (pr-review-github--get review 'id) place body)))))
+             (thread (pr-review-github--get answer 'data 'addPullRequestReviewThread 'thread))
+             (comment (car (pr-review-github--get thread 'comments 'nodes))))
+        ;; GitHub answers a null thread, with no error, for lines outside
+        ;; the diff (facts.md, live check 2).
+        (unless comment
+          (signal 'pr-review-github-error
+                  (list :kind 'other
+                        :err (format (concat "GitHub did not add the comment on %s:"
+                                             " the lines are not part of the diff")
+                                     (plist-get place :file))
+                        :path "graphql")))
+        (list :id (pr-review-github--get comment 'fullDatabaseId)
+              :link (pr-review-github--get comment 'url)
+              :pending t)))))
+
+(defun pr-review-github--post-published (workspace repo id commit place body)
+  "Publish a comment with BODY at PLACE on pull request ID of WORKSPACE/REPO.
+COMMIT is the reviewed commit.  A note on a file is a pull request
+comment; a note with PLACE nil a comment on the conversation.  Return
+the value of `pr-review-host-post-comment'."
+  (let ((json (if place
+                  (pr-review-github--api
+                   (format "/repos/%s/%s/pulls/%s/comments" workspace repo id) nil "POST"
+                   (json-serialize (pr-review-github-comment-request commit place body)))
+                (pr-review-github--api
+                 (format "/repos/%s/%s/issues/%s/comments" workspace repo id) nil "POST"
+                 (json-serialize (list (cons 'body body)))))))
+    (list :id (pr-review-github--get json 'id)
+          :link (pr-review-github--get json 'html_url)
+          :pending nil)))
+
+(cl-defmethod pr-review-host-post-comment ((_host (eql github)) workspace repo id
+                                           commit place body drafts)
+  "Post a comment with BODY at PLACE on pull request ID of WORKSPACE/REPO.
+See `pr-review-host-post-comment' for COMMIT, PLACE, DRAFTS and the
+value.  A draft joins the reviewer's pending review, which starts at
+COMMIT when there is none: a thread for a note on a file, the review's
+body for a note with PLACE nil.  A published comment is a pull request
+comment at COMMIT, or a comment on the conversation for PLACE nil.
+The calls are synchronous.  A failure, and a thread GitHub did not
+add, signal `pr-review-github-error'."
+  (if drafts
+      (pr-review-github--post-draft workspace repo id commit place body)
+    (pr-review-github--post-published workspace repo id commit place body)))
+
 ;;;; Not yet on GitHub
 
 (defun pr-review-github--not-yet (what)
   "Signal a `user-error' that WHAT is not supported on GitHub yet."
   (user-error "%s is not supported on GitHub yet" what))
 
-(cl-defmethod pr-review-host-post-comment ((_host (eql github)) _workspace _repo _id
-                                           _commit _place _body _drafts)
-  "Refuse to post a comment: posting on GitHub is not supported yet."
-  (pr-review-github--not-yet "Posting comments"))
-
 (cl-defmethod pr-review-host-verdict ((_host (eql github)) _workspace _repo _id _verdict)
   "Refuse to give a verdict: verdicts on GitHub are not supported yet."
   (pr-review-github--not-yet "Giving a verdict"))
-
-(cl-defmethod pr-review-host-waiting-drafts ((_host (eql github)) _workspace _repo _id)
-  "Refuse to count draft comments: drafts on GitHub are not supported yet."
-  (pr-review-github--not-yet "Counting draft comments"))
 
 ;;;; The adapter
 
