@@ -25,6 +25,7 @@
 (require 'pr-review-host)
 ;; The Bitbucket adapter: its methods of the generics of `pr-review-host'.
 (require 'pr-review-bitbucket)
+(require 'pr-review-github)
 (require 'pr-review-notes)
 (require 'pr-review-magit)
 
@@ -267,12 +268,13 @@ It is `peer' when the :author-id of FACTS is not the current user of
 HOST (see `pr-review-host-current-user'), else `agent'.  When the
 current user cannot be read, or it or the author is nil or empty,
 return `unknown': the caller opens an agent review and says how to
-toggle it."
+toggle it.  An id is a string (Bitbucket's uuid) or a number (GitHub's
+user id)."
   (let ((user (condition-case nil
                   (pr-review-host-current-user host)
                 (pr-review-host-error nil)))
         (author (plist-get facts :author-id)))
-    (cond ((or (string-empty-p (or user "")) (string-empty-p (or author ""))) 'unknown)
+    (cond ((or (member user '(nil "")) (member author '(nil ""))) 'unknown)
           ((equal user author) 'agent)
           (t 'peer))))
 

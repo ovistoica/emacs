@@ -83,7 +83,7 @@
     (spy-on 'pr-review-bitbucket--api)
     (expect (pr-review-open "https://bitbucket.org/fixture/repo")
             :to-throw 'user-error
-            '("Not a Bitbucket pull request link: https://bitbucket.org/fixture/repo"))
+            '("Not a Bitbucket or GitHub pull request link: https://bitbucket.org/fixture/repo"))
     (expect 'pr-review-bitbucket--api :not :to-have-been-called))
 
   (it "refuses a pull request from a fork"
