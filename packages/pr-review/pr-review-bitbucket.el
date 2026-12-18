@@ -365,9 +365,10 @@ This function is pure."
             (when drafts (list (cons 'pending t))))))
 
 (cl-defmethod pr-review-host-post-comment ((_host (eql bitbucket)) workspace repo id
-                                           place body drafts)
+                                           _commit place body drafts)
   "Post a comment with BODY at PLACE on pull request ID of WORKSPACE/REPO.
-See `pr-review-host-post-comment' for PLACE, DRAFTS and the value.  The
+See `pr-review-host-post-comment' for PLACE, DRAFTS and the value; the
+reviewed commit is not needed.  The
 call is `POST /repositories/<ws>/<repo>/pullrequests/<id>/comments',
 synchronous.  A failure signals `pr-review-bitbucket-error'."
   (let ((json (pr-review-bitbucket--api
@@ -380,17 +381,32 @@ synchronous.  A failure signals `pr-review-bitbucket-error'."
 
 ;;;; Verdict
 
+;; Bitbucket Cloud has no way to reopen a declined pull request, so
+;; Decline asks first.
+(cl-defmethod pr-review-host-verdicts ((_host (eql bitbucket)))
+  "Return the verdicts of Bitbucket: Approve, Request changes, Decline."
+  '((:verdict approve :label "Approve" :report "approved")
+    (:verdict request-changes :label "Request changes" :report "changes requested")
+    (:verdict close :label "Decline" :report "declined"
+              :confirm "Decline #%s? Bitbucket cannot reopen a declined pull request. ")))
+
+(defconst pr-review-bitbucket--verdict-calls
+  '((approve . "approve") (request-changes . "request-changes") (close . "decline"))
+  "The last part of the API path of each verdict Bitbucket has.")
+
 (cl-defmethod pr-review-host-verdict ((_host (eql bitbucket)) workspace repo id verdict)
   "Give VERDICT on pull request ID of WORKSPACE/REPO.
-VERDICT is `approve', `request-changes' or `decline'.  The call is
-`POST /repositories/<ws>/<repo>/pullrequests/<id>/<verdict>',
-synchronous, with no body.  A failure signals
+VERDICT is `approve', `request-changes' or `close'.  The call is
+`POST /repositories/<ws>/<repo>/pullrequests/<id>/<call>', with CALL
+`approve', `request-changes' or `decline', synchronous, with no body.
+Bitbucket has no verdict `comment'.  A failure signals
 `pr-review-bitbucket-error'."
-  (unless (memq verdict '(approve request-changes decline))
-    (error "Unknown verdict: %S" verdict))
-  (pr-review-bitbucket--api
-   (format "/repositories/%s/%s/pullrequests/%s/%s" workspace repo id verdict)
-   nil "POST"))
+  (let ((call (alist-get verdict pr-review-bitbucket--verdict-calls)))
+    (unless call
+      (error "Bitbucket has no verdict %S" verdict))
+    (pr-review-bitbucket--api
+     (format "/repositories/%s/%s/pullrequests/%s/%s" workspace repo id call)
+     nil "POST")))
 
 ;;;; The adapter
 
@@ -426,8 +442,16 @@ FACTS are its facts."
 ;; Open check 2 of the peer review spec: the public API has no call that
 ;; publishes draft comments; "Finish review" in the browser does.
 (cl-defmethod pr-review-host-capabilities ((_host (eql bitbucket)))
-  "Return the capabilities of Bitbucket: a verdict does not publish drafts."
-  (list :publish-drafts nil))
+  "Return the capabilities of Bitbucket.
+A verdict does not publish drafts, and waiting drafts do not block a
+published comment."
+  (list :publish-drafts nil :drafts-block-publishing nil))
+
+;; A pending comment is visible only to its author, and the API has no
+;; list of them.
+(cl-defmethod pr-review-host-waiting-drafts ((_host (eql bitbucket)) _workspace _repo _id)
+  "Return nil: Bitbucket cannot tell how many draft comments wait."
+  nil)
 
 (provide 'pr-review-bitbucket)
 ;;; pr-review-bitbucket.el ends here

@@ -49,6 +49,40 @@
     (expect (pr-review-verdict-default (list pr-review-verdict-test--draft))
             :to-equal "Request changes")))
 
+(defconst pr-review-verdict-test--github-like
+  '((:verdict approve :label "Approve" :report "approved")
+    (:verdict comment :label "Comment" :report "commented")
+    (:verdict close :label "Close" :report "closed" :confirm "Close #%s? "))
+  "Verdicts of a host that offers Comment.")
+
+(describe "pr-review-verdict-choices"
+  (it "lists the host's verdicts in its order, then No verdict"
+    (expect (pr-review-verdict-choices pr-review-verdict-test--github-like)
+            :to-equal '(("Approve" . approve) ("Comment" . comment) ("Close" . close)
+                        ("No verdict" . none))))
+
+  (it "lists Bitbucket's verdicts, with Decline as close"
+    (expect (pr-review-verdict-choices (pr-review-host-verdicts 'bitbucket))
+            :to-equal '(("Approve" . approve) ("Request changes" . request-changes)
+                        ("Decline" . close) ("No verdict" . none)))))
+
+(describe "pr-review-verdict-report"
+  (it "is the host's report of the verdict"
+    (expect (pr-review-verdict-report pr-review-verdict-test--github-like 'comment)
+            :to-equal "commented")
+    (expect (mapcar (lambda (verdict)
+                      (pr-review-verdict-report (pr-review-host-verdicts 'bitbucket) verdict))
+                    '(approve request-changes close))
+            :to-equal '("approved" "changes requested" "declined"))))
+
+(describe "The Bitbucket verdicts"
+  (it "ask before Decline, which Bitbucket cannot undo"
+    (expect (plist-get (nth 2 (pr-review-host-verdicts 'bitbucket)) :confirm)
+            :to-equal "Decline #%s? Bitbucket cannot reopen a declined pull request. ")
+    (expect (length (seq-filter (lambda (verdict) (plist-get verdict :confirm))
+                                (pr-review-host-verdicts 'bitbucket)))
+            :to-equal 1)))
+
 (describe "pr-review-verdict-waiting-drafts"
   (it "counts the posted notes whose comment is still a draft"
     (expect (pr-review-verdict-waiting-drafts
@@ -57,7 +91,15 @@
                    (plist-put (copy-sequence pr-review-verdict-test--draft) :id 5)))
             :to-equal 2)
     (expect (pr-review-verdict-waiting-drafts (list pr-review-verdict-test--posted))
-            :to-equal 0)))
+            :to-equal 0))
+
+  (it "is the host's count when the host can tell, whatever the sent marks say"
+    (expect (pr-review-verdict-waiting-drafts (list pr-review-verdict-test--draft) 0)
+            :to-equal 0)
+    (expect (pr-review-verdict-waiting-drafts (list pr-review-verdict-test--posted) 4)
+            :to-equal 4)
+    (expect (pr-review-verdict-waiting-drafts (list pr-review-verdict-test--draft) nil)
+            :to-equal 1)))
 
 (defun pr-review-verdict-test--open (fixture &rest fields)
   "Open FIXTURE's review as a peer review on the fake host; return its worktree.
@@ -83,6 +125,16 @@ FIELDS go to `pr-review-fake-host-setup'."
       (pr-review-notes-mark-one-sent
        git-dir (plist-get (car (last (plist-get (pr-review-notes-read git-dir) :notes))) :id)
        sent))))
+
+(defun pr-review-verdict-test--notes (worktree)
+  "Return the notes of WORKTREE's review."
+  (plist-get (pr-review-notes-read (pr-review-git-dir worktree)) :notes))
+
+(defun pr-review-verdict-test--pending (worktree)
+  "Return (ID . PENDING) of each note of WORKTREE's review."
+  (mapcar (lambda (note)
+            (cons (plist-get note :id) (plist-get (plist-get note :sent) :pending)))
+          (pr-review-verdict-test--notes worktree)))
 
 (defun pr-review-verdict-test--run (worktree)
   "Run `pr-review-verdict' from the status buffer of WORKTREE."
@@ -138,7 +190,7 @@ FIELDS go to `pr-review-fake-host-setup'."
       (pr-review-verdict-test--run worktree)
       (expect 'yes-or-no-p :to-have-been-called-with
               "Decline #1? Fake cannot reopen a declined pull request. ")
-      (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(decline))
+      (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(close))
       (expect (car messages) :to-equal "#1 declined")))
 
   (it "does not decline after a no"
@@ -219,6 +271,79 @@ FIELDS go to `pr-review-fake-host-setup'."
         (pr-review-verdict-test--add worktree pr-review-verdict-test--draft)
         (expect (pr-review-verdict-flow review) :to-be 'browser))))
 
+  (it "offers Comment only on a host that lists it, and publishes the drafts with it"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-verdict-test--open
+                      fixture :capabilities '(:publish-drafts t :drafts-block-publishing t)
+                      :offered-verdicts pr-review-verdict-test--github-like
+                      :waiting-drafts 2)
+            answers '("Comment"))
+      (pr-review-verdict-test--run worktree)
+      (expect (cadr (car prompts))
+              :to-equal '("Approve" "Comment" "Close" "No verdict"))
+      (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(comment))
+      (expect (car messages) :to-equal "#1 commented")))
+
+  (it "refuses Comment when no draft comment waits, and calls nothing"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-verdict-test--open
+                      fixture :capabilities '(:publish-drafts t :drafts-block-publishing t)
+                      :offered-verdicts pr-review-verdict-test--github-like
+                      :waiting-drafts 0)
+            answers '("Comment"))
+      ;; The notes say one draft waits; the host's count wins.
+      (pr-review-verdict-test--add worktree pr-review-verdict-test--draft)
+      (expect (pr-review-verdict-test--run worktree)
+              :to-throw 'user-error '("No draft comments to publish"))
+      (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)))
+
+  (it "marks the waiting drafts published after a verdict that publishes them"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-verdict-test--open
+                      fixture :capabilities '(:publish-drafts t)
+                      :offered-verdicts pr-review-verdict-test--github-like)
+            answers '("Approve"))
+      (pr-review-verdict-test--add worktree pr-review-verdict-test--draft)
+      (pr-review-verdict-test--add worktree pr-review-verdict-test--posted)
+      (pr-review-verdict-test--run worktree)
+      (expect (pr-review-verdict-test--pending worktree) :to-equal '((1 . nil) (2 . nil)))
+      (expect (plist-get (plist-get (car (pr-review-verdict-test--notes worktree)) :sent)
+                         :comment-id)
+              :to-equal 102)))
+
+  (it "keeps the drafts waiting after Close, and on a host that does not publish them"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-verdict-test--open
+                      fixture :capabilities '(:publish-drafts t)
+                      :offered-verdicts pr-review-verdict-test--github-like)
+            answers '("Close"))
+      (pr-review-verdict-test--add worktree pr-review-verdict-test--draft)
+      (pr-review-verdict-test--run worktree)
+      (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(close))
+      (expect (pr-review-verdict-test--pending worktree) :to-equal '((1 . t)))
+      (setq pr-review-fake-host (plist-put pr-review-fake-host :capabilities nil)
+            pr-review-fake-host (plist-put pr-review-fake-host :offered-verdicts nil)
+            answers '("Give the verdict from Emacs anyway" "Approve"))
+      (pr-review-verdict-test--run worktree)
+      (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(close approve))
+      (expect (pr-review-verdict-test--pending worktree) :to-equal '((1 . t)))))
+
+  (it "warns that the drafts stay hidden on No verdict, and goes on"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-verdict-test--open
+                      fixture :capabilities '(:publish-drafts t) :waiting-drafts 3)
+            answers '("No verdict"))
+      (expect (pr-review-verdict-test--run worktree) :to-be 'none)
+      (expect (car messages) :to-equal "3 draft comments stay visible only to you")
+      (setq pr-review-fake-host (plist-put pr-review-fake-host :waiting-drafts 1)
+            answers '("No verdict"))
+      (pr-review-verdict-test--run worktree)
+      (expect (car messages) :to-equal "1 draft comment stays visible only to you")
+      (setq pr-review-fake-host (plist-put pr-review-fake-host :waiting-drafts 0)
+            answers '("No verdict"))
+      (pr-review-verdict-test--run worktree)
+      (expect (car messages) :to-equal "#1: no verdict")))
+
   (it "refuses in an agent review"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-verdict-test--open fixture))
@@ -267,18 +392,30 @@ FIELDS go to `pr-review-fake-host-setup'."
                          (transient--init-suffixes 'pr-review-menu))))))
 
 (describe "The Bitbucket verdict"
-  (it "posts to approve, request-changes or decline of the pull request"
+  (it "posts to approve, request-changes or decline of the pull request, decline for close"
     (spy-on 'pr-review-bitbucket--api :and-return-value '((state . "OPEN")))
     (pr-review-host-verdict 'bitbucket "ws" "repo" 7 'approve)
     (pr-review-host-verdict 'bitbucket "ws" "repo" 7 'request-changes)
-    (pr-review-host-verdict 'bitbucket "ws" "repo" 7 'decline)
+    (pr-review-host-verdict 'bitbucket "ws" "repo" 7 'close)
     (expect (spy-calls-all-args 'pr-review-bitbucket--api)
             :to-equal '(("/repositories/ws/repo/pullrequests/7/approve" nil "POST")
                         ("/repositories/ws/repo/pullrequests/7/request-changes" nil "POST")
                         ("/repositories/ws/repo/pullrequests/7/decline" nil "POST"))))
 
+  (it "refuses the verdict comment, and calls nothing"
+    (spy-on 'pr-review-bitbucket--api)
+    (expect (pr-review-host-verdict 'bitbucket "ws" "repo" 7 'comment)
+            :to-throw 'error '("Bitbucket has no verdict comment"))
+    (expect 'pr-review-bitbucket--api :not :to-have-been-called))
+
+  (it "cannot tell how many drafts wait"
+    (spy-on 'pr-review-bitbucket--api)
+    (expect (pr-review-host-waiting-drafts 'bitbucket "ws" "repo" 7) :to-be nil)
+    (expect 'pr-review-bitbucket--api :not :to-have-been-called))
+
   (it "cannot publish drafts"
-    (expect (pr-review-host-capabilities 'bitbucket) :to-equal '(:publish-drafts nil))))
+    (expect (pr-review-host-capabilities 'bitbucket)
+            :to-equal '(:publish-drafts nil :drafts-block-publishing nil))))
 
 (provide 'pr-review-verdict-test)
 ;;; pr-review-verdict-test.el ends here

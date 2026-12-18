@@ -130,6 +130,18 @@ FIELDS go to `pr-review-fake-host-setup'."
       (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)
       (expect (file-exists-p worktree) :not :to-be-truthy)))
 
+  (it "warns on No verdict that the waiting drafts stay hidden, and finishes"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-peer-finish-test--open
+                      fixture 'peer :capabilities '(:publish-drafts t) :waiting-drafts 3)
+            answers '("No verdict"))
+      (spy-on 'message)
+      (pr-review-peer-finish-test--finish worktree)
+      (expect 'message :to-have-been-called-with
+              "%s %s visible only to you" "3 draft comments" "stay")
+      (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)
+      (expect (file-exists-p worktree) :not :to-be-truthy)))
+
   (it "finishes without a verdict call when the browser is chosen for waiting drafts"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-peer-finish-test--open fixture 'peer))

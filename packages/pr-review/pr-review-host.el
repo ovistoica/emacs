@@ -79,8 +79,10 @@ FACTS are its facts.  Return nil to fetch the branches :source and
 :destination of FACTS, else (:fetch-source S :fetch-destination D), what
 to fetch in their place, such as full SHAs.  A failure is a `user-error'.")
 
-(cl-defgeneric pr-review-host-post-comment (host workspace repo id place body drafts)
+(cl-defgeneric pr-review-host-post-comment (host workspace repo id commit place body drafts)
   "Post one comment with BODY on pull request ID of WORKSPACE/REPO on HOST.
+COMMIT is the full SHA of the reviewed commit, the commit the comment
+is about; a host may ignore it.
 PLACE is a neutral place: nil for the pull request, (:file F) for a
 whole file, or (:file F :side SIDE :first N :last M) for lines N to M
 of F on SIDE, `new' or `old'; see `pr-review-notes-comment-place'.
@@ -90,16 +92,33 @@ sees until it is published on the host.  Return (:id ID :link LINK
 whether it is still a draft.  A failure signals a
 `pr-review-host-error' with the data (:kind KIND :err TEXT :path WHAT).")
 
+(cl-defgeneric pr-review-host-verdicts (host)
+  "Return the verdicts HOST offers, in the order a user sees them.
+Each is a plist (:verdict SYMBOL :label LABEL :report TEXT :confirm
+QUESTION): SYMBOL is a verdict of `pr-review-host-verdict', LABEL its
+choice, TEXT the report after `#N ', such as \"approved\".  :confirm,
+when present, is a `yes-or-no-p' question asked before the verdict,
+with %s for the id of the pull request.")
+
 (cl-defgeneric pr-review-host-verdict (host workspace repo id verdict)
   "Give VERDICT on pull request ID of WORKSPACE/REPO on HOST.
-VERDICT is `approve', `request-changes' or `decline'.  The value is
-not used.  A failure signals a `pr-review-host-error' with the data
+VERDICT is `approve', `request-changes', `comment' (publish the draft
+comments with no decision) or `close' (close it unmerged); a host
+offers those of `pr-review-host-verdicts'.  The value is not used.  A
+failure signals a `pr-review-host-error' with the data
 \(:kind KIND :err TEXT :path WHAT).")
+
+(cl-defgeneric pr-review-host-waiting-drafts (host workspace repo id)
+  "Return how many draft comments of the reviewer wait on HOST.
+They wait on pull request ID of WORKSPACE/REPO.  Return nil when HOST
+cannot tell; shared code then counts the notes posted as drafts.")
 
 (cl-defgeneric pr-review-host-capabilities (host)
   "Return the capabilities of HOST, a plist of flags.
 :publish-drafts non-nil means that a verdict publishes the reviewer's
-draft comments; without it, drafts wait for the host's browser.")
+draft comments; without it, drafts wait for the host's browser.
+:drafts-block-publishing non-nil means that HOST refuses a published
+comment while draft comments of the reviewer wait.")
 
 (cl-defgeneric pr-review-host-error-message (host id what text)
   "Return the `user-error' text for pull request ID when WHAT failed on HOST.
