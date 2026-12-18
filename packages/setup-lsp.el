@@ -248,6 +248,9 @@ the project is configured with drops it again."
 
 (use-package lsp-ui
   :after lsp-mode
+  :custom
+  ;; Sideline wraps long diagnostics to fit; the default of 1 drops the wrapped rest.
+  (lsp-ui-sideline-diagnostic-max-lines 5)
   :config
   (setq lsp-ui-doc-use-childframe t)    ; Show docs for symbol at point
   )
