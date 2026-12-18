@@ -144,6 +144,27 @@ WHAT names the step, such as \"fetch\" or \"Bitbucket request\".  TEXT is
 the error output of the step: the :err of a `pr-review-host-error', or
 the error output of git.")
 
+;;;; Shared checks
+
+(defun pr-review-host-check-state (host id facts)
+  "Signal a `user-error' when pull request ID is in no state pr-review knows.
+FACTS are its facts from HOST.  The text names the known states in
+HOST's words; see `pr-review-host-state-name'."
+  (let ((state (plist-get facts :state)))
+    (unless (memq state '(open merged closed))
+      (let ((name (lambda (known) (pr-review-host-state-name host known))))
+        ;; The text ends with a period, so it goes through "%s".
+        (user-error "%s" (format "#%s is %s. pr-review knows only %s, %s and %s pull requests."
+                                 id state (funcall name 'open) (funcall name 'merged)
+                                 (funcall name 'closed)))))))
+
+(defun pr-review-host-from-fork-p (source-repository repository)
+  "Return non-nil when SOURCE-REPOSITORY is not REPOSITORY.
+Both are full names, such as \"owner/repo\", compared ignoring case.  A
+nil SOURCE-REPOSITORY, such as a deleted fork's, is a fork."
+  (not (and source-repository repository
+            (string= (downcase source-repository) (downcase repository)))))
+
 ;;;; The registry
 
 (defun pr-review-host-read-link (text)

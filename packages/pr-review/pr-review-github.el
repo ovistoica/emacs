@@ -340,22 +340,11 @@ login of who merged it, or of who closed it, from ISSUE)."
           :source-hash (funcall get 'head 'sha)
           :destination-hash (funcall get 'base 'sha)
           :source-repository source-repository
-          :from-fork (not (and source-repository
-                               (string= (downcase source-repository)
-                                        (downcase (concat workspace "/" repo)))))
+          :from-fork (pr-review-host-from-fork-p source-repository
+                                                 (concat workspace "/" repo))
           :closed-by (pcase state
                        ('merged (funcall get 'merged_by 'login))
                        ('closed (pr-review-github--get issue 'closed_by 'login))))))
-
-;;;; Checks
-
-(defun pr-review-github--check-state (id facts)
-  "Signal a `user-error' when pull request ID is in no state pr-review knows.
-FACTS are its facts."
-  (let ((state (plist-get facts :state)))
-    (unless (memq state (cons 'open pr-review-host-closed-states))
-      (user-error "%s" (format "#%s is %s. pr-review knows only open, merged and closed %s"
-                               id state "pull requests.")))))
 
 ;;;; Fetch
 
@@ -679,7 +668,7 @@ asynchronously; see `pr-review-host-pull-request'."
 FACTS are its facts.  A pull request from a fork, even a deleted one,
 is accepted: its source is fetched from `refs/pull/<id>/head' of the
 base repository."
-  (pr-review-github--check-state id facts))
+  (pr-review-host-check-state 'github id facts))
 
 (cl-defmethod pr-review-host-capabilities ((_host (eql github)))
   "Return the capabilities of GitHub.
