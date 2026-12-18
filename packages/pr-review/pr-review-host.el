@@ -41,6 +41,13 @@ the link.  Each host is a symbol with methods of the generics of
   "The :state values of the facts of a pull request that is closed.
 Compare with `memq': a state is a symbol.")
 
+(defconst pr-review-host-bitbucket-states
+  '(("OPEN" . open) ("MERGED" . merged) ("DECLINED" . closed))
+  "Alist from a `state' string of the Bitbucket API to its :state symbol.
+The Bitbucket adapter reads the API's states with it.  A `pr-review.eld'
+written before states were symbols stores these strings, so
+`pr-review-git-read-state' reads old state files with it too.")
+
 (defun pr-review-host-of (state)
   "Return the code host of the review whose `pr-review.eld' is STATE.
 It is the symbol of :host; a review without it is a Bitbucket review."

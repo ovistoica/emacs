@@ -137,14 +137,10 @@ request's) and :closed-by (the name of who merged or declined it)."
 
 (defun pr-review-bitbucket--state (state)
   "Return the facts' :state for STATE, the `state' of the API.
-`OPEN', `MERGED' and `DECLINED' are `open', `merged' and `closed'.
-Another, such as `SUPERSEDED', stays the string, which
-`pr-review-host-check-state' refuses."
-  (pcase state
-    ("OPEN" 'open)
-    ("MERGED" 'merged)
-    ("DECLINED" 'closed)
-    (_ state)))
+`OPEN', `MERGED' and `DECLINED' are `open', `merged' and `closed'; see
+`pr-review-host-bitbucket-states'.  Another, such as `SUPERSEDED',
+stays the string, which `pr-review-host-check-state' refuses."
+  (alist-get state pr-review-host-bitbucket-states state nil #'equal))
 
 ;;;; bkt
 
