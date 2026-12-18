@@ -9,16 +9,8 @@
 - **Run a single ERT test:** `emacs -Q --batch -L . -l ert -l test/your-tests.el --eval "(ert-run-tests-batch-and-exit '(regexp \"my/test-name\"))"`
 - **Lint (checkdoc):** `emacs -Q --batch --eval "(progn (require 'checkdoc) (checkdoc-file \"packages/setup-foo.el\"))"`
 
-## Package `packages/pr-review/`
-A future standalone package (Eask + buttercup); `init.el` does not load it, `packages/setup-pr-review.el` does on first use. Its own symbols use `pr-review-`/`pr-review--`, not `my/` or `λ`.
-- **Setup, once:** `npm install -g @emacs-eask/cli`
-- **Then, from `packages/pr-review/`:**
-  - `eask install-deps --dev`
-  - `eask compile`
-  - `eask lint checkdoc`
-  - `eask lint package`
-  - `eask test buttercup`
-- Run these with batch Emacs/eask, not the running Emacs. Delete the `*.elc` files that `eask compile` writes before you commit (they are ignored).
+## reviewnator
+The pull request review package lives in its own repo, `~/workspace/reviewnator` (github.com/ovistoica/reviewnator), with its own `AGENTS.md`. This config only loads it: `packages/setup-reviewnator.el`.
 
 ## Code Style
 - **File skeleton:** `;;; setup-foo.el --- Summary -*- lexical-binding: t; -*-` header; end with `(provide 'setup-foo)` matching the filename; include `;;; Commentary:` and `;;; Code:` section markers.

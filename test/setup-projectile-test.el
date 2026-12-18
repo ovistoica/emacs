@@ -27,9 +27,12 @@
 (declare-function projectile-project-root "projectile" (&optional dir))
 
 (ert-deftest my/ignore-project?-review-worktree ()
-  "A review worktree of pr-review is ignored, with or without a final slash."
+  "A review worktree of reviewnator is ignored, with or without a final slash.
+A review label after the id, as in `review-14593-CHM-513', is ignored too."
   (should (my/ignore-project? "/home/u/work/kapital-worktrees/review-14593/"))
-  (should (my/ignore-project? "/home/u/work/kapital-worktrees/review-14593")))
+  (should (my/ignore-project? "/home/u/work/kapital-worktrees/review-14593"))
+  (should (my/ignore-project? "/home/u/work/kapital-worktrees/review-14593-CHM-513/"))
+  (should (my/ignore-project? "/home/u/work/kapital-worktrees/review-14593-fix-report")))
 
 (ert-deftest my/ignore-project?-other-projects ()
   "Main clones, agent worktrees and lookalikes are not ignored."

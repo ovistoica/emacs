@@ -122,13 +122,15 @@ restored, landing point in the most recently visited file."
 (defun my/ignore-project? (file-name)
   "Return non-nil when FILE-NAME belongs to a project that should be ignored.
 Ignores Clojure's \".gitlibs\" dependency checkouts, and the review
-worktrees of pr-review, `<repo>-worktrees/review-<id>': they come and
-go with each review, so they stay out of `projectile-known-projects'.
-Projectile still works inside them."
+worktrees of reviewnator, `<repo>-worktrees/review-<id>[-<label>]':
+they come and go with each review, so they stay out of
+`projectile-known-projects'.  Projectile still works inside them."
   (or (string-search ".gitlibs" file-name)
-      ;; Mirrors `pr-review-git-worktree-directory'; kept as a regexp so
-      ;; this check works without loading pr-review.  Change both together.
-      (string-match-p "[^/]-worktrees/review-[0-9]+/?\\'" file-name)))
+      ;; Mirrors `reviewnator-git-worktree-directory' in
+      ;; github.com/ovistoica/reviewnator; kept as a regexp so this check
+      ;; works without loading reviewnator.  Change both together.  The
+      ;; optional suffix leaves room for a review label after the id.
+      (string-match-p "[^/]-worktrees/review-[0-9]+\\(?:-[^/]+\\)?/?\\'" file-name)))
 
 (provide 'setup-projectile)
 ;;; setup-projectile.el ends here
