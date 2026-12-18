@@ -10,10 +10,10 @@
 (require 'buttercup)
 (require 'pr-review-bitbucket)
 
-(describe "pr-review-bitbucket-parse-link"
+(describe "pr-review-host-parse-link on Bitbucket"
   (it "reads the workspace, repository and id of a pull request link"
-    (expect (pr-review-bitbucket-parse-link
-             "https://bitbucket.org/ohanainc/kapital/pull-requests/14593")
+    (expect (pr-review-host-parse-link
+             'bitbucket "https://bitbucket.org/ohanainc/kapital/pull-requests/14593")
             :to-equal '(:workspace "ohanainc" :repo "kapital" :id 14593)))
 
   (it "accepts a trailing path, query or fragment"
@@ -23,7 +23,7 @@
                     "https://bitbucket.org/ohanainc/kapital/pull-requests/14593?w=1"
                     "https://bitbucket.org/ohanainc/kapital/pull-requests/14593#comment-9"
                     "  https://bitbucket.org/ohanainc/kapital/pull-requests/14593\n"))
-      (expect (pr-review-bitbucket-parse-link link)
+      (expect (pr-review-host-parse-link 'bitbucket link)
               :to-equal '(:workspace "ohanainc" :repo "kapital" :id 14593))))
 
   (it "returns nil for anything else"
@@ -36,23 +36,25 @@
                     "https://github.com/ohanainc/kapital/pull/14593"
                     "https://bitbucket.org.evil.com/ohanainc/kapital/pull-requests/1"
                     "see https://bitbucket.org/ohanainc/kapital/pull-requests/14593"))
-      (expect (pr-review-bitbucket-parse-link text) :to-be nil))))
+      (expect (pr-review-host-parse-link 'bitbucket text) :to-be nil))))
 
-(describe "pr-review-bitbucket-link"
+(describe "pr-review-host-link on Bitbucket"
   (it "returns the canonical link of a pull request"
-    (expect (pr-review-bitbucket-link "ohanainc" "kapital" 14593)
+    (expect (pr-review-host-link 'bitbucket "ohanainc" "kapital" 14593)
             :to-equal "https://bitbucket.org/ohanainc/kapital/pull-requests/14593")))
 
-(describe "pr-review-bitbucket-choose-clones"
+(describe "pr-review-host-choose-clones on Bitbucket"
   (it "matches an SSH origin"
-    (expect (pr-review-bitbucket-choose-clones
+    (expect (pr-review-host-choose-clones
+             'bitbucket
              '(("~/workspace/kapital/" . "git@ssh.bitbucket.org:ohanainc/kapital.git")
                ("~/workspace/other/" . "git@bitbucket.org:ohanainc/other.git"))
              "ohanainc" "kapital")
             :to-equal '("~/workspace/kapital/")))
 
   (it "matches an HTTPS origin, with or without user and .git"
-    (expect (pr-review-bitbucket-choose-clones
+    (expect (pr-review-host-choose-clones
+             'bitbucket
              '(("/a/" . "https://ovi@bitbucket.org/ohanainc/kapital.git")
                ("/b/" . "https://bitbucket.org/ohanainc/kapital")
                ("/c/" . "ssh://git@bitbucket.org/ohanainc/kapital.git/"))
@@ -60,7 +62,8 @@
             :to-equal '("/a/" "/b/" "/c/")))
 
   (it "returns nil when no origin names the repository"
-    (expect (pr-review-bitbucket-choose-clones
+    (expect (pr-review-host-choose-clones
+             'bitbucket
              '(("/a/" . "git@bitbucket.org:ohanainc/kapital-old.git")
                ("/b/" . "git@bitbucket.org:other/kapital.git")
                ("/c/" . "git@bitbucket.org:xohanainc/kapital.git")
@@ -69,7 +72,8 @@
             :to-be nil))
 
   (it "lets the override alist win over the match"
-    (expect (pr-review-bitbucket-choose-clones
+    (expect (pr-review-host-choose-clones
+             'bitbucket
              '(("/a/" . "git@bitbucket.org:ohanainc/kapital.git"))
              "ohanainc" "kapital"
              '(("ohanainc/other" . "/x/") ("ohanainc/kapital" . "/y/")))
@@ -102,30 +106,30 @@
       (expect (cons (pr-review-bitbucket-error-kind (cdr case)) (cdr case))
               :to-equal case))))
 
-(describe "pr-review-bitbucket-error-message"
+(describe "pr-review-host-error-message on Bitbucket"
   (it "names the pull request, what failed and the first error line"
-    (expect (pr-review-bitbucket-error-message
-             14593 "fetch" pr-review-bitbucket-test--ssh-stderr)
+    (expect (pr-review-host-error-message
+             'bitbucket 14593 "fetch" pr-review-bitbucket-test--ssh-stderr)
             :to-equal (concat "#14593: fetch failed: ssh: Could not resolve hostname "
                               "bitbucket.org: Name or service not known")))
 
   (it "names the branch that is gone"
-    (expect (pr-review-bitbucket-error-message
-             14593 "fetch" "fatal: couldn't find remote ref refs/heads/CHM-881-fix\n")
+    (expect (pr-review-host-error-message
+             'bitbucket 14593 "fetch" "fatal: couldn't find remote ref refs/heads/CHM-881-fix\n")
             :to-equal "#14593: source branch CHM-881-fix is gone from Bitbucket"))
 
   (it "words each other kind"
-    (expect (pr-review-bitbucket-error-message
-             7 "Bitbucket request" "\nError: GET /x: 404 Not Found\n")
+    (expect (pr-review-host-error-message
+             'bitbucket 7 "Bitbucket request" "\nError: GET /x: 404 Not Found\n")
             :to-equal "#7: pull request not found on Bitbucket: Error: GET /x: 404 Not Found")
-    (expect (pr-review-bitbucket-error-message 7 "Bitbucket request" "Error: 403 Forbidden")
+    (expect (pr-review-host-error-message 'bitbucket 7 "Bitbucket request" "Error: 403 Forbidden")
             :to-equal "#7: no access to the repository on Bitbucket: Error: 403 Forbidden")
-    (expect (pr-review-bitbucket-error-message
-             7 "Bitbucket request" "bkt timed out after 15 s")
+    (expect (pr-review-host-error-message
+             'bitbucket 7 "Bitbucket request" "bkt timed out after 15 s")
             :to-equal "#7: Bitbucket request timed out: bkt timed out after 15 s")
-    (expect (pr-review-bitbucket-error-message 7 "fetch" "fatal: bad object 1234\n")
+    (expect (pr-review-host-error-message 'bitbucket 7 "fetch" "fatal: bad object 1234\n")
             :to-equal "#7: fetch failed: fatal: bad object 1234")
-    (expect (pr-review-bitbucket-error-message 7 "fetch" "")
+    (expect (pr-review-host-error-message 'bitbucket 7 "fetch" "")
             :to-equal "#7: fetch failed: no error output")))
 
 (describe "pr-review-bitbucket-pull-request-facts"
@@ -144,13 +148,107 @@
                             (repository (full_name . "ohanainc/kapital")))))
             :to-equal '(:title "Change report part currencies"
                         :author "Ovi Stoica"
+                        :author-id "{x}"
                         :description "Line one\nLine two"
                         :state "OPEN"
                         :source "CHM-881-currencies"
                         :destination "main"
                         :source-hash "0123456789ab"
                         :destination-hash "ba9876543210"
-                        :source-repository "ohanainc/kapital"))))
+                        :source-repository "ohanainc/kapital"
+                        :closed-by nil)))
+
+  (it "names who closed a merged or declined pull request"
+    (expect (plist-get (pr-review-bitbucket-pull-request-facts
+                        '((state . "MERGED") (closed_by (display_name . "Ann Lee"))))
+                       :closed-by)
+            :to-equal "Ann Lee")))
+
+(describe "The Bitbucket adapter"
+  (it "reads the current user as the uuid of GET /user"
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value '((display_name . "Ovi Stoica") (uuid . "{u-1}")))
+    (expect (pr-review-host-current-user 'bitbucket) :to-equal "{u-1}")
+    (expect 'pr-review-bitbucket--api :to-have-been-called-with "/user"))
+
+  (it "gives the facts of a pull request, with the author id"
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value '((state . "OPEN") (author (display_name . "A") (uuid . "{a}"))))
+    (let ((facts (pr-review-host-pull-request 'bitbucket "ws" "repo" 7)))
+      (expect (plist-get facts :author-id) :to-equal "{a}")
+      (expect (plist-get facts :state) :to-equal "OPEN"))
+    (expect 'pr-review-bitbucket--api
+            :to-have-been-called-with "/repositories/ws/repo/pullrequests/7"))
+
+  (it "passes the facts to the callback of an asynchronous read"
+    (let (got)
+      (spy-on 'pr-review-bitbucket--api
+              :and-call-fake (lambda (_path callback)
+                               (funcall callback '((state . "OPEN") (author (uuid . "{a}")))
+                                        nil)))
+      (pr-review-host-pull-request 'bitbucket "ws" "repo" 7
+                                   (lambda (facts error) (setq got (list facts error))))
+      (expect (plist-get (car got) :author-id) :to-equal "{a}")
+      (expect (cadr got) :to-be nil)))
+
+  (it "signals an error of the code host seam"
+    (expect (get 'pr-review-bitbucket-error 'error-conditions)
+            :to-contain 'pr-review-host-error))
+
+  (it "posts one inline range comment as a draft with POST and a JSON body"
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value
+            '((id . 4242) (pending . t)
+              (links
+               (html
+                (href . "https://bitbucket.org/ws/repo/pull-requests/7/_/diff#comment-4242")))))
+    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7
+                                         '(:file "src/a.clj" :side new :first 3 :last 5)
+                                         "Use a constant." t)
+            :to-equal '(:id 4242
+                        :link "https://bitbucket.org/ws/repo/pull-requests/7/_/diff#comment-4242"
+                        :pending t))
+    (let ((args (spy-calls-args-for 'pr-review-bitbucket--api 0)))
+      (expect (seq-take args 3)
+              :to-equal '("/repositories/ws/repo/pullrequests/7/comments" nil "POST"))
+      (expect (json-parse-string (nth 3 args) :object-type 'alist)
+              :to-equal '((content (raw . "Use a constant."))
+                          (inline (path . "src/a.clj") (to . 5) (start_to . 3))
+                          (pending . t)))))
+
+  (it "reads a comment that came back published as not pending"
+    (spy-on 'pr-review-bitbucket--api
+            :and-return-value '((id . 5) (pending) (links (html (href . "L")))))
+    (expect (pr-review-host-post-comment 'bitbucket "ws" "repo" 7 nil "Hi." t)
+            :to-equal '(:id 5 :link "L" :pending nil))))
+
+(describe "pr-review-bitbucket-comment-request"
+  (it "has no inline for a comment on the pull request, and no pending when published"
+    (expect (pr-review-bitbucket-comment-request nil "Hi." nil)
+            :to-equal '((content (raw . "Hi.")))))
+
+  (it "has only the path for a comment on a whole file"
+    (expect (pr-review-bitbucket-comment-request '(:file "a.clj") "Hi." nil)
+            :to-equal '((content (raw . "Hi.")) (inline (path . "a.clj")))))
+
+  (it "has to for one new-side line, and start_to for a range"
+    (expect (pr-review-bitbucket-comment-request
+             '(:file "a.clj" :side new :first 4 :last 4) "Hi." nil)
+            :to-equal '((content (raw . "Hi.")) (inline (path . "a.clj") (to . 4))))
+    (expect (pr-review-bitbucket-comment-request
+             '(:file "a.clj" :side new :first 2 :last 4) "Hi." nil)
+            :to-equal '((content (raw . "Hi."))
+                        (inline (path . "a.clj") (to . 4) (start_to . 2)))))
+
+  (it "has from and start_from on the old side, and pending for a draft"
+    (expect (pr-review-bitbucket-comment-request
+             '(:file "a.clj" :side old :first 2 :last 4) "Hi." t)
+            :to-equal '((content (raw . "Hi."))
+                        (inline (path . "a.clj") (from . 4) (start_from . 2))
+                        (pending . t)))
+    (expect (pr-review-bitbucket-comment-request
+             '(:file "a.clj" :side old :first 4 :last 4) "Hi." nil)
+            :to-equal '((content (raw . "Hi.")) (inline (path . "a.clj") (from . 4))))))
 
 (describe "pr-review-bitbucket-full-sha"
   (it "expands a short hash through the commit endpoint of the repository"
@@ -185,6 +283,10 @@
                 "if [ \"$2\" = /missing ]; then\n"
                 "  echo 'Error: GET /missing: 404 Not Found' >&2; exit 1\n"
                 "fi\n"
+                "if [ \"$3\" = -X ] && [ \"$5\" = --input ]; then\n"
+                "  printf '{\"path\":\"%s\",\"method\":\"%s\",\"input\":%s}' \"$2\" \"$4\" \"$6\"\n"
+                "  exit 0\n"
+                "fi\n"
                 "printf '{\"path\":\"%s\",\"state\":\"OPEN\",\"none\":null,"
                 "\"list\":[1,2],\"source\":{\"branch\":{\"name\":\"b\"}}}' \"$2\"\n"))
       (set-file-modes script #o755)
@@ -207,6 +309,14 @@
             '(:kind not-found :err "Error: GET /missing: 404 Not Found\n" :path "/missing"))
     (expect (with-current-buffer "*pr-review-log*" (buffer-string))
             :to-match "Error: GET /missing: 404 Not Found"))
+
+  (it "sends a method and a JSON body with -X and --input, synchronously"
+    (expect (pr-review-bitbucket--api "/repositories/ws/repo/pullrequests/1/comments" nil
+                                      "POST" "{\"content\":{\"raw\":\"Hi\"}}")
+            :to-equal '((path . "/repositories/ws/repo/pullrequests/1/comments")
+                        (method . "POST") (input (content (raw . "Hi")))))
+    (expect (with-current-buffer "*pr-review-log*" (buffer-string))
+            :to-match "api /repositories/ws/repo/pullrequests/1/comments -X POST --input"))
 
   (it "calls the callback with the result when run asynchronously"
     (let (calls)

@@ -19,6 +19,7 @@
 (require 'cl-lib)
 (require 'magit)
 (require 'pr-review-git)
+(require 'pr-review-host)
 (require 'pr-review-notes)
 
 (declare-function pr-review-menu "pr-review" ())
@@ -123,13 +124,15 @@ in REVIEWED, and partly reviewed when it is in both.  The text reads
 
 (defun pr-review-magit-header-lines (facts)
   "Return the lines of the header of a review status buffer, top to bottom.
-FACTS is a plist with :id, :title, :author, :source and :destination
+FACTS is a plist with :id, :title, :author, :kind (see
+`pr-review-git-kind'), :source and :destination
 \(branch names), :tip and :subject (short hash and subject of the
 reviewed commit), :link, :progress (see `pr-review-magit-progress-text'),
 :state (`OPEN', `MERGED' or `DECLINED') and :submodules, a list of
 \(PATH OLD NEW) with the short hashes of each changed submodule.
 
-The lines are `Review:', `Author:', `Branch:', `Tip:', `Link:' and
+The lines are `Review:', `Author:', `Kind:' (`Agent review' or `Peer
+review'), `Branch:', `Tip:', `Link:' and
 `Progress:', then `State:' only when the pull request is merged or
 declined, then one `Submodule:' line per changed submodule."
   (let ((hash (lambda (text) (propertize text 'font-lock-face 'magit-hash)))
@@ -139,6 +142,8 @@ declined, then one `Submodule:' line per changed submodule."
             "Review:" (funcall hash (format "#%s" (plist-get facts :id))) " "
             (propertize (or (plist-get facts :title) "") 'font-lock-face 'bold))
            (pr-review-magit--header-line "Author:" (or (plist-get facts :author) ""))
+           (pr-review-magit--header-line "Kind:"
+                                         (pr-review-git-kind-name (pr-review-git-kind facts)))
            (pr-review-magit--header-line
             "Branch:" (funcall branch (plist-get facts :source)) " → "
             (funcall branch (plist-get facts :destination)))
@@ -148,7 +153,7 @@ declined, then one `Submodule:' line per changed submodule."
             "Link:" (propertize (plist-get facts :link) 'font-lock-face 'link))
            (pr-review-magit--header-line
             "Progress:" (propertize (plist-get facts :progress) 'font-lock-face 'success)))
-     (when (member (plist-get facts :state) '("MERGED" "DECLINED"))
+     (when (member (plist-get facts :state) pr-review-host-closed-states)
        (list (pr-review-magit--header-line
               "State:" (propertize (plist-get facts :state) 'font-lock-face 'warning))))
      (mapcar (pcase-lambda (`(,path ,old ,new))
@@ -1132,8 +1137,9 @@ Its value is the id of the note.")
 
 (defun pr-review-magit-insert-notes ()
   "Insert the \"Review notes (N)\" section: the unsent notes of the review.
-Each note is a collapsed child: its place and the first line of its
-instruction; the body holds the full instruction and the code.  Insert
+Each note is a collapsed child: its place, `(outdated)' for an Outdated
+note, and the first line of its instruction; the body holds the full
+instruction and the code.  Insert
 nothing when the review has no unsent note."
   (when-let* ((notes (pr-review-notes-unsent (pr-review-notes-read (pr-review-magit--git-dir)))))
     (magit-insert-section (pr-review-notes)
@@ -1144,6 +1150,9 @@ nothing when the review has no unsent note."
         (magit-insert-section (pr-review-magit-note-section (plist-get note :id) t)
           (magit-insert-heading
             (concat (propertize (pr-review-notes-place note) 'font-lock-face 'magit-filename)
+                    (if (plist-get note :outdated)
+                        (propertize " (outdated)" 'font-lock-face 'warning)
+                      "")
                     "  "
                     (pr-review-magit--first-line (plist-get note :instruction))))
           (pr-review-magit--insert-note-body note)))
@@ -1306,7 +1315,8 @@ during one redraw.  See `pr-review-notes-hunk-lines'."
            (seq-find (lambda (note) (eql (plist-get note :id) id)) notes)))))))
 
 (defun pr-review-magit-draw-notes ()
-  "Show the unsent notes under the stock hunks of this review status buffer.
+  "Show the notes under the stock hunks of this review status buffer.
+They are the notes of `pr-review-notes-under-code'.
 Do it only when `pr-review-show-notes-under-code' is non-nil; else
 remove what was shown.  Only files that a note names are looked at."
   (pr-review-notes-clear-overlays)
@@ -1314,7 +1324,7 @@ remove what was shown.  Only files that a note names are looked at."
               (_ magit-root-section)
               (gitdir (pr-review-magit--git-dir))
               (notes (seq-filter (lambda (note) (plist-get note :lines))
-                                 (pr-review-notes-unsent (pr-review-notes-read gitdir)))))
+                                 (pr-review-notes-under-code (pr-review-notes-read gitdir)))))
     (let ((files (delq nil (mapcan (lambda (note)
                                      (list (plist-get note :file) (plist-get note :old-file)))
                                    notes)))

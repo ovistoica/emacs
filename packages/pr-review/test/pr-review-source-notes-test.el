@@ -325,5 +325,88 @@ them, without properties.  Sorted by id."
         (pr-review-notes-mark-sent git-dir '(1) 'copied "copied"))
       (expect (pr-review-source-notes-test--highlights) :to-equal nil))))
 
+(describe "Outdated notes"
+  :var (fixture worktree git-dir)
+  (before-each
+    (assume (pr-review-fixture-git-ok-p) "git is older than 2.43")
+    (setq fixture (pr-review-fixture-create))
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-status-fixture-open fixture))
+      (setq git-dir (pr-review-git-dir worktree))
+      (pr-review-notes-write
+       git-dir
+       (list :next-id 3
+             :notes (list (pr-review-source-notes-test--note 1 "edited.txt" '(5 . 6)
+                                                             :outdated t :commit "0ld")
+                          (pr-review-source-notes-test--note 2 "edited.txt" '(10 . 10)))))))
+  (after-each
+    (customize-set-variable 'pr-review-show-notes-under-code nil)
+    (when (get-buffer pr-review-notes-compose-buffer-name)
+      (kill-buffer pr-review-notes-compose-buffer-name))
+    (pr-review-status-fixture-kill-buffers)
+    (when fixture (pr-review-fixture-delete fixture)))
+
+  (it "are marked in Review notes and have no highlight under the code"
+    (pr-review-fixture-with-environment
+      (customize-set-variable 'pr-review-show-notes-under-code t)
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (expect (mapcar (lambda (section)
+                          (string-trim (buffer-substring-no-properties (oref section start)
+                                                                       (oref section content))))
+                        (oref (pr-review-status-fixture-section 'pr-review-notes) children))
+                :to-equal '("edited.txt:5-6 (outdated)  Note 1."
+                            "edited.txt:10  Note 2."))
+        (expect (mapcar #'car (pr-review-source-notes-test--highlights)) :to-equal nil))
+      (pr-review-source-notes-test--visit worktree "edited.txt")
+      (expect (mapcar #'car (pr-review-source-notes-test--highlights)) :to-equal '(2))))
+
+  (it "is placed again at point when e is answered yes from a source line"
+    (pr-review-fixture-with-environment
+      (pr-review-source-notes-test--visit worktree "edited.txt" 30)
+      (spy-on 'completing-read :and-call-fake
+              (lambda (_prompt choices &rest _)
+                (seq-find (lambda (choice) (string-prefix-p "1 " choice))
+                          (mapcar #'car choices))))
+      (spy-on 'y-or-n-p :and-return-value t)
+      (call-interactively #'pr-review-note-edit)
+      (expect 'y-or-n-p :to-have-been-called-with "Place note again at point? ")
+      (expect (pr-review-source-notes-test--compose-header)
+              :to-match "\\`Note on edited\\.txt:30\n.*edited line 30 CHANGED BY PR\n")
+      (pr-review-source-notes-test--compose " Again.")
+      (let ((note (pr-review-notes-get git-dir 1)))
+        (expect (plist-member note :outdated) :not :to-be-truthy)
+        (expect (list (plist-get note :origin) (plist-get note :file) (plist-get note :lines)
+                      (plist-get note :code) (plist-get note :instruction))
+                :to-equal '(source-line "edited.txt" (30 . 30)
+                                        "edited line 30 CHANGED BY PR\n" "Note 1. Again."))
+        (expect (plist-get note :commit)
+                :to-equal (pr-review-fixture-git worktree "rev-parse" "refs/pr-review/1/tip")))))
+
+  (it "stays outdated when e is answered no, or has no place at point"
+    (pr-review-fixture-with-environment
+      (pr-review-source-notes-test--visit worktree "edited.txt" 30)
+      (spy-on 'completing-read :and-call-fake
+              (lambda (_prompt choices &rest _)
+                (seq-find (lambda (choice) (string-prefix-p "1 " choice))
+                          (mapcar #'car choices))))
+      (spy-on 'y-or-n-p :and-return-value nil)
+      (call-interactively #'pr-review-note-edit)
+      (expect (pr-review-source-notes-test--compose-header)
+              :to-match "\\`Note on edited\\.txt:5-6\n")
+      (pr-review-source-notes-test--compose " Edited.")
+      (expect (pr-review-notes-get git-dir 1)
+              :to-equal (pr-review-source-notes-test--note
+                         1 "edited.txt" '(5 . 6) :outdated t :commit "0ld"
+                         :instruction "Note 1. Edited."))
+      ;; From the note's own section in the status buffer: no question.
+      (spy-calls-reset 'y-or-n-p)
+      (with-current-buffer (pr-review-status-fixture-show worktree)
+        (pr-review-status-fixture-goto
+         (car (oref (pr-review-status-fixture-section 'pr-review-notes) children)))
+        (pr-review-status-fixture-press "e"))
+      (expect 'y-or-n-p :not :to-have-been-called)
+      (pr-review-source-notes-test--compose " Twice.")
+      (expect (plist-get (pr-review-notes-get git-dir 1) :outdated) :to-be t))))
+
 (provide 'pr-review-source-notes-test)
 ;;; pr-review-source-notes-test.el ends here

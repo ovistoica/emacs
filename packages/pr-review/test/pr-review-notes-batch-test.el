@@ -166,7 +166,7 @@ Check that nothing still requires this namespace.
                     :instruction "Use `foo`:\n\n- one\n- two  \n")))
             :to-match (concat (regexp-quote "```\n\nUse `foo`:\n\n- one\n- two  \n") "\\'")))
 
-  (it "names the commit on each heading only when the notes' commits differ"
+  (it "names the commit only on the heading of an outdated note"
     (let* ((old "0123456789abcdef0123456789abcdef01234567")
            (same (pr-review-notes-batch-text
                   pr-review-notes-batch-test-facts
@@ -174,14 +174,18 @@ Check that nothing still requires this namespace.
                         (pr-review-notes-batch-test-note :id 2 :file "b.clj"))))
            (mixed (pr-review-notes-batch-text
                    pr-review-notes-batch-test-facts
-                   (list (pr-review-notes-batch-test-note :id 1 :file "a.clj" :commit old)
+                   (list (pr-review-notes-batch-test-note :id 1 :file "a.clj" :commit old
+                                                          :outdated t)
                          (pr-review-notes-batch-test-note :id 2 :file "b.clj")))))
       (expect same :not :to-match "@")
       (expect (pr-review-notes-batch-test-headings
-               (list (pr-review-notes-batch-test-note :id 1 :file "a.clj" :commit old)
-                     (pr-review-notes-batch-test-note :id 2 :file "b.clj")))
+               (list (pr-review-notes-batch-test-note :id 1 :file "a.clj" :commit old
+                                                      :outdated t)
+                     (pr-review-notes-batch-test-note :id 2 :file "b.clj")
+                     (pr-review-notes-batch-test-note :id 3 :file "c.clj" :commit old)))
               :to-equal '("### 1. `a.clj` L1 @ `0123456789ab`"
-                          "### 2. `b.clj` L1 @ `a1b2c3d4e5f6`"))
+                          "### 2. `b.clj` L1"
+                          "### 3. `c.clj` L1"))
       (expect mixed :to-match
               (regexp-quote (concat "Reviewed commit: `a1b2c3d4e5f6` (merge-base `0f9e8d7c6b5a`)\n"
                                     "Line numbers belong to the commit that each note names "
@@ -190,6 +194,16 @@ Check that nothing still requires this namespace.
               (regexp-quote (concat "checked out. Line numbers are those of the commit named on "
                                     "each note. If the file changed\nsince, find the code by its "
                                     "text; `git diff <commit> -- <file>` shows what moved.")))))
+
+  (it "says nothing of \"@\" when no note is outdated, whatever their commits"
+    (let ((text (pr-review-notes-batch-text
+                 pr-review-notes-batch-test-facts
+                 (list (pr-review-notes-batch-test-note
+                        :id 1 :file "a.clj" :commit "0123456789abcdef0123456789abcdef01234567")
+                       (pr-review-notes-batch-test-note :id 2 :file "b.clj")))))
+      (expect text :not :to-match "@")
+      (expect text :not :to-match "Line numbers belong")
+      (expect text :not :to-match "the commit named on each note")))
 
   (it "names no worktree path, only repository-relative paths"
     (let ((text (pr-review-notes-batch-text
