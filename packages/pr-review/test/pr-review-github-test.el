@@ -374,16 +374,25 @@ the answer through it."
             :to-throw 'user-error
             '("#7 is weird. pr-review knows only open, merged and closed pull requests.")))
 
-  (it "refuses a pull request from a fork, for now"
-    (expect (pr-review-host-check 'github "owner" "repo" 7
-                                  '(:state open :source-repository "someone/repo"
-                                           :from-fork t))
-            :to-throw 'user-error
-            '("#7 comes from the fork someone/repo. pr-review reviews only branches of owner/repo."))
-    (expect (pr-review-host-check 'github "owner" "repo" 7
-                                  '(:state open :source-repository nil :from-fork t))
-            :to-throw 'user-error
-            '("#7 comes from a fork that was deleted. pr-review reviews only branches of owner/repo.")))
+  (it "accepts a pull request from a fork, and from a fork that was deleted"
+    (dolist (state '(open merged closed))
+      (expect (pr-review-host-check 'github "owner" "repo" 7
+                                    (list :state state :source-repository "someone/repo"
+                                          :from-fork t))
+              :to-be nil)
+      (expect (pr-review-host-check 'github "owner" "repo" 7
+                                    (list :state state :source-repository nil :from-fork t))
+              :to-be nil)))
+
+  (it "fetches a pull request from a deleted fork from refs/pull of the base repository"
+    (expect (pr-review-host-fetch-refspecs
+             'github "owner" "repo" 7
+             (pr-review-github-pull-request-facts
+              "owner" "repo"
+              (pr-review-github-test--pull
+               '(head (ref . "fix") (sha . "f98599902f02d596e4df25a4ff03fb261ea124c0")
+                      (repo)))))
+            :to-equal '(:fetch-source "refs/pull/7/head" :fetch-destination nil)))
 
   (it "has the capabilities of the spec"
     (expect (pr-review-host-capabilities 'github)

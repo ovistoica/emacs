@@ -238,8 +238,10 @@ the pull request unstaged, in a Magit status buffer.  No branch and no
 remote-tracking ref of the clone moves.
 
 A new review is a peer review when someone else than the current user
-of the code host wrote the pull request, else an agent review.  With a
-prefix argument FLIP, it is the other kind.  FLIP does nothing on a
+of the code host wrote the pull request, else an agent review.  For the
+current user's own pull request from a fork, ask which kind, Agent
+review first.  With a prefix argument FLIP, it is the other kind, with
+no question.  FLIP does nothing on a
 review that exists; `pr-review-toggle-kind' changes its kind."
   (interactive (list (pr-review--read-review) current-prefix-arg))
   (if (consp link)
@@ -278,6 +280,15 @@ user id)."
           ((equal user author) 'agent)
           (t 'peer))))
 
+(defun pr-review--read-kind (id)
+  "Ask the kind of a new review of pull request ID; return `agent' or `peer'.
+Agent review is the default, so that `RET' takes it."
+  (if (equal (completing-read (format "Kind of review #%s: " id)
+                              '("Agent review" "Peer review") nil t nil nil "Agent review")
+             "Peer review")
+      'peer
+    'agent))
+
 (defun pr-review--open-new (host workspace repo id &optional flip)
   "Open a new review of pull request ID of WORKSPACE/REPO on the code HOST.
 The review stores HOST as :host, and the canonical link of the pull
@@ -285,7 +296,9 @@ request (see `pr-review-host-link'), whatever path, query or fragment
 the link typed by the user had.  It stores the kind of
 `pr-review--detect-kind' as :kind, or the other kind when FLIP is
 non-nil, and the remote that names the repository as :remote (see
-`pr-review-host-review-remote'); the review fetches from it."
+`pr-review-host-review-remote'); the review fetches from it.  The
+current user's own pull request from a fork (:from-fork of its facts)
+may be either kind: without FLIP, ask which, see `pr-review--read-kind'."
   (pr-review-git-check-version)
   (pr-review-magit-check-internals)
   (let* ((clone (pr-review-find-clone workspace repo host))
@@ -294,7 +307,10 @@ non-nil, and the remote that names the repository as :remote (see
     (setq facts (pr-review--fetch-facts host workspace repo id facts))
     (let* ((detected (pr-review--detect-kind host facts))
            (kind (let ((kind (if (eq detected 'unknown) 'agent detected)))
-                   (if flip (pr-review-git-other-kind kind) kind)))
+                   (cond (flip (pr-review-git-other-kind kind))
+                         ((and (eq detected 'agent) (plist-get facts :from-fork))
+                          (pr-review--read-kind id))
+                         (t kind))))
            (hint (and (eq detected 'unknown) (not flip)))
            (state (list :link (pr-review-host-link host workspace repo id)
                         :host host :kind kind

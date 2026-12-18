@@ -130,6 +130,70 @@ id 1.  FIELDS is an alist of top-level keys that replace those."
                           :kind)
                :to-be 'agent))))
 
+  (it "opens someone else's pull request from a fork as a peer review, and refreshes it"
+    (pr-review-fixture-with-environment
+     (let* ((pr-review-clone-directories nil)
+            (projectile-known-projects (list clone))
+            (agent (plist-get fixture :agent))
+            (head (lambda ()
+                    `(head (ref . "fix")
+                           (sha . ,(pr-review-fixture-git agent "rev-parse"
+                                                          pr-review-fixture-source))
+                           (repo (full_name . "someone/repo"))))))
+       (pr-review-github-open-test--serve
+        (lambda () (pr-review-github-open-test--pull fixture (funcall head))) 2)
+       (spy-on 'completing-read)
+       (pr-review-open pr-review-github-open-test--link)
+       (expect 'completing-read :not :to-have-been-called)
+       (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
+         (expect (plist-get state :kind) :to-be 'peer)
+         (expect (plist-get state :source) :to-equal "fix"))
+       (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+               :to-equal (pr-review-fixture-git agent "rev-parse" pr-review-fixture-source))
+       (pr-review-fixture-agent-push fixture 'commit-on-top)
+       (pr-review-github-open-test--push-pull-ref fixture)
+       (let ((default-directory worktree))
+         (pr-review-refresh))
+       (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+               :to-equal (pr-review-fixture-git agent "rev-parse" pr-review-fixture-source)))))
+
+  (it "asks the kind of the reviewer's own pull request from a deleted fork"
+    (pr-review-fixture-with-environment
+     (let* ((pr-review-clone-directories nil)
+            (projectile-known-projects (list clone))
+            (agent (plist-get fixture :agent))
+            (head `(head (ref . ,pr-review-fixture-source)
+                         (sha . ,(pr-review-fixture-git agent "rev-parse"
+                                                        pr-review-fixture-source))
+                         (repo))))
+       (pr-review-github-open-test--serve
+        (lambda () (pr-review-github-open-test--pull fixture head)) 1)
+       ;; RET takes the default.
+       (spy-on 'completing-read :and-call-fake
+               (lambda (_prompt _collection &optional _pred _require _initial _hist default)
+                 default))
+       (pr-review-open pr-review-github-open-test--link)
+       (expect (car (spy-calls-args-for 'completing-read 0)) :to-equal "Kind of review #1: ")
+       (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
+                          :kind)
+               :to-be 'agent)
+       (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
+               :to-equal (pr-review-fixture-git agent "rev-parse" pr-review-fixture-source))
+       ;; The implementing worktree is a worktree of the clone on the
+       ;; source branch, as for any pull request.
+       (expect (pr-review--implementing-worktree worktree)
+               :to-throw 'user-error
+               (list (format "No implementing worktree for %s" pr-review-fixture-source)))
+       (let ((implementing (expand-file-name "implementing" (plist-get fixture :root))))
+         (pr-review-fixture-git clone "worktree" "add" "-q" "-b" pr-review-fixture-source
+                                implementing "refs/pr-review/1/tip")
+         (with-temp-file (expand-file-name "edited.txt" implementing)
+           (insert "changed\n"))
+         (expect (pr-review--implementing-worktree worktree)
+                 :to-equal (file-name-as-directory implementing))
+         (expect (pr-review-implementing-check-text worktree)
+                 :to-equal "The implementing worktree has uncommitted changes.")))))
+
   (it "says in the background when the pull request has new commits"
     (pr-review-fixture-with-environment
      (let ((pr-review-clone-directories nil)

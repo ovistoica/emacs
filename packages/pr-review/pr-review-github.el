@@ -348,20 +348,6 @@ login of who merged it, or of who closed it, from ISSUE)."
 
 ;;;; Checks
 
-(defun pr-review-github--check-not-fork (workspace repo id facts)
-  "Signal a `user-error' when pull request ID of WORKSPACE/REPO is from a fork.
-FACTS are its facts, see `pr-review-github-pull-request-facts'.  A
-pull request whose fork was deleted is from a fork too."
-  (when (plist-get facts :from-fork)
-    (let ((source-repository (plist-get facts :source-repository)))
-      ;; These texts end with a period, so they go through "%s".
-      (user-error "%s" (format "#%s comes from %s. pr-review reviews only branches of %s/%s."
-                               id
-                               (if source-repository
-                                   (concat "the fork " source-repository)
-                                 "a fork that was deleted")
-                               workspace repo)))))
-
 (defun pr-review-github--check-state (id facts)
   "Signal a `user-error' when pull request ID is in no state pr-review knows.
 FACTS are its facts."
@@ -452,10 +438,11 @@ asynchronously; see `pr-review-host-pull-request'."
   "Return the id of the GitHub user, `.id' of `GET /user', a number."
   (alist-get 'id (pr-review-github--api "/user")))
 
-(cl-defmethod pr-review-host-check ((_host (eql github)) workspace repo id facts)
-  "Refuse pull request ID of WORKSPACE/REPO from a fork or in an unknown state.
-FACTS are its facts.  Pull requests from forks are refused for now."
-  (pr-review-github--check-not-fork workspace repo id facts)
+(cl-defmethod pr-review-host-check ((_host (eql github)) _workspace _repo id facts)
+  "Refuse pull request ID in a state pr-review does not know.
+FACTS are its facts.  A pull request from a fork, even a deleted one,
+is accepted: its source is fetched from `refs/pull/<id>/head' of the
+base repository."
   (pr-review-github--check-state id facts))
 
 (cl-defmethod pr-review-host-capabilities ((_host (eql github)))
