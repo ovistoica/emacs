@@ -84,7 +84,8 @@ It compares with the :author-id of the facts.  A failed read signals a
 (cl-defgeneric pr-review-host-check (host workspace repo id facts)
   "Signal a `user-error' when pull request ID of WORKSPACE/REPO is not reviewable.
 FACTS are its facts from HOST.  It runs before open and refresh: a pull
-request from a fork, or in a state pr-review does not know, is refused.")
+request in a state pr-review does not know is refused, and on a host
+that cannot fetch it (Bitbucket), a pull request from a fork.")
 
 (cl-defgeneric pr-review-host-fetch-refspecs (host workspace repo id facts)
   "Return what to fetch for pull request ID of WORKSPACE/REPO on HOST.

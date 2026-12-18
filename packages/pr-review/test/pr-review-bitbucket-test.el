@@ -248,6 +248,14 @@
     (expect (pr-review-host-current-user 'bitbucket) :to-equal "{u-1}")
     (expect 'pr-review-bitbucket--api :to-have-been-called-with "/user"))
 
+  (it "still refuses a pull request from a fork"
+    (expect (pr-review-host-check 'bitbucket "ohanainc" "kapital" 7
+                                  '(:state open :source-repository "someone/kapital"
+                                           :from-fork t))
+            :to-throw 'user-error
+            (list (concat "#7 comes from the fork someone/kapital. "
+                          "pr-review reviews only branches of ohanainc/kapital."))))
+
   (it "gives the facts of a pull request, with the author id"
     (spy-on 'pr-review-bitbucket--api
             :and-return-value '((state . "OPEN") (author (display_name . "A") (uuid . "{a}"))))
