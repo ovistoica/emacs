@@ -63,7 +63,7 @@ remote, whose URL names WORKSPACE/REPO.  When several match, ask with
                     (seq-filter #'pr-review-git-main-clone-p projects))))
          (clones (seq-sort-by #'pr-review--fetch-time-key #'>
                               (pr-review-host-choose-clones
-                               (or host (pr-review-host-of nil))
+                               (or host pr-review-host-default)
                                candidates workspace repo pr-review-clone-directories))))
     (pcase clones
       ('() (user-error "No local clone of %s/%s among Projectile projects" workspace repo))
@@ -823,22 +823,21 @@ callback: the facts of the pull request and nil, or nil and an error
 plist.  HOST is the code host, `bitbucket' when nil.  Nil means there
 is nothing to say: the pull request is open and its source commit is
 the reviewed commit."
-  (if error
-      (format "#%s: could not reach %s" id
-              (pr-review-host-name (or host (pr-review-host-of nil))))
-    (let* ((state (plist-get facts :state))
-           (hash (plist-get facts :source-hash))
-           (newer (not (and (stringp hash) (stringp reviewed)
-                            (string-prefix-p hash reviewed))))
-           (name (plist-get facts :closed-by)))
-      (if (memq state pr-review-host-closed-states)
-          (concat (format "#%s was %s" id
-                          (pr-review-host-state-name (or host (pr-review-host-of nil)) state))
-                  (when name (format " by %s" name))
-                  "."
-                  (when newer " Type R for its final version, C-c r f to finish."))
-        (when newer
-          (format "#%s has new commits. Type R to refresh." id))))))
+  (let ((host (or host pr-review-host-default)))
+    (if error
+        (format "#%s: could not reach %s" id (pr-review-host-name host))
+      (let* ((state (plist-get facts :state))
+             (hash (plist-get facts :source-hash))
+             (newer (not (and (stringp hash) (stringp reviewed)
+                              (string-prefix-p hash reviewed))))
+             (name (plist-get facts :closed-by)))
+        (if (memq state pr-review-host-closed-states)
+            (concat (format "#%s was %s" id (pr-review-host-state-name host state))
+                    (when name (format " by %s" name))
+                    "."
+                    (when newer " Type R for its final version, C-c r f to finish."))
+          (when newer
+            (format "#%s has new commits. Type R to refresh." id)))))))
 
 (defun pr-review--background-check (worktree)
   "Ask the code host in the background about the pull request of WORKTREE.
@@ -1186,7 +1185,7 @@ or a fragment after the id does not matter, another id does.  HOST is
 `bitbucket' when nil."
   (when-let* ((key key)
               (link link)
-              (host (or host (pr-review-host-of nil)))
+              (host (or host pr-review-host-default))
               (parsed (pr-review-host-parse-link host link))
               (canonical (pr-review-host-link host
                                               (plist-get parsed :workspace)
@@ -1526,13 +1525,14 @@ verdict was given.  A failed call to the code host signals a
                (if (= waiting 1) "stays" "stay")))
     outcome))
 
-(defun pr-review--verdict-choose (host state notes waiting step commit)
+(defun pr-review--verdict-choose (host state notes waiting step commit-fn)
   "Go on with the verdict on the pull request of STATE after the drafts STEP.
 HOST is its code host, NOTES the review's notes, WAITING the number of
 waiting draft comments.  STEP is `browser', `none' or `emacs', the
-answer of `pr-review--verdict-drafts-choice'.  COMMIT is a function
-of no argument that returns the reviewed commit.  Return the outcome
-of `pr-review-verdict-flow'."
+answer of `pr-review--verdict-drafts-choice'.  COMMIT-FN is a thunk, a
+function of no argument that returns the reviewed commit; it is called
+only when a verdict is given.  Return the outcome of
+`pr-review-verdict-flow'."
   (let ((id (plist-get state :id)))
     (pcase step
       ('browser
@@ -1558,7 +1558,7 @@ of `pr-review-verdict-flow'."
                 (message "#%s: no verdict" id)
                 'none)
                (t
-                (pr-review--verdict-give host state (funcall commit) verdict)
+                (pr-review--verdict-give host state (funcall commit-fn) verdict)
                 verdict)))))))
 
 ;;;###autoload

@@ -48,10 +48,16 @@ The Bitbucket adapter reads the API's states with it.  A `pr-review.eld'
 written before states were symbols stores these strings, so
 `pr-review-git-read-state' reads old state files with it too.")
 
+(defconst pr-review-host-default 'bitbucket
+  "The code host of a review that names none: Bitbucket.
+A `pr-review.eld' written before GitHub was a code host has no :host,
+and callers from that time pass no host; both mean Bitbucket.")
+
 (defun pr-review-host-of (state)
   "Return the code host of the review whose `pr-review.eld' is STATE.
-It is the symbol of :host; a review without it is a Bitbucket review."
-  (or (plist-get state :host) 'bitbucket))
+It is the symbol of :host; a review without it is a review on
+`pr-review-host-default'."
+  (or (plist-get state :host) pr-review-host-default))
 
 ;;;; The generics
 

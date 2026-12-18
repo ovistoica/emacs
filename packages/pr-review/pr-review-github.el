@@ -461,20 +461,22 @@ review, plus one when its body is not blank; 0 when there is none."
 (defun pr-review-github--place-fields (place names)
   "Return the fields that put a comment at PLACE, an alist.
 PLACE is a neutral place on a file of `pr-review-host-post-comment'.
-NAMES is the list of the field names for the line, the side, the
-first line, the first side and a comment on the whole file, and the
-value of the last.  Lines N to M give the line M on the side `RIGHT'
+NAMES is a plist of the field names of the request: :line, :side,
+:start-line and :start-side name the fields of a comment on lines,
+and :whole-file is the field of a comment on the whole file, a cons
+\(NAME . VALUE).  Lines N to M give the line M on the side `RIGHT'
 \(new) or `LEFT' (old), plus the first line N on the same side when N <
 M; a whole file gives its field alone."
-  (pcase-let* ((`(,line ,side ,start-line ,start-side ,subject ,file-value) names)
-               (first (plist-get place :first))
-               (last (plist-get place :last))
-               (side-value (if (eq (plist-get place :side) 'old) "LEFT" "RIGHT")))
+  (let ((first (plist-get place :first))
+        (last (plist-get place :last))
+        (side-value (if (eq (plist-get place :side) 'old) "LEFT" "RIGHT")))
     (if last
-        (append (list (cons line last) (cons side side-value))
+        (append (list (cons (plist-get names :line) last)
+                      (cons (plist-get names :side) side-value))
                 (when (and first (< first last))
-                  (list (cons start-line first) (cons start-side side-value))))
-      (list (cons subject file-value)))))
+                  (list (cons (plist-get names :start-line) first)
+                        (cons (plist-get names :start-side) side-value))))
+      (list (plist-get names :whole-file)))))
 
 (defun pr-review-github-comment-request (commit place body)
   "Return the JSON object that publishes a comment with BODY at PLACE.
@@ -487,7 +489,8 @@ is the body of `POST /repos/<owner>/<repo>/pulls/<n>/comments':
           (when commit (list (cons 'commit_id commit)))
           (list (cons 'path (plist-get place :file)))
           (pr-review-github--place-fields
-           place '(line side start_line start_side subject_type "file"))))
+           place '( :line line :side side :start-line start_line :start-side start_side
+                    :whole-file (subject_type . "file")))))
 
 (defun pr-review-github-thread-input (review place body)
   "Return the input of `addPullRequestReviewThread' for BODY at PLACE.
@@ -499,7 +502,8 @@ This function is pure."
   (append (list (cons 'pullRequestReviewId review) (cons 'body body)
                 (cons 'path (plist-get place :file)))
           (pr-review-github--place-fields
-           place '(line side startLine startSide subjectType "FILE"))))
+           place '( :line line :side side :start-line startLine :start-side startSide
+                    :whole-file (subjectType . "FILE")))))
 
 (defun pr-review-github--post-draft (workspace repo id commit place body)
   "Add a draft with BODY at PLACE to the pending review of pull request ID.
