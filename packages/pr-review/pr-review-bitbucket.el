@@ -410,9 +410,11 @@ synchronous.  A failure signals `pr-review-bitbucket-error'."
   '((approve . "approve") (request-changes . "request-changes") (close . "decline"))
   "The last part of the API path of each verdict Bitbucket has.")
 
-(cl-defmethod pr-review-host-verdict ((_host (eql bitbucket)) workspace repo id verdict)
+(cl-defmethod pr-review-host-verdict ((_host (eql bitbucket)) workspace repo id _commit
+                                      verdict)
   "Give VERDICT on pull request ID of WORKSPACE/REPO.
-VERDICT is `approve', `request-changes' or `close'.  The call is
+VERDICT is `approve', `request-changes' or `close'; the reviewed commit
+is not used.  The call is
 `POST /repositories/<ws>/<repo>/pullrequests/<id>/<call>', with CALL
 `approve', `request-changes' or `decline', synchronous, with no body.
 Bitbucket has no verdict `comment'.  A failure signals

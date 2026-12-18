@@ -6,8 +6,8 @@
 ;; `pr-review-host', for github.com.  Parsing a pull request link,
 ;; choosing the clone, every `gh' call, the facts of a pull request, the
 ;; fork and state checks, what to fetch, posting comments (drafts go into
-;; the reviewer's pending review), and the sorting of `gh' and fetch
-;; errors into kinds.  `gh' runs only through
+;; the reviewer's pending review), the verdict (which submits the pending
+;; review), and the sorting of `gh' and fetch errors into kinds.  `gh' runs only through
 ;; `pr-review-github--api'.
 
 ;;; Code:
@@ -578,15 +578,55 @@ add, signal `pr-review-github-error'."
       (pr-review-github--post-draft workspace repo id commit place body)
     (pr-review-github--post-published workspace repo id commit place body)))
 
-;;;; Not yet on GitHub
+;;;; Verdict
 
-(defun pr-review-github--not-yet (what)
-  "Signal a `user-error' that WHAT is not supported on GitHub yet."
-  (user-error "%s is not supported on GitHub yet" what))
+;; A verdict submits the reviewer's pending review, which publishes its
+;; drafts.  No body is sent: the pending review keeps the body its
+;; General notes gave it, and GitHub accepts `COMMENT' with comments and
+;; an empty body (facts.md, live check 4).
 
-(cl-defmethod pr-review-host-verdict ((_host (eql github)) _workspace _repo _id _verdict)
-  "Refuse to give a verdict: verdicts on GitHub are not supported yet."
-  (pr-review-github--not-yet "Giving a verdict"))
+(defconst pr-review-github--verdict-events
+  '((approve . "APPROVE") (request-changes . "REQUEST_CHANGES") (comment . "COMMENT"))
+  "The review event of each verdict that submits a review.")
+
+(defun pr-review-github-verdict-request (workspace repo id commit verdict review)
+  "Return the call that gives VERDICT on pull request ID of WORKSPACE/REPO.
+VERDICT is `approve', `request-changes', `comment' or `close'.  REVIEW
+is the `fullDatabaseId' of the reviewer's pending review, or nil when
+there is none; COMMIT is the reviewed commit, or nil.  The value is the
+plist (:method METHOD :path PATH :body BODY), BODY an alist for
+`json-serialize'.  With REVIEW, the pending review is submitted with
+the verdict's event; without, a review is made at COMMIT with it.
+`close' sets the pull request's state to closed.  This function is
+pure."
+  (let ((pull (format "/repos/%s/%s/pulls/%s" workspace repo id)))
+    (if (eq verdict 'close)
+        (list :method "PATCH" :path pull :body '((state . "closed")))
+      (let ((event (or (alist-get verdict pr-review-github--verdict-events)
+                       (error "GitHub has no verdict %S" verdict))))
+        (if review
+            (list :method "POST" :path (format "%s/reviews/%s/events" pull review)
+                  :body (list (cons 'event event)))
+          (list :method "POST" :path (concat pull "/reviews")
+                :body (append (when commit (list (cons 'commit_id commit)))
+                              (list (cons 'event event)))))))))
+
+(cl-defmethod pr-review-host-verdict ((_host (eql github)) workspace repo id commit verdict)
+  "Give VERDICT on pull request ID of WORKSPACE/REPO.
+VERDICT is `approve', `request-changes', `comment' or `close'; COMMIT
+the reviewed commit.  A verdict other than `close' submits the
+reviewer's pending review, which publishes its drafts, or makes a
+review at COMMIT when none is pending.  `close' closes the pull
+request and leaves the drafts pending.  See
+`pr-review-github-verdict-request'.  The calls are synchronous.  A
+failure, such as GitHub's refusal of an approval of one's own pull
+request, signals `pr-review-github-error' with GitHub's text."
+  (let* ((review (unless (eq verdict 'close)
+                   (pr-review-github--get (pr-review-github-pending-review workspace repo id)
+                                          'fullDatabaseId)))
+         (request (pr-review-github-verdict-request workspace repo id commit verdict review)))
+    (pr-review-github--api (plist-get request :path) nil (plist-get request :method)
+                           (json-serialize (plist-get request :body)))))
 
 ;;;; The adapter
 

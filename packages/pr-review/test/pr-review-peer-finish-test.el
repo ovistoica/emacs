@@ -121,6 +121,17 @@ FIELDS go to `pr-review-fake-host-setup'."
       (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(approve))
       (expect (file-exists-p worktree) :not :to-be-truthy)))
 
+  (it "gives the verdict about the reviewed commit, read from the clone when the worktree is gone"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-peer-finish-test--open fixture 'peer))
+      (let ((tip (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip"))
+            (git-dir (pr-review-git-dir worktree)))
+        (delete-directory worktree t)
+        (expect (pr-review-finish-review (list :git-dir git-dir :worktree worktree))
+                :to-equal worktree)
+        (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(approve))
+        (expect (plist-get pr-review-fake-host :verdict-commits) :to-equal (list tip)))))
+
   (it "finishes without a verdict call on No verdict"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-peer-finish-test--open fixture 'peer)

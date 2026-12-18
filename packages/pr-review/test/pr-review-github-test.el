@@ -401,12 +401,90 @@ the answer through it."
   (it "offers GitHub's verdicts"
     (expect (mapcar (lambda (verdict) (plist-get verdict :label))
                     (pr-review-host-verdicts 'github))
-            :to-equal '("Approve" "Request changes" "Comment" "Close")))
+            :to-equal '("Approve" "Request changes" "Comment" "Close"))))
 
-  (it "does not give a verdict yet"
-    (spy-on 'pr-review-github--api)
-    (expect (pr-review-host-verdict 'github "owner" "repo" 7 'approve) :to-throw 'user-error)
-    (expect 'pr-review-github--api :not :to-have-been-called)))
+;;;; Verdict
+
+(defconst pr-review-github-test--reviewed "f98599902f02d596e4df25a4ff03fb261ea124c0"
+  "The reviewed commit of the verdict tests.")
+
+(describe "pr-review-github-verdict-request"
+  (it "submits the pending review with the verdict's event and no body"
+    (dolist (case '((approve "APPROVE") (request-changes "REQUEST_CHANGES")
+                    (comment "COMMENT")))
+      (expect (pr-review-github-verdict-request "owner" "repo" 7 pr-review-github-test--reviewed
+                                                (car case) "3591234567")
+              :to-equal `(:method "POST"
+                                  :path "/repos/owner/repo/pulls/7/reviews/3591234567/events"
+                                  :body ((event . ,(cadr case)))))))
+
+  (it "creates a review at the reviewed commit when none is pending"
+    (dolist (case '((approve "APPROVE") (request-changes "REQUEST_CHANGES")
+                    (comment "COMMENT")))
+      (expect (pr-review-github-verdict-request "owner" "repo" 7 pr-review-github-test--reviewed
+                                                (car case) nil)
+              :to-equal `(:method "POST" :path "/repos/owner/repo/pulls/7/reviews"
+                                  :body ((commit_id . ,pr-review-github-test--reviewed)
+                                         (event . ,(cadr case))))))
+    (expect (pr-review-github-verdict-request "owner" "repo" 7 nil 'approve nil)
+            :to-equal '(:method "POST" :path "/repos/owner/repo/pulls/7/reviews"
+                                :body ((event . "APPROVE")))))
+
+  (it "closes the pull request, whether a review is pending or not"
+    (dolist (review '("3591234567" nil))
+      (expect (pr-review-github-verdict-request "owner" "repo" 7 pr-review-github-test--reviewed
+                                                'close review)
+              :to-equal '(:method "PATCH" :path "/repos/owner/repo/pulls/7"
+                                  :body ((state . "closed")))))))
+
+(describe "Giving a verdict on GitHub"
+  (it "submits the pending review with the verdict's event, which publishes its drafts"
+    (dolist (case '((approve "APPROVE") (request-changes "REQUEST_CHANGES")
+                    (comment "COMMENT")))
+      (pr-review-github-test--answer
+       "reviews" (pr-review-github-test--pending "General." 3)
+       "/repos/owner/repo/pulls/7/reviews/3591234567/events" '((state . "COMMENTED")))
+      (pr-review-host-verdict 'github "owner" "repo" 7 pr-review-github-test--reviewed
+                              (car case))
+      (expect (pr-review-github-test--calls)
+              :to-equal `(("reviews" "POST" ((owner . "owner") (repo . "repo") (number . 7)))
+                          ("/repos/owner/repo/pulls/7/reviews/3591234567/events" "POST"
+                           ((event . ,(cadr case))))))))
+
+  (it "makes a review at the reviewed commit when none is pending"
+    (dolist (case '((approve "APPROVE") (request-changes "REQUEST_CHANGES")))
+      (pr-review-github-test--answer
+       "reviews" (pr-review-github-test--pending)
+       "/repos/owner/repo/pulls/7/reviews" '((state . "APPROVED")))
+      (pr-review-host-verdict 'github "owner" "repo" 7 pr-review-github-test--reviewed
+                              (car case))
+      (expect (cadr (pr-review-github-test--calls))
+              :to-equal `("/repos/owner/repo/pulls/7/reviews" "POST"
+                          ((commit_id . ,pr-review-github-test--reviewed)
+                           (event . ,(cadr case)))))))
+
+  (it "closes the pull request and leaves the drafts pending"
+    (pr-review-github-test--answer "/repos/owner/repo/pulls/7" '((state . "closed")))
+    (pr-review-host-verdict 'github "owner" "repo" 7 pr-review-github-test--reviewed 'close)
+    (expect (pr-review-github-test--calls)
+            :to-equal '(("/repos/owner/repo/pulls/7" "PATCH" ((state . "closed"))))))
+
+  (it "lets GitHub's refusal reach the user, as on the reviewer's own pull request"
+    (spy-on 'pr-review-github--api
+            :and-call-fake
+            (lambda (path &rest _)
+              (if (equal path "graphql")
+                  (pr-review-github-test--pending "" 1)
+                (signal 'pr-review-github-error
+                        (list :kind 'other :err (pr-review-github-test--failure 'own-422)
+                              :path path)))))
+    (expect (pr-review-host-verdict 'github "owner" "repo" 7 pr-review-github-test--reviewed
+                                    'approve)
+            :to-throw 'pr-review-github-error
+            `(:kind other
+                    :err ,(concat "gh: Unprocessable Entity (HTTP 422): Could not approve for "
+                                  "pull request review. Can not approve your own pull request")
+                    :path "/repos/owner/repo/pulls/7/reviews/3591234567/events"))))
 
 ;;;; Posting
 

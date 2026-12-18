@@ -1456,14 +1456,15 @@ Return `browser', `emacs' or `none'."
                   (mapcar #'car pr-review-verdict-draft-choices) nil t nil nil default)))
     (cdr (assoc answer pr-review-verdict-draft-choices))))
 
-(defun pr-review--verdict-give (host state verdict)
+(defun pr-review--verdict-give (host state commit verdict)
   "Give VERDICT on the pull request of the review whose state is STATE.
-HOST is its code host.  A failed call is a `user-error' with the host's
-message; see `pr-review-host-error-message'."
+HOST is its code host, COMMIT the reviewed commit.  A failed call is a
+`user-error' with the host's message; see
+`pr-review-host-error-message'."
   (let ((id (plist-get state :id)))
     (condition-case err
         (pr-review-host-verdict host (plist-get state :workspace) (plist-get state :repo)
-                                id verdict)
+                                id commit verdict)
       (pr-review-host-error
        (pr-review--host-error host id "verdict" (plist-get (cdr err) :err))))
     (message "#%s %s" id (pr-review-verdict-report (pr-review-host-verdicts host) verdict))))
@@ -1501,7 +1502,16 @@ verdict was given.  A failed call to the code host signals a
          (step (if (and (> waiting 0) (not publishes))
                    (pr-review--verdict-drafts-choice host waiting)
                  'emacs))
-         (outcome (pr-review--verdict-choose host state notes waiting step)))
+         (outcome (pr-review--verdict-choose host state notes waiting step
+                                             (lambda ()
+                                               ;; The refs are shared, so the clone
+                                               ;; reads them when the worktree is gone.
+                                               (pr-review--reviewed-commit
+                                                (if (file-directory-p
+                                                     (or (plist-get review :worktree) ""))
+                                                    review
+                                                  (list :git-dir git-dir
+                                                        :worktree (plist-get state :clone))))))))
     (when (and publishes (not (memq outcome '(none browser close))))
       (pr-review-notes-mark-drafts-published git-dir))
     (when (and (eq outcome 'none) (> waiting 0))
@@ -1509,12 +1519,13 @@ verdict was given.  A failed call to the code host signals a
                (if (= waiting 1) "stays" "stay")))
     outcome))
 
-(defun pr-review--verdict-choose (host state notes waiting step)
+(defun pr-review--verdict-choose (host state notes waiting step commit)
   "Go on with the verdict on the pull request of STATE after the drafts STEP.
 HOST is its code host, NOTES the review's notes, WAITING the number of
 waiting draft comments.  STEP is `browser', `none' or `emacs', the
-answer of `pr-review--verdict-drafts-choice'.  Return the outcome of
-`pr-review-verdict-flow'."
+answer of `pr-review--verdict-drafts-choice'.  COMMIT is a function
+of no argument that returns the reviewed commit.  Return the outcome
+of `pr-review-verdict-flow'."
   (let ((id (plist-get state :id)))
     (pcase step
       ('browser
@@ -1540,16 +1551,18 @@ answer of `pr-review--verdict-drafts-choice'.  Return the outcome of
                 (message "#%s: no verdict" id)
                 'none)
                (t
-                (pr-review--verdict-give host state verdict)
+                (pr-review--verdict-give host state (funcall commit) verdict)
                 verdict)))))))
 
 ;;;###autoload
 (defun pr-review-verdict ()
-  "Approve, request changes on or decline the pull request of this review.
-Only in a peer review, and only for an open pull request: a merged or
-declined one has no verdict.  When draft comments of this review
-wait, offer the browser first: the code host may publish them only
-there.  See `pr-review-verdict-flow'."
+  "Give one of the code host's verdicts on the pull request of this review.
+Such as approve, request changes, comment or close.  Only in a peer
+review, and only for an open pull request: a merged or closed one has
+no verdict.  On a code host that publishes draft comments with a
+verdict, such as GitHub, the verdict publishes them; on one that does
+not, such as Bitbucket, offer the browser first when they wait.  See
+`pr-review-verdict-flow'."
   (interactive)
   (let* ((review (pr-review--current-review))
          (state (pr-review--chat-state review)))

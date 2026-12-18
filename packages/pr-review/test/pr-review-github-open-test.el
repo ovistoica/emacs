@@ -90,6 +90,33 @@ non-nil, else no pending review."
       (let ((nodes (when pending (list pr-review-github-open-test--pending))))
         `((data (repository (pullRequest (id . "PR_node") (reviews (nodes ,@nodes)))))))))))
 
+(defun pr-review-github-open-test--add-draft (git-dir)
+  "Add a note to the review of GIT-DIR, posted as a draft that waits on GitHub."
+  (let ((note (pr-review-notes-add git-dir '(:origin general :instruction "Overall fine."))))
+    (pr-review-notes-mark-one-sent
+     git-dir (plist-get note :id) (list :batch 1 :number 1 :time "2026-12-18T10:00:00+02:00"
+                      :target 'github :target-title "GitHub (drafts)"
+                      :comment-id "3591230000"
+                      :comment-link "https://github.com/fixture/repo/pull/1" :pending t))))
+
+(defun pr-review-github-open-test--spy-api (pull pending rest)
+  "Make `pr-review-github--api' answer a verdict's calls.
+`GET .../pulls/1' answers PULL; the pending review query answers
+`pr-review-github-open-test--pending' when PENDING is non-nil, else
+none.  Another REST call is passed to REST as (PATH METHOD BODY), and
+REST's value is the answer; a mutation is an error."
+  (spy-on 'pr-review-github--api
+          :and-call-fake
+          (lambda (path &optional _callback method body)
+            (cond ((equal path "graphql")
+                   (let ((json (json-parse-string body :object-type 'alist)))
+                     (pr-review-github-open-test--answer-graphql
+                      (alist-get 'query json) (alist-get 'variables json)
+                      (lambda (variables) (error "Unexpected mutation %S" variables))
+                      pending)))
+                  ((and (equal path "/repos/fixture/repo/pulls/1") (null method)) pull)
+                  (t (funcall rest (list path method body)))))))
+
 (describe "A GitHub pull request"
   :var (fixture clone worktree)
   (before-each
@@ -315,6 +342,98 @@ non-nil, else no pending review."
                  (list (concat "#1 has 1 draft comment waiting on GitHub. Post as drafts,"
                                " or publish them with C-c r V, Comment."))))
        (expect mutations :to-be nil))))
+
+  (it "publishes the waiting drafts with Comment at finish, then removes the worktree"
+    (pr-review-fixture-with-environment
+     (let ((pr-review-clone-directories nil)
+           (projectile-known-projects (list clone))
+           (pull (pr-review-github-open-test--pull fixture)))
+       (pr-review-github-open-test--serve (lambda () pull) 2)
+       (pr-review-open pr-review-github-open-test--link)
+       (let ((git-dir (pr-review-git-dir worktree))
+             (rest nil))
+         (pr-review-github-open-test--add-draft git-dir)
+         (spy-on 'yes-or-no-p :and-return-value t)
+         (spy-on 'completing-read :and-return-value "Comment")
+         (spy-on 'display-warning)
+         (pr-review-github-open-test--spy-api pull t (lambda (call) (push call rest)))
+         (expect (pr-review-finish-review (list :git-dir git-dir :worktree worktree))
+                 :to-equal (file-name-as-directory worktree))
+         (expect rest :to-equal
+                 '(("/repos/fixture/repo/pulls/1/reviews/3591230000/events" "POST"
+                    "{\"event\":\"COMMENT\"}")))
+         (expect (file-directory-p worktree) :to-be nil)
+         (expect 'message :to-have-been-called-with "#%s %s" 1 "commented")))))
+
+  (it "keeps the worktree when GitHub refuses the verdict at finish"
+    (pr-review-fixture-with-environment
+     (let ((pr-review-clone-directories nil)
+           (projectile-known-projects (list clone))
+           (pull (pr-review-github-open-test--pull fixture)))
+       (pr-review-github-open-test--serve (lambda () pull) 2)
+       (pr-review-open pr-review-github-open-test--link)
+       (let ((git-dir (pr-review-git-dir worktree)))
+         (pr-review-github-open-test--add-draft git-dir)
+         (spy-on 'yes-or-no-p :and-return-value t)
+         (spy-on 'completing-read :and-return-value "Approve")
+         (pr-review-github-open-test--spy-api
+          pull t (lambda (call)
+                   (signal 'pr-review-github-error
+                           (list :kind 'other
+                                 :err (concat "gh: Unprocessable Entity (HTTP 422): Could not"
+                                              " approve for pull request review. Can not"
+                                              " approve your own pull request")
+                                 :path (car call)))))
+         (expect (pr-review-finish-review (list :git-dir git-dir :worktree worktree))
+                 :to-throw 'user-error
+                 (list (concat "#1: verdict failed: gh: Unprocessable Entity (HTTP 422):"
+                               " Could not approve for pull request review. Can not approve"
+                               " your own pull request")))
+         (expect (file-directory-p worktree) :to-be-truthy)
+         (expect (plist-get (plist-get (car (plist-get (pr-review-notes-read git-dir) :notes))
+                                       :sent)
+                            :pending)
+                 :to-be t)))))
+
+  (it "publishes the waiting drafts with C-c r V, Comment, and marks them published"
+    (pr-review-fixture-with-environment
+     (let ((pr-review-clone-directories nil)
+           (projectile-known-projects (list clone))
+           (pull (pr-review-github-open-test--pull fixture))
+           (rest nil))
+       (pr-review-github-open-test--serve (lambda () pull) 2)
+       (pr-review-open pr-review-github-open-test--link)
+       (let ((git-dir (pr-review-git-dir worktree)))
+         (pr-review-github-open-test--add-draft git-dir)
+         (spy-on 'completing-read :and-return-value "Comment")
+         (pr-review-github-open-test--spy-api pull t (lambda (call) (push call rest)))
+         (let ((default-directory worktree))
+           (expect (pr-review-verdict) :to-be 'comment))
+         (expect rest :to-equal
+                 '(("/repos/fixture/repo/pulls/1/reviews/3591230000/events" "POST"
+                    "{\"event\":\"COMMENT\"}")))
+         (let ((sent (plist-get (car (plist-get (pr-review-notes-read git-dir) :notes))
+                                :sent)))
+           (expect (plist-get sent :comment-id) :to-equal "3591230000")
+           (expect (plist-get sent :pending) :to-be nil))))))
+
+  (it "approves at the reviewed commit with C-c r V when no review is pending"
+    (pr-review-fixture-with-environment
+     (let ((pr-review-clone-directories nil)
+           (projectile-known-projects (list clone))
+           (pull (pr-review-github-open-test--pull fixture))
+           (rest nil))
+       (pr-review-github-open-test--serve (lambda () pull) 2)
+       (pr-review-open pr-review-github-open-test--link)
+       (spy-on 'completing-read :and-return-value "Approve")
+       (pr-review-github-open-test--spy-api pull nil (lambda (call) (push call rest)))
+       (let ((default-directory worktree))
+         (pr-review-verdict))
+       (expect rest :to-equal
+               `(("/repos/fixture/repo/pulls/1/reviews" "POST"
+                  ,(format "{\"commit_id\":\"%s\",\"event\":\"APPROVE\"}"
+                           (pr-review-fixture-git clone "rev-parse"
+                                                  "refs/pr-review/1/tip"))))))))
 
   (it "opens a closed pull request as GitHub last showed it"
     (pr-review-fixture-with-environment

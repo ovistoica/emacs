@@ -116,11 +116,13 @@ choice, TEXT the report after `#N ', such as \"approved\".  :confirm,
 when present, is a `yes-or-no-p' question asked before the verdict,
 with %s for the id of the pull request.")
 
-(cl-defgeneric pr-review-host-verdict (host workspace repo id verdict)
+(cl-defgeneric pr-review-host-verdict (host workspace repo id commit verdict)
   "Give VERDICT on pull request ID of WORKSPACE/REPO on HOST.
 VERDICT is `approve', `request-changes', `comment' (publish the draft
 comments with no decision) or `close' (close it unmerged); a host
-offers those of `pr-review-host-verdicts'.  The value is not used.  A
+offers those of `pr-review-host-verdicts'.  COMMIT is the full SHA of
+the reviewed commit, the one the verdict is about, or nil when it is
+unknown; a host may ignore it.  The value is not used.  A
 failure signals a `pr-review-host-error' with the data
 \(:kind KIND :err TEXT :path WHAT).")
 

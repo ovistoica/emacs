@@ -24,7 +24,8 @@ facts plist of its pull request, :user the id of the current user and
 
 A verdict is recorded in :verdicts, oldest first, as the symbol
 `approve', `request-changes', `comment' or `close'; a failed one
-records nothing.  :offered-verdicts is the list of
+records nothing; :verdict-commits gets the reviewed commit of each
+verdict.  :offered-verdicts is the list of
 `pr-review-host-verdicts'; by default Approve, Request changes and
 Decline (`close', with a question), as Bitbucket's.  :capabilities is
 the plist of `pr-review-host-capabilities', such as (:publish-drafts t
@@ -160,13 +161,18 @@ See `pr-review-fake-host' for the switches."
   "Return the :waiting-drafts of `pr-review-fake-host'."
   (plist-get pr-review-fake-host :waiting-drafts))
 
-(cl-defmethod pr-review-host-verdict ((_host (eql fake)) _workspace _repo _id verdict)
-  "Record VERDICT in :verdicts, or fail when `verdict' is in :fail."
+(cl-defmethod pr-review-host-verdict ((_host (eql fake)) _workspace _repo _id commit verdict)
+  "Record VERDICT in :verdicts, or fail when `verdict' is in :fail.
+COMMIT, the reviewed commit, is recorded in :verdict-commits."
   (when (pr-review-fake-host--fails-p 'verdict)
     (signal 'pr-review-fake-host-error (pr-review-fake-host--error 'verdict)))
   (setq pr-review-fake-host
         (plist-put pr-review-fake-host :verdicts
-                   (append (plist-get pr-review-fake-host :verdicts) (list verdict)))))
+                   (append (plist-get pr-review-fake-host :verdicts) (list verdict))))
+  (setq pr-review-fake-host
+        (plist-put pr-review-fake-host :verdict-commits
+                   (append (plist-get pr-review-fake-host :verdict-commits)
+                           (list commit)))))
 
 (cl-defmethod pr-review-host-capabilities ((_host (eql fake)))
   "Return the :capabilities of `pr-review-fake-host'."
