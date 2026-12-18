@@ -121,6 +121,19 @@ FIELDS go to `pr-review-fake-host-setup'."
       (expect (plist-get pr-review-fake-host :verdicts) :to-equal '(approve))
       (expect (file-exists-p worktree) :not :to-be-truthy)))
 
+  (it "keeps the worktree when counting the waiting drafts fails"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-peer-finish-test--open
+                      fixture 'peer :capabilities '(:publish-drafts t)
+                      :fail '(waiting-drafts)))
+      (expect (pr-review-peer-finish-test--finish worktree)
+              :to-throw 'user-error
+              '("#1: Fake request failed on the fake host: fake waiting-drafts failed"))
+      (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)
+      (expect (file-exists-p worktree) :to-be-truthy)
+      (expect (pr-review-git-read-state (pr-review-git-state-file worktree)) :to-be-truthy)
+      (expect (length (pr-review-peer-finish-test--refs clone)) :to-equal 3)))
+
   (it "gives the verdict about the reviewed commit, read from the clone when the worktree is gone"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-peer-finish-test--open fixture 'peer))

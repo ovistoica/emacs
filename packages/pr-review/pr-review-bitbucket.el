@@ -132,20 +132,15 @@ request's) and :closed-by (the name of who merged or declined it)."
           :source-hash (funcall get 'source 'commit 'hash)
           :destination-hash (funcall get 'destination 'commit 'hash)
           :source-repository source-repository
-          :from-fork (not (equal (and source-repository (downcase source-repository))
-                                 (and repository (downcase repository))))
+          :from-fork (pr-review-host-from-fork-p source-repository repository)
           :closed-by (funcall get 'closed_by 'display_name))))
 
 (defun pr-review-bitbucket--state (state)
   "Return the facts' :state for STATE, the `state' of the API.
-`OPEN', `MERGED' and `DECLINED' are `open', `merged' and `closed'.
-Another, such as `SUPERSEDED', stays the string, which
-`pr-review-bitbucket--check-state' refuses."
-  (pcase state
-    ("OPEN" 'open)
-    ("MERGED" 'merged)
-    ("DECLINED" 'closed)
-    (_ state)))
+`OPEN', `MERGED' and `DECLINED' are `open', `merged' and `closed'; see
+`pr-review-host-bitbucket-states'.  Another, such as `SUPERSEDED',
+stays the string, which `pr-review-host-check-state' refuses."
+  (alist-get state pr-review-host-bitbucket-states state nil #'equal))
 
 ;;;; bkt
 
@@ -309,14 +304,6 @@ FACTS are its facts, see `pr-review-bitbucket-pull-request-facts'."
                                id source-repository
                                (format "pr-review reviews only branches of %s." full-name))))))
 
-(defun pr-review-bitbucket--check-state (id facts)
-  "Signal a `user-error' when pull request ID is in no state pr-review knows.
-FACTS are its facts."
-  (let ((state (plist-get facts :state)))
-    (unless (memq state (cons 'open pr-review-host-closed-states))
-      (user-error "%s" (format "#%s is %s. pr-review knows only open, merged and declined %s"
-                               id state "pull requests.")))))
-
 ;;;; Merged and declined pull requests
 
 ;; An open pull request is fetched by its branch names.  A merged or
@@ -331,7 +318,7 @@ FACTS are its facts."
 ;; serves any commit by full SHA (facts.md), so this SHA fetch would
 ;; serve it with no extra code.  Not tried on Bitbucket (no such pull
 ;; request to try); the spec refuses it anyway, in
-;; `pr-review-bitbucket--check-state'.
+;; the `pr-review-host-check' of Bitbucket.
 
 (cl-defmethod pr-review-host-fetch-refspecs ((_host (eql bitbucket)) workspace repo id facts)
   "Return what to fetch for pull request ID of WORKSPACE/REPO, or nil.
@@ -464,7 +451,7 @@ CALLBACK, read asynchronously; see `pr-review-host-pull-request'."
   "Refuse pull request ID of WORKSPACE/REPO from a fork or in an unknown state.
 FACTS are its facts."
   (pr-review-bitbucket--check-not-fork workspace repo id facts)
-  (pr-review-bitbucket--check-state id facts))
+  (pr-review-host-check-state 'bitbucket id facts))
 
 ;; Open check 2 of the peer review spec: the public API has no call that
 ;; publishes draft comments; "Finish review" in the browser does.
@@ -474,7 +461,7 @@ A verdict does not publish drafts, and waiting drafts do not block a
 published comment."
   (list :publish-drafts nil :drafts-block-publishing nil))
 
-;; A pending comment is visible only to its author, and the API has no
+;; A draft comment is visible only to its author, and the API has no
 ;; list of them.
 (cl-defmethod pr-review-host-waiting-drafts ((_host (eql bitbucket)) _workspace _repo _id)
   "Return nil: Bitbucket cannot tell how many draft comments wait."

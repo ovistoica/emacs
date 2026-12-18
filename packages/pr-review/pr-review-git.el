@@ -144,21 +144,17 @@ Nil when git fails; the failure is in the log."
       (prin1 state (current-buffer))
       (insert "\n"))))
 
-(defconst pr-review-git--old-states '(("OPEN" . open) ("MERGED" . merged) ("DECLINED" . closed))
-  "Alist from the string :state of an old `pr-review.eld' to its symbol.
-A state file written before states were symbols stores Bitbucket's
-strings.")
-
 (defun pr-review-git-read-state (file)
   "Return the plist that FILE holds.
-A string :state of an old `pr-review.eld' reads as its symbol; see
-`pr-review-git--old-states'."
+A string :state of an old `pr-review.eld' reads as its symbol: such a
+state file was written before states were symbols, and stores
+Bitbucket's strings; see `pr-review-host-bitbucket-states'."
   (let ((plist (with-temp-buffer
                  (let ((coding-system-for-read 'utf-8-unix))
                    (insert-file-contents file))
                  (read (current-buffer)))))
     (if-let* ((old (and (keywordp (car-safe plist))
-                        (assoc (plist-get plist :state) pr-review-git--old-states))))
+                        (assoc (plist-get plist :state) pr-review-host-bitbucket-states))))
         (plist-put plist :state (cdr old))
       plist)))
 

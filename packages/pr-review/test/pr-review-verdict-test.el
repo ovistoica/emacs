@@ -217,6 +217,16 @@ FIELDS go to `pr-review-fake-host-setup'."
               '("#1: verdict failed on the fake host: fake verdict failed"))
       (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)))
 
+  (it "gives a user-error with the host's message when counting the drafts fails"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-verdict-test--open
+                      fixture :capabilities '(:publish-drafts t) :fail '(waiting-drafts)))
+      (expect (pr-review-verdict-test--run worktree)
+              :to-throw 'user-error
+              '("#1: Fake request failed on the fake host: fake waiting-drafts failed"))
+      (expect prompts :to-be nil)
+      (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)))
+
   (it "offers the browser first when drafts are waiting, and opens it by default"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-verdict-test--open fixture))

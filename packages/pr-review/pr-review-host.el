@@ -16,10 +16,10 @@
 ;; host's string for a state pr-review refuses, which the host's check
 ;; refuses before shared code sees it), :source and :destination (branch
 ;; names), :source-hash and :destination-hash (short or full hashes,
-;; compared as prefixes of full SHAs), :source-repository, :from-fork (non-nil when the source repository is
-;; not the pull request's repository) and :closed-by (the name of who
-;; merged or closed it).  `pr-review-host-state-name' gives the host's
-;; word for a state.
+;; compared as prefixes of full SHAs), :source-repository, :from-fork
+;; (non-nil when the source repository is not the pull request's
+;; repository) and :closed-by (the name of who merged or closed it).
+;; `pr-review-host-state-name' gives the host's word for a state.
 
 ;;; Code:
 
@@ -41,10 +41,23 @@ the link.  Each host is a symbol with methods of the generics of
   "The :state values of the facts of a pull request that is closed.
 Compare with `memq': a state is a symbol.")
 
+(defconst pr-review-host-bitbucket-states
+  '(("OPEN" . open) ("MERGED" . merged) ("DECLINED" . closed))
+  "Alist from a `state' string of the Bitbucket API to its :state symbol.
+The Bitbucket adapter reads the API's states with it.  A `pr-review.eld'
+written before states were symbols stores these strings, so
+`pr-review-git-read-state' reads old state files with it too.")
+
+(defconst pr-review-host-default 'bitbucket
+  "The code host of a review that names none: Bitbucket.
+A `pr-review.eld' written before GitHub was a code host has no :host,
+and callers from that time pass no host; both mean Bitbucket.")
+
 (defun pr-review-host-of (state)
   "Return the code host of the review whose `pr-review.eld' is STATE.
-It is the symbol of :host; a review without it is a Bitbucket review."
-  (or (plist-get state :host) 'bitbucket))
+It is the symbol of :host; a review without it is a review on
+`pr-review-host-default'."
+  (or (plist-get state :host) pr-review-host-default))
 
 ;;;; The generics
 
@@ -143,6 +156,27 @@ comment while draft comments of the reviewer wait.")
 WHAT names the step, such as \"fetch\" or \"Bitbucket request\".  TEXT is
 the error output of the step: the :err of a `pr-review-host-error', or
 the error output of git.")
+
+;;;; Shared checks
+
+(defun pr-review-host-check-state (host id facts)
+  "Signal a `user-error' when pull request ID is in no state pr-review knows.
+FACTS are its facts from HOST.  The text names the known states in
+HOST's words; see `pr-review-host-state-name'."
+  (let ((state (plist-get facts :state)))
+    (unless (memq state '(open merged closed))
+      (let ((name (lambda (known) (pr-review-host-state-name host known))))
+        ;; The text ends with a period, so it goes through "%s".
+        (user-error "%s" (format "#%s is %s. pr-review knows only %s, %s and %s pull requests."
+                                 id state (funcall name 'open) (funcall name 'merged)
+                                 (funcall name 'closed)))))))
+
+(defun pr-review-host-from-fork-p (source-repository repository)
+  "Return non-nil when SOURCE-REPOSITORY is not REPOSITORY.
+Both are full names, such as \"owner/repo\", compared ignoring case.  A
+nil SOURCE-REPOSITORY, such as a deleted fork's, is a fork."
+  (not (and source-repository repository
+            (string= (downcase source-repository) (downcase repository)))))
 
 ;;;; The registry
 

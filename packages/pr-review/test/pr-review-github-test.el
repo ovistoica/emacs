@@ -360,7 +360,7 @@ the answer through it."
                (pr-review-github-pull-request-facts
                 "owner" "repo" (apply #'pr-review-github-test--pull fields)))
               :to-equal '(:fetch-source "refs/pull/7/head"
-                                        :fetch-destination "23041507ec7d369a0e02be1de94c744017cdacc9"))))
+                          :fetch-destination "23041507ec7d369a0e02be1de94c744017cdacc9"))))
 
   (it "accepts an open, merged or closed pull request from a branch of the repository"
     (dolist (state '(open merged closed))
