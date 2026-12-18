@@ -16,10 +16,10 @@
 ;; host's string for a state pr-review refuses, which the host's check
 ;; refuses before shared code sees it), :source and :destination (branch
 ;; names), :source-hash and :destination-hash (short or full hashes,
-;; compared as prefixes of full SHAs), :source-repository, :from-fork (non-nil when the source repository is
-;; not the pull request's repository) and :closed-by (the name of who
-;; merged or closed it).  `pr-review-host-state-name' gives the host's
-;; word for a state.
+;; compared as prefixes of full SHAs), :source-repository, :from-fork
+;; (non-nil when the source repository is not the pull request's
+;; repository) and :closed-by (the name of who merged or closed it).
+;; `pr-review-host-state-name' gives the host's word for a state.
 
 ;;; Code:
 

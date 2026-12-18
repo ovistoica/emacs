@@ -619,7 +619,7 @@ reviewer's pending review, which publishes its drafts, or makes a
 review at COMMIT when none is pending.  `close' closes the pull
 request and leaves the drafts pending.  See
 `pr-review-github-verdict-request'.  The calls are synchronous.  A
-failure, such as GitHub's refusal of an approval of one's own pull
+failure, such as GitHub's refusal of Approve on one's own pull
 request, signals `pr-review-github-error' with GitHub's text."
   (let* ((review (unless (eq verdict 'close)
                    (pr-review-github--get (pr-review-github-pending-review workspace repo id)

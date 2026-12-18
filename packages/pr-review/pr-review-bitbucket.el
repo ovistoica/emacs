@@ -474,7 +474,7 @@ A verdict does not publish drafts, and waiting drafts do not block a
 published comment."
   (list :publish-drafts nil :drafts-block-publishing nil))
 
-;; A pending comment is visible only to its author, and the API has no
+;; A draft comment is visible only to its author, and the API has no
 ;; list of them.
 (cl-defmethod pr-review-host-waiting-drafts ((_host (eql bitbucket)) _workspace _repo _id)
   "Return nil: Bitbucket cannot tell how many draft comments wait."

@@ -23,7 +23,8 @@
 (require 'transient)
 (require 'pr-review-git)
 (require 'pr-review-host)
-;; The Bitbucket adapter: its methods of the generics of `pr-review-host'.
+;; The Bitbucket and GitHub adapters: their methods of the generics of
+;; `pr-review-host'.
 (require 'pr-review-bitbucket)
 (require 'pr-review-github)
 (require 'pr-review-notes)
