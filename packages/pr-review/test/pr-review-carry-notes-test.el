@@ -20,7 +20,7 @@
 (defun pr-review-carry-notes-test--facts (fixture)
   "Return the pull request facts of FIXTURE that a refresh reads."
   (list :title "The fixture pull request" :author "Agent" :description "Changes."
-        :state "OPEN" :source (plist-get fixture :source)
+        :state 'open :source (plist-get fixture :source)
         :destination (plist-get fixture :destination)))
 
 (defun pr-review-carry-notes-test--add (worktree &rest fields)

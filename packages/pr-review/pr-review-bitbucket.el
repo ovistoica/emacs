@@ -114,22 +114,38 @@ and quotes the first line of STDERR."
 JSON is the alist that `pr-review-bitbucket--api' returns for
 `/repositories/<ws>/<repo>/pullrequests/<id>'.  The result is a plist
 with :title, :author, :author-id (the account uuid of the author),
-:description, :state, :source and :destination (branch names),
-:source-hash, :destination-hash (short hashes), :source-repository (the
-full name of the source repository) and :closed-by (the name of who
-merged or declined it)."
-  (let ((get (apply-partially #'pr-review-bitbucket--get json)))
+:description, :state (see `pr-review-bitbucket--state'), :source and
+:destination (branch names), :source-hash, :destination-hash (short
+hashes), :source-repository (the full name of the source repository),
+:from-fork (non-nil when it is not the destination repository, the pull
+request's) and :closed-by (the name of who merged or declined it)."
+  (let* ((get (apply-partially #'pr-review-bitbucket--get json))
+         (source-repository (funcall get 'source 'repository 'full_name))
+         (repository (funcall get 'destination 'repository 'full_name)))
     (list :title (funcall get 'title)
           :author (funcall get 'author 'display_name)
           :author-id (funcall get 'author 'uuid)
           :description (funcall get 'description)
-          :state (funcall get 'state)
+          :state (pr-review-bitbucket--state (funcall get 'state))
           :source (funcall get 'source 'branch 'name)
           :destination (funcall get 'destination 'branch 'name)
           :source-hash (funcall get 'source 'commit 'hash)
           :destination-hash (funcall get 'destination 'commit 'hash)
-          :source-repository (funcall get 'source 'repository 'full_name)
+          :source-repository source-repository
+          :from-fork (not (equal (and source-repository (downcase source-repository))
+                                 (and repository (downcase repository))))
           :closed-by (funcall get 'closed_by 'display_name))))
+
+(defun pr-review-bitbucket--state (state)
+  "Return the facts' :state for STATE, the `state' of the API.
+`OPEN', `MERGED' and `DECLINED' are `open', `merged' and `closed'.
+Another, such as `SUPERSEDED', stays the string, which
+`pr-review-bitbucket--check-state' refuses."
+  (pcase state
+    ("OPEN" 'open)
+    ("MERGED" 'merged)
+    ("DECLINED" 'closed)
+    (_ state)))
 
 ;;;; bkt
 
@@ -297,7 +313,7 @@ FACTS are its facts, see `pr-review-bitbucket-pull-request-facts'."
   "Signal a `user-error' when pull request ID is in no state pr-review knows.
 FACTS are its facts."
   (let ((state (plist-get facts :state)))
-    (unless (member state (cons "OPEN" pr-review-host-closed-states))
+    (unless (memq state (cons 'open pr-review-host-closed-states))
       (user-error "%s" (format "#%s is %s. pr-review knows only open, merged and declined %s"
                                id state "pull requests.")))))
 
@@ -324,7 +340,7 @@ For a merged or declined pull request, return (:fetch-source S
 :destination-hash of FACTS (see `pr-review-bitbucket-full-sha').  For
 another, return nil: its branches are fetched.  A failed expansion is a
 `user-error' that names the hash."
-  (when (member (plist-get facts :state) pr-review-host-closed-states)
+  (when (memq (plist-get facts :state) pr-review-host-closed-states)
     (let ((expand
            (lambda (hash)
              (condition-case err
@@ -397,6 +413,15 @@ synchronous, with no body.  A failure signals
 (cl-defmethod pr-review-host-name ((_host (eql bitbucket)))
   "Return the name of Bitbucket."
   "Bitbucket")
+
+(cl-defmethod pr-review-host-state-name ((_host (eql bitbucket)) state)
+  "Return Bitbucket's word for STATE: \"open\", \"merged\" or \"declined\".
+Another STATE, a string of the API, is returned in lower case."
+  (pcase state
+    ('open "open")
+    ('merged "merged")
+    ('closed "declined")
+    (_ (downcase (format "%s" state)))))
 
 (cl-defmethod pr-review-host-pull-request ((_host (eql bitbucket)) workspace repo id
                                            &optional callback)

@@ -10,10 +10,14 @@
 ;;
 ;; The facts plist of a pull request is what shared code reads of it,
 ;; never the host's JSON: :title, :author, :author-id, :description,
-;; :state ("OPEN", "MERGED", "DECLINED" or a state pr-review refuses),
-;; :source and :destination (branch names), :source-hash and
-;; :destination-hash (short hashes), :source-repository and :closed-by
-;; (the name of who merged or declined it).
+;; :state (the symbol `open', `merged' or `closed', or the host's string
+;; for a state pr-review refuses, which the host's check refuses before
+;; shared code sees it), :source and :destination (branch names),
+;; :source-hash and :destination-hash (short hashes),
+;; :source-repository, :from-fork (non-nil when the source repository is
+;; not the pull request's repository) and :closed-by (the name of who
+;; merged or closed it).  `pr-review-host-state-name' gives the host's
+;; word for a state.
 
 ;;; Code:
 
@@ -31,8 +35,9 @@ the link.  Each host is a symbol with methods of the generics of
 
 (define-error 'pr-review-host-error "Code host request failed")
 
-(defconst pr-review-host-closed-states '("MERGED" "DECLINED")
-  "The :state values of the facts of a pull request that is closed.")
+(defconst pr-review-host-closed-states '(merged closed)
+  "The :state values of the facts of a pull request that is closed.
+Compare with `memq': a state is a symbol.")
 
 (defun pr-review-host-of (state)
   "Return the code host of the review whose `pr-review.eld' is STATE.
@@ -43,6 +48,11 @@ It is the symbol of :host; a review without it is a Bitbucket review."
 
 (cl-defgeneric pr-review-host-name (host)
   "Return the name of HOST for a user, such as \"Bitbucket\".")
+
+(cl-defgeneric pr-review-host-state-name (host state)
+  "Return the word of HOST for STATE, for a user.
+STATE is the :state of the facts of a pull request: `open', `merged' or
+`closed'.  Bitbucket says \"declined\" for `closed'.")
 
 (cl-defgeneric pr-review-host-parse-link (host text)
   "Parse TEXT as the link of a pull request of HOST.

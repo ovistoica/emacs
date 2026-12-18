@@ -10,6 +10,8 @@
 
 (require 'buttercup)
 (require 'pr-review-magit)
+;; The header names a state with the word of the review's host.
+(require 'pr-review-bitbucket)
 (require 'magit-difftastic)
 (require 'pr-review-status-fixture
          (expand-file-name "pr-review-status-fixture"
@@ -35,7 +37,7 @@
                       :tip "a1b2c3d" :subject "Convert report parts to EUR"
                       :link "https://bitbucket.org/ws/kapital/pull-requests/14593"
                       :progress "2 of 5 files reviewed, 1 partly"
-                      :state "OPEN")))
+                      :state 'open)))
 
   (it "has one fact per line and no State line for an open pull request"
     (expect (pr-review-magit-header-lines facts)
@@ -49,15 +51,23 @@
               "Progress:  2 of 5 files reviewed, 1 partly")))
 
   (it "adds a State line for a merged or a declined pull request"
-    (expect (car (last (pr-review-magit-header-lines (plist-put facts :state "MERGED"))))
+    (expect (car (last (pr-review-magit-header-lines (plist-put facts :state 'merged))))
             :to-equal "State:     MERGED")
-    (expect (car (last (pr-review-magit-header-lines (plist-put facts :state "DECLINED"))))
+    (expect (car (last (pr-review-magit-header-lines (plist-put facts :state 'closed))))
             :to-equal "State:     DECLINED"))
+
+  (it "names the state with the word of the review's host"
+    (cl-defmethod pr-review-host-state-name ((_host (eql magit-test)) _state) "shut")
+    (expect (car (last (pr-review-magit-header-lines
+                        (thread-first facts
+                                      (plist-put :state 'closed)
+                                      (plist-put :host 'magit-test)))))
+            :to-equal "State:     SHUT"))
 
   (it "adds one Submodule line per changed submodule, after the State line"
     (expect (last (pr-review-magit-header-lines
                    (thread-first facts
-                                 (plist-put :state "MERGED")
+                                 (plist-put :state 'merged)
                                  (plist-put :submodules '(("sql/pg_bitemporal" "a1b2c3d" "e4f5a6b")
                                                           ("vendor/lib" "0000000" "1234567")))))
                   3)

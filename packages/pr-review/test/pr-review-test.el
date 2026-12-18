@@ -61,7 +61,7 @@
                   :source "feature/the-pr" :destination "main"
                   :title "The fixture pull request" :author "Agent"
                   :description "Changes for the fixture.\n\nSecond paragraph."
-                  :state "OPEN"))
+                  :state open))
         (expect (pr-review-fixture-git worktree "diff" "--name-only")
                 :to-match "new-unreviewed.txt"))))
 
@@ -608,7 +608,7 @@ the full SHA of the commit in FIXTURE's origin."
         (expect 'pr-review-magit-show :to-have-been-called-with worktree)
         (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
                            :state)
-                :to-equal "MERGED")
+                :to-be 'merged)
         (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/tip")
                 :to-equal tip)
         (expect (pr-review-fixture-git clone "rev-parse" "refs/pr-review/1/base")
@@ -635,7 +635,13 @@ the full SHA of the commit in FIXTURE's origin."
                 :to-equal tip)
         (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
                            :state)
-                :to-equal "DECLINED"))))
+                :to-be 'closed)
+        ;; The file stores the symbol, not Bitbucket's string.
+        (expect (plist-get (with-temp-buffer
+                             (insert-file-contents (pr-review-git-state-file worktree))
+                             (read (current-buffer)))
+                           :state)
+                :to-be 'closed))))
 
   (it "opens nothing when a hash cannot be expanded"
     (pr-review-fixture-with-environment
@@ -680,7 +686,7 @@ the full SHA of the commit in FIXTURE's origin."
         (expect 'message :to-have-been-called-with "%s" "#1 is merged and up to date")
         (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
                            :state)
-                :to-equal "MERGED"))))
+                :to-be 'merged))))
 
   (it "reports a declined pull request with nothing new as declined and up to date"
     (pr-review-fixture-with-environment
@@ -711,7 +717,7 @@ the full SHA of the commit in FIXTURE's origin."
                 :to-equal tip)
         (expect (plist-get (pr-review-git-read-state (pr-review-git-state-file worktree))
                            :state)
-                :to-equal "MERGED")
+                :to-be 'merged)
         (expect (pr-review-fixture-git worktree "diff" "--name-only")
                 :to-match "added-later.txt")))))
 
@@ -740,7 +746,7 @@ the full SHA of the commit in FIXTURE's origin."
     (condition-case nil
         (pr-review-git-refresh worktree (list :source (plist-get fixture :source)
                                               :destination (plist-get fixture :destination)
-                                              :state "OPEN"))
+                                              :state 'open))
       (pr-review-git-error nil))
     (delete-file hook)))
 

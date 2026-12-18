@@ -40,7 +40,7 @@
   (before-each
     (setq facts (list :id 7 :title "T" :author "Ana" :source "s" :destination "main"
                       :tip "a1b2c3d" :subject "S" :link "fake:ws/repo/7"
-                      :progress "0 of 1 files reviewed" :state "OPEN")))
+                      :progress "0 of 1 files reviewed" :state 'open)))
 
   (it "comes after Author and reads Agent review for a review without :kind"
     (expect (seq-take (pr-review-magit-header-lines facts) 3)

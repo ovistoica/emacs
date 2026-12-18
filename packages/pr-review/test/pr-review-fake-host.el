@@ -47,7 +47,7 @@ opened by the user `{agent}'; the current user is `{agent}' too."
                            :author "Agent"
                            :author-id "{agent}"
                            :description "Changes for the fixture."
-                           :state "OPEN"
+                           :state 'open
                            :source (plist-get fixture :source)
                            :destination (plist-get fixture :destination)
                            :source-hash (substring (pr-review-fixture-git
@@ -77,6 +77,10 @@ opened by the user `{agent}'; the current user is `{agent}' too."
 (cl-defmethod pr-review-host-name ((_host (eql fake)))
   "Return the name of the fake host."
   "Fake")
+
+(cl-defmethod pr-review-host-state-name ((_host (eql fake)) state)
+  "Return the fake host's word for STATE, its symbol's name: \"closed\"."
+  (format "%s" state))
 
 (cl-defmethod pr-review-host-parse-link ((_host (eql fake)) text)
   "Parse TEXT as a fake link `fake:<ws>/<repo>/<id>'."

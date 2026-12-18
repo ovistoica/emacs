@@ -11,9 +11,10 @@
 
 (require 'seq)
 (require 'subr-x)
+(require 'pr-review-host)
 
 (defgroup pr-review nil
-  "Review Bitbucket pull requests in Magit."
+  "Review pull requests of a code host in Magit."
   :group 'tools
   :prefix "pr-review-")
 
@@ -22,7 +23,7 @@
 `git merge-tree' learned `-X' in git 2.43; the refresh needs it.")
 
 (defconst pr-review-git-log-buffer "*pr-review-log*"
-  "Name of the buffer that logs every git and `bkt' call.")
+  "Name of the buffer that logs every git call and every call to the code host.")
 
 (define-error 'pr-review-git-error "Git failed")
 
@@ -143,12 +144,23 @@ Nil when git fails; the failure is in the log."
       (prin1 state (current-buffer))
       (insert "\n"))))
 
+(defconst pr-review-git--old-states '(("OPEN" . open) ("MERGED" . merged) ("DECLINED" . closed))
+  "Alist from the string :state of an old `pr-review.eld' to its symbol.
+A state file written before states were symbols stores Bitbucket's
+strings.")
+
 (defun pr-review-git-read-state (file)
-  "Return the plist that FILE holds."
-  (with-temp-buffer
-    (let ((coding-system-for-read 'utf-8-unix))
-      (insert-file-contents file))
-    (read (current-buffer))))
+  "Return the plist that FILE holds.
+A string :state of an old `pr-review.eld' reads as its symbol; see
+`pr-review-git--old-states'."
+  (let ((plist (with-temp-buffer
+                 (let ((coding-system-for-read 'utf-8-unix))
+                   (insert-file-contents file))
+                 (read (current-buffer)))))
+    (if-let* ((old (and (keywordp (car-safe plist))
+                        (assoc (plist-get plist :state) pr-review-git--old-states))))
+        (plist-put plist :state (cdr old))
+      plist)))
 
 (defun pr-review-git-kind (state)
   "Return the kind of the review whose `pr-review.eld' is STATE.
@@ -303,7 +315,7 @@ It is `<parent of CLONE>/<CLONE name>-worktrees/review-<ID>'."
   "Fetch SOURCE and DESTINATION of pull request ID into private refs of CLONE.
 They land in `refs/pr-review/ID/new-tip' and `new-dest'.  Each of SOURCE
 and DESTINATION is a branch name on `origin', or a full commit SHA (for
-a merged or declined pull request, whose branch may be gone).  No branch
+a merged or closed pull request, whose branch may be gone).  No branch
 and no remote-tracking ref moves.  A failure signals
 `pr-review-git-error' and, as git does, updates neither ref."
   (pr-review-git-string
@@ -339,7 +351,7 @@ the tip and every change unstaged, and writes STATE.  Return the worktree
 directory.
 
 FETCH-SOURCE and FETCH-DESTINATION, full SHAs, replace the branches in
-the fetch when given: a merged or declined pull request is fetched by
+the fetch when given: a merged or closed pull request is fetched by
 SHA, since its source branch may be gone or may have moved on.
 
 A failing git call signals `pr-review-git-error'.  Before `worktree add' no
@@ -615,17 +627,20 @@ T2."
 
 (defun pr-review-git-refresh-report (inputs)
   "Return the one-line report of a refresh from INPUTS, a plist.
-For an up-to-date pull request INPUTS has :id, :up-to-date t and :state.
-Else it has :id, :commits and :files (the counts), :sent-back (the files
-whose reviewed hunks went back to unstaged because of the destination
-branch), :destination and :old-destination (branch names).  Parts with
-nothing to say are left out."
+For an up-to-date pull request INPUTS has :id, :up-to-date t, :state
+and :host, the code host that names the state (see
+`pr-review-host-state-name'), `bitbucket' when nil.  Else it has :id,
+:commits and :files (the counts), :sent-back (the files whose reviewed
+hunks went back to unstaged because of the destination branch),
+:destination and :old-destination (branch names).  Parts with nothing
+to say are left out."
   (let ((id (plist-get inputs :id)))
     (if (plist-get inputs :up-to-date)
         (let ((state (plist-get inputs :state)))
-          (if (member state '(nil "OPEN"))
+          (if (memq state '(nil open))
               (format "#%s is up to date" id)
-            (format "#%s is %s and up to date" id (downcase state))))
+            (format "#%s is %s and up to date" id
+                    (pr-review-host-state-name (pr-review-host-of inputs) state))))
       (let* ((commits (or (plist-get inputs :commits) 0))
              (files (or (plist-get inputs :files) 0))
              (sent-back (plist-get inputs :sent-back))
@@ -700,7 +715,8 @@ them changes a file, an index entry or a ref of the review."
                 (let ((report (pr-review-git-refresh-report
                                (list :id id :up-to-date t
                                      :state (or (plist-get facts :state)
-                                                (plist-get state :state))))))
+                                                (plist-get state :state))
+                                     :host (pr-review-host-of state)))))
                   (pr-review-git-write-state
                    (pr-review-git-state-file worktree)
                    (apply #'pr-review-git--plist-put state
@@ -1031,7 +1047,7 @@ holds `pr-review.eld'.  The worktree is removed with `git worktree remove
 -f -f' (its index is dirty by design and it is locked), which also
 removes GIT-DIR, its notes included; then every `refs/pr-review/<id>/*'
 is deleted.  This works also when the worktree directory is gone.
-Nothing happens on Bitbucket.  A failing git call signals
+Nothing happens on the code host.  A failing git call signals
 `pr-review-git-error'."
   (let* ((git-dir (file-name-as-directory git-dir))
          (state (pr-review-git-read-state

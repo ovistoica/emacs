@@ -30,6 +30,11 @@
   (it "reads the :host of a state file"
     (expect (pr-review-host-of '(:host fake :id 1)) :to-be 'fake)))
 
+(describe "pr-review-host-state-name"
+  (it "gives each host's own word for a state"
+    (expect (pr-review-host-state-name 'fake 'closed) :to-equal "closed")
+    (expect (pr-review-host-state-name 'bitbucket 'closed) :to-equal "declined")))
+
 (describe "pr-review-host-read-link"
   (it "gives the link to the first host of pr-review-hosts that parses it"
     (let ((pr-review-hosts '(fake bitbucket)))

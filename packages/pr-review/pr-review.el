@@ -1,4 +1,4 @@
-;;; pr-review.el --- Review Bitbucket pull requests in Magit -*- lexical-binding: t; -*-
+;;; pr-review.el --- Review pull requests of a code host in Magit -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Ovi Stoica
 
@@ -12,7 +12,7 @@
 
 ;;; Commentary:
 
-;; Review a Bitbucket pull request in Magit.  `pr-review-open' reads the link
+;; Review a pull request of a code host in Magit.  `pr-review-open' reads the link
 ;; of a pull request, fetches it into private refs of the local clone, and
 ;; opens a review worktree next to the clone in which every change of the
 ;; pull request is unstaged.  The reviewer stages hunks to mark them as
@@ -213,7 +213,7 @@ See `pr-review-host-pull-request'.  A failed request becomes a
      (pr-review--host-error host id (concat (pr-review-host-name host) " request")
                             (plist-get (cdr err) :err)))))
 
-;; Pull requests in a state that is not open, such as merged or declined,
+;; Pull requests in a state that is not open, such as merged or closed,
 ;; are read and fetched too; how is the host's, in
 ;; `pr-review-host-fetch-refspecs'.
 (defun pr-review--fetch-facts (host workspace repo id facts)
@@ -224,7 +224,7 @@ see `pr-review-host-fetch-refspecs'."
 
 ;;;###autoload
 (defun pr-review-open (link &optional flip)
-  "Open a new review of the Bitbucket pull request at LINK, or return to one.
+  "Open a new review of the pull request at LINK, or return to one.
 LINK is a link, or a review plist of `pr-review-list-reviews'.
 Interactively, choose among the existing reviews of every clone, or type
 or paste a link; the default is the link at point, else the newest link
@@ -789,7 +789,7 @@ opens; the offer comes again next time."
   "Whether to ask the code host about the pull request of a new review buffer.
 When non-nil, each time a review status buffer is created the pull
 request is read in the background, and one echo-area line says when it
-has new commits or was merged or declined."
+has new commits or was merged or closed."
   :type 'boolean
   :group 'pr-review)
 
@@ -809,8 +809,9 @@ the reviewed commit."
            (newer (not (and (stringp hash) (stringp reviewed)
                             (string-prefix-p hash reviewed))))
            (name (plist-get facts :closed-by)))
-      (if (member state pr-review-host-closed-states)
-          (concat (format "#%s was %s" id (downcase state))
+      (if (memq state pr-review-host-closed-states)
+          (concat (format "#%s was %s" id
+                          (pr-review-host-state-name (or host (pr-review-host-of nil)) state))
                   (when name (format " by %s" name))
                   "."
                   (when newer " Type R for its final version, C-c r f to finish."))
@@ -1470,9 +1471,10 @@ there.  See `pr-review-verdict-flow'."
          (state (pr-review--chat-state review)))
     (unless (pr-review-git-peer-review-p state)
       (user-error "Verdicts are for peer reviews"))
-    (when (member (plist-get state :state) pr-review-host-closed-states)
+    (when (memq (plist-get state :state) pr-review-host-closed-states)
       (user-error "#%s is %s: no verdict" (plist-get state :id)
-                  (downcase (plist-get state :state))))
+                  (pr-review-host-state-name (pr-review-host-of state)
+                                             (plist-get state :state))))
     (pr-review-check-interrupted (plist-get review :worktree))
     (pr-review-verdict-flow review)))
 
@@ -1550,16 +1552,18 @@ implementing worktree: it refuses."
   '("i" "Visit in the implementing worktree" pr-review-visit-implementing-file
     :if pr-review-agent-review-p))
 
-(defun pr-review-implementing-text (ahead dirty)
+(defun pr-review-implementing-text (host ahead dirty)
   "Return what to tell about the implementing worktree, or nil.
+HOST is the code host of the review, named with `pr-review-host-name'.
 AHEAD is the number of its commits after the reviewed commit; DIRTY is
 non-nil when it has uncommitted changes to tracked files."
-  (let ((parts (delq nil
-                     (list (and (> ahead 0)
-                                (format (concat "The implementing worktree is %d %s ahead "
-                                                "of Bitbucket. This review shows Bitbucket.")
-                                        ahead (if (= ahead 1) "commit" "commits")))
-                           (and dirty "The implementing worktree has uncommitted changes.")))))
+  (let* ((name (pr-review-host-name host))
+         (parts (delq nil
+                      (list (and (> ahead 0)
+                                 (format (concat "The implementing worktree is %d %s ahead "
+                                                 "of %s. This review shows %s.")
+                                         ahead (if (= ahead 1) "commit" "commits") name name))
+                            (and dirty "The implementing worktree has uncommitted changes.")))))
     (and parts (string-join parts " "))))
 
 (defun pr-review-implementing-check-text (worktree &rest _)
@@ -1571,14 +1575,15 @@ implementing worktree.  Nothing is fetched.  The rest of the arguments
 are ignored, so this function is on `pr-review-after-refresh-functions',
 which shows the text under the refresh report."
   (let ((state (pr-review-git-read-state (pr-review-git-state-file worktree))))
-    (when (and (equal (plist-get state :state) "OPEN")
+    (when (and (eq (plist-get state :state) 'open)
                (not (pr-review-git-peer-review-p state)))
       (pcase (pr-review--implementing-candidates worktree)
         (`(,implementing)
          (when-let* ((commit (pr-review--reviewed-commit
                               (list :worktree worktree :git-dir (pr-review-git-dir worktree))))
                      (found (pr-review-git-implementing-state implementing commit)))
-           (pr-review-implementing-text (plist-get found :ahead)
+           (pr-review-implementing-text (pr-review-host-of state)
+                                        (plist-get found :ahead)
                                         (plist-get found :dirty))))))))
 
 (defun pr-review-check-implementing-worktree (worktree)
@@ -1920,7 +1925,7 @@ finish did not happen."
                                 :worktree (if missing (plist-get state :clone) worktree))))
               (pr-review--copy-batch review (pr-review--unsent-batch review)))))
          (when (and peer
-                    (not (member (plist-get state :state) pr-review-host-closed-states)))
+                    (not (memq (plist-get state :state) pr-review-host-closed-states)))
            (pr-review-verdict-flow (list :git-dir git-dir :worktree worktree)))
          (condition-case err
              (pr-review-git-finish git-dir)
