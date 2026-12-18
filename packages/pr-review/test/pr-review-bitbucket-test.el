@@ -403,6 +403,19 @@
     (expect (with-current-buffer "*pr-review-log*" (buffer-string))
             :to-match "api /repositories/ws/repo/pullrequests/1/comments -X POST --input"))
 
+  ;; Regression: while another process keeps sending output, as an ECA
+  ;; chat or a language server does, Emacs may never run the sentinel of
+  ;; the finished `bkt' process; the call froze Emacs until C-g.
+  (it "returns while another process keeps sending output"
+    (let ((noise (make-process :name "pr-review-test-noise" :connection-type 'pipe
+                               :noquery t :command '("yes" "noise")
+                               :filter #'ignore)))
+      (unwind-protect
+          (expect (with-timeout (5 'hung)
+                    (alist-get 'state (pr-review-bitbucket--api "/user")))
+                  :to-equal "OPEN")
+        (delete-process noise))))
+
   (it "calls the callback with the result when run asynchronously"
     (let (calls)
       (pr-review-bitbucket--api "/ok" (lambda (result error) (push (list result error) calls)))

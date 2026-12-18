@@ -191,10 +191,12 @@ PATH)."
     (funcall callback result error)))
 
 (defun pr-review-bitbucket--start (arguments callback)
-  "Start `bkt' with ARGUMENTS and return its process.
+  "Start `bkt' with ARGUMENTS and return (PROCESS . FINISH).
 ARGUMENTS are those of `pr-review-bitbucket--arguments'.  CALLBACK is
 called as in `pr-review-bitbucket--finish' when the process ends or
-after `pr-review-bitbucket-timeout' seconds."
+after `pr-review-bitbucket-timeout' seconds.  FINISH, a function of
+the process, ends the call once the process has ended; the sentinel
+calls it, and `pr-review-host-wait' when the sentinel is late."
   (let* ((default-directory (expand-file-name "~/"))
          (program (or (executable-find pr-review-bitbucket-program)
                       (user-error "Cannot find `%s' on `exec-path'"
@@ -203,6 +205,23 @@ after `pr-review-bitbucket-timeout' seconds."
          (out-buffer (generate-new-buffer " *pr-review-bkt*" t))
          (timed-out nil)
          (timer nil)
+         (finish
+          (pr-review-host-finish-once
+           (lambda (process)
+             (when timer (cancel-timer timer))
+             (let ((out (with-current-buffer out-buffer (buffer-string)))
+                   (err (with-temp-buffer
+                          (insert-file-contents err-file)
+                          (buffer-string))))
+               (kill-buffer out-buffer)
+               (delete-file err-file)
+               (if timed-out
+                   (pr-review-bitbucket--finish
+                    arguments "" (format "bkt timed out after %s s\n%s"
+                                         pr-review-bitbucket-timeout err)
+                    "timeout" callback)
+                 (pr-review-bitbucket--finish
+                  arguments out err (process-exit-status process) callback))))))
          (process
           (make-process
            :name "pr-review-bkt"
@@ -217,26 +236,13 @@ after `pr-review-bitbucket-timeout' seconds."
            :sentinel
            (lambda (process _event)
              (unless (process-live-p process)
-               (when timer (cancel-timer timer))
-               (let ((out (with-current-buffer out-buffer (buffer-string)))
-                     (err (with-temp-buffer
-                            (insert-file-contents err-file)
-                            (buffer-string))))
-                 (kill-buffer out-buffer)
-                 (delete-file err-file)
-                 (if timed-out
-                     (pr-review-bitbucket--finish
-                      arguments "" (format "bkt timed out after %s s\n%s"
-                                           pr-review-bitbucket-timeout err)
-                      "timeout" callback)
-                   (pr-review-bitbucket--finish
-                    arguments out err (process-exit-status process) callback))))))))
+               (funcall finish process))))))
     (setq timer (run-at-time pr-review-bitbucket-timeout nil
                              (lambda ()
                                (when (process-live-p process)
                                  (setq timed-out t)
                                  (delete-process process)))))
-    process))
+    (cons process finish)))
 
 (defun pr-review-bitbucket--api (path &optional callback method body)
   "Run `bkt api PATH' and return its parsed JSON.
@@ -256,16 +262,13 @@ plist.
 This is the only function that runs `bkt'.  The command line and the
 error output go to `*pr-review-log*'."
   (if callback
-      (pr-review-bitbucket--start (pr-review-bitbucket--arguments path method body) callback)
+      (car (pr-review-bitbucket--start (pr-review-bitbucket--arguments path method body)
+                                       callback))
     (let* ((outcome nil)
-           (process (pr-review-bitbucket--start
+           (started (pr-review-bitbucket--start
                      (pr-review-bitbucket--arguments path method body)
                      (lambda (result error) (setq outcome (list result error))))))
-      (unwind-protect
-          (while (not outcome)
-            (accept-process-output process 0.05))
-        (when (process-live-p process)
-          (delete-process process)))
+      (pr-review-host-wait (car started) (cdr started) (lambda () outcome))
       (when (cadr outcome)
         (signal 'pr-review-bitbucket-error (cadr outcome)))
       (car outcome))))

@@ -178,6 +178,40 @@ nil SOURCE-REPOSITORY, such as a deleted fork's, is a fork."
   (not (and source-repository repository
             (string= (downcase source-repository) (downcase repository)))))
 
+;;;; Waiting for a call
+
+;; Emacs runs the sentinel of a finished process only when no other
+;; input is waiting.  While another process keeps sending output, as an
+;; ECA chat or a language server does, the sentinel may wait for a long
+;; time, or for ever.  A synchronous call to a code host therefore does
+;; not wait for the sentinel: once its process has ended, it finishes
+;; the call itself.
+
+(defun pr-review-host-finish-once (finish)
+  "Return a function of a process that calls FINISH with it only once.
+The adapters run the end of a call to their code host through it, from
+the sentinel or from `pr-review-host-wait', whichever comes first."
+  (let ((finished nil))
+    (lambda (process)
+      (unless finished
+        (setq finished t)
+        (funcall finish process)))))
+
+(defun pr-review-host-wait (process finish done-p)
+  "Wait until DONE-P returns non-nil, for the call to a code host in PROCESS.
+FINISH is the function of `pr-review-host-finish-once' that ends the
+call; its sentinel calls it too.  Once PROCESS has ended, read the rest
+of its output and call FINISH, without waiting for the sentinel.  On a
+quit or an error, delete PROCESS when it still runs."
+  (unwind-protect
+      (while (not (funcall done-p))
+        (if (process-live-p process)
+            (accept-process-output process 0.05)
+          (while (accept-process-output process 0 nil t))
+          (funcall finish process)))
+    (when (process-live-p process)
+      (delete-process process))))
+
 ;;;; The registry
 
 (defun pr-review-host-read-link (text)
