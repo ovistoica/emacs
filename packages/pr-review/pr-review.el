@@ -1435,10 +1435,16 @@ comments that still wait: a list of notes, where a waiting draft has
 (defun pr-review--waiting-drafts (host state notes)
   "Return the number of draft comments that wait on HOST.
 STATE is the review's `pr-review.eld', NOTES its notes.  Ask HOST
-first; see `pr-review-verdict-waiting-drafts'."
-  (pr-review-verdict-waiting-drafts
-   notes (pr-review-host-waiting-drafts host (plist-get state :workspace)
-                                        (plist-get state :repo) (plist-get state :id))))
+first; see `pr-review-verdict-waiting-drafts'.  A failed request is a
+`user-error' with the host's message; see `pr-review-host-error-message'."
+  (let ((id (plist-get state :id)))
+    (pr-review-verdict-waiting-drafts
+     notes (condition-case err
+               (pr-review-host-waiting-drafts host (plist-get state :workspace)
+                                              (plist-get state :repo) id)
+             (pr-review-host-error
+              (pr-review--host-error host id (concat (pr-review-host-name host) " request")
+                                     (plist-get (cdr err) :err)))))))
 
 (defun pr-review--drafts-text (count)
   "Return \"COUNT draft comments\", singular for one."

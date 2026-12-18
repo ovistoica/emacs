@@ -20,7 +20,7 @@
 :origin is the remote URL that names the fake repository, :facts the
 facts plist of its pull request, :user the id of the current user and
 :fail a list of the operations that fail: `pull-request',
-`current-user' and `verdict'.
+`current-user', `verdict' and `waiting-drafts'.
 
 A verdict is recorded in :verdicts, oldest first, as the symbol
 `approve', `request-changes', `comment' or `close'; a failed one
@@ -158,7 +158,10 @@ See `pr-review-fake-host' for the switches."
       pr-review-fake-host-default-verdicts))
 
 (cl-defmethod pr-review-host-waiting-drafts ((_host (eql fake)) _workspace _repo _id)
-  "Return the :waiting-drafts of `pr-review-fake-host'."
+  "Return the :waiting-drafts of `pr-review-fake-host'.
+Fail when `waiting-drafts' is in :fail."
+  (when (pr-review-fake-host--fails-p 'waiting-drafts)
+    (signal 'pr-review-fake-host-error (pr-review-fake-host--error 'waiting-drafts)))
   (plist-get pr-review-fake-host :waiting-drafts))
 
 (cl-defmethod pr-review-host-verdict ((_host (eql fake)) _workspace _repo _id commit verdict)

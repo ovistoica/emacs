@@ -408,6 +408,19 @@ Unsent notes give (ID)."
                                 " or publish them with C-c r V, Comment."))
       (expect (plist-get pr-review-fake-host :comments) :to-be nil)))
 
+  (it "refuses to publish now, posting nothing, when counting the waiting drafts fails"
+    (pr-review-fixture-with-environment
+      (setq worktree (pr-review-post-test--open
+                      fixture :capabilities '(:publish-drafts t :drafts-block-publishing t)
+                      :fail '(waiting-drafts))
+            choice "Post and publish now")
+      (pr-review-post-test--add-notes worktree)
+      (expect (pr-review-post-test--submit worktree)
+              :to-throw 'user-error
+              '("#1: Fake request failed on the fake host: fake waiting-drafts failed"))
+      (expect (plist-get pr-review-fake-host :comments) :to-be nil)
+      (expect (seq-every-p #'cdr (pr-review-post-test--sent worktree)) :to-be nil)))
+
   (it "publishes now when no draft waits, or when drafts do not block it"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-post-test--open
