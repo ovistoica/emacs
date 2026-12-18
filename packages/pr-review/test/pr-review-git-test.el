@@ -11,6 +11,8 @@
 (require 'buttercup)
 (require 'seq)
 (require 'pr-review-git)
+;; The refresh report names a state with the word of the review's host.
+(require 'pr-review-bitbucket)
 (require 'pr-review-fixture
          (expand-file-name "pr-review-fixture"
                            (file-name-directory (or load-file-name buffer-file-name))))
@@ -41,9 +43,16 @@
                    :title "Change “report” part currencies ✓"
                    :author "Ovi Stoica"
                    :description "Line one\n\n- \"quoted\" \\ back\nLast line"
-                   :state "OPEN")))
+                   :state open)))
       (pr-review-git-write-state file state)
       (expect (pr-review-git-read-state file) :to-equal state)))
+
+  (it "reads the string state of a file written before states were symbols"
+    (expect (mapcar (lambda (old)
+                      (pr-review-git-write-state file (list :id 1 :state old))
+                      (pr-review-git-read-state file))
+                    '("OPEN" "MERGED" "DECLINED"))
+            :to-equal '((:id 1 :state open) (:id 1 :state merged) (:id 1 :state closed))))
 
   (it "writes the whole plist, however long"
     (let ((state (list :description (make-string 5000 ?x) :id 1)))
@@ -59,7 +68,7 @@
                      :source (plist-get fixture :source)
                      :destination (plist-get fixture :destination)
                      :title "The fixture pull request" :author "Agent"
-                     :description "Changes." :state "OPEN")))
+                     :description "Changes." :state 'open)))
     (while fields
       (setq state (plist-put state (pop fields) (pop fields))))
     state))
@@ -247,12 +256,17 @@
             :to-equal "#7 refreshed: no new changes"))
 
   (it "says when the pull request is up to date"
-    (expect (pr-review-git-refresh-report '(:id 7 :up-to-date t :state "OPEN"))
+    (expect (pr-review-git-refresh-report '(:id 7 :up-to-date t :state open))
             :to-equal "#7 is up to date")
-    (expect (pr-review-git-refresh-report '(:id 7 :up-to-date t :state "MERGED"))
+    (expect (pr-review-git-refresh-report '(:id 7 :up-to-date t :state merged))
             :to-equal "#7 is merged and up to date")
-    (expect (pr-review-git-refresh-report '(:id 7 :up-to-date t :state "DECLINED"))
-            :to-equal "#7 is declined and up to date")))
+    (expect (pr-review-git-refresh-report '(:id 7 :up-to-date t :state closed))
+            :to-equal "#7 is declined and up to date"))
+
+  (it "names the state with the word of the review's host"
+    (cl-defmethod pr-review-host-state-name ((_host (eql git-test)) _state) "shut")
+    (expect (pr-review-git-refresh-report '(:id 7 :up-to-date t :state closed :host git-test))
+            :to-equal "#7 is shut and up to date")))
 
 (defun pr-review-git-test--staged (worktree)
   "Return the reviewed files of WORKTREE as `git diff --cached --name-status' lines."
@@ -277,7 +291,7 @@ With CACHED, of the reviewed diff, else of the diff to review."
 (defun pr-review-git-test--facts (fixture &rest fields)
   "Return the pull request facts of FIXTURE that a refresh stores, FIELDS replaced."
   (let ((facts (list :title "The fixture pull request" :author "Agent"
-                     :description "Changes." :state "OPEN"
+                     :description "Changes." :state 'open
                      :source (plist-get fixture :source)
                      :destination (plist-get fixture :destination))))
     (while fields

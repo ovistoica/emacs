@@ -164,7 +164,7 @@ FIELDS go to `pr-review-fake-host-setup'."
   (it "asks for no verdict on a merged pull request"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-peer-finish-test--open fixture 'peer))
-      (pr-review-peer-finish-test--set-state worktree :state "MERGED")
+      (pr-review-peer-finish-test--set-state worktree :state 'merged)
       (pr-review-peer-finish-test--finish worktree)
       (expect prompts :to-be nil)
       (expect (plist-get pr-review-fake-host :verdicts) :to-be nil)

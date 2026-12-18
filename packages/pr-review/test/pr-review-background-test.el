@@ -30,40 +30,48 @@ CLOSED-BY is the display name of who merged or declined it."
   (it "says nothing for an open pull request at the reviewed commit"
     (expect (pr-review-background-check-text
              14593 pr-review-background-test--reviewed
-             (pr-review-background-test--object "OPEN" "a1b2c3d4e5f6") nil)
+             (pr-review-background-test--object 'open "a1b2c3d4e5f6") nil)
             :to-be nil))
 
   (it "says that an open pull request has new commits"
     (expect (pr-review-background-check-text
              14593 pr-review-background-test--reviewed
-             (pr-review-background-test--object "OPEN" "ffffffffffff") nil)
+             (pr-review-background-test--object 'open "ffffffffffff") nil)
             :to-equal "#14593 has new commits. Type R to refresh."))
 
   (it "says who merged a pull request with a newer source commit, and what to type"
     (expect (pr-review-background-check-text
              14593 pr-review-background-test--reviewed
-             (pr-review-background-test--object "MERGED" "ffffffffffff" "Ann Lee") nil)
+             (pr-review-background-test--object 'merged "ffffffffffff" "Ann Lee") nil)
             :to-equal
             "#14593 was merged by Ann Lee. Type R for its final version, C-c r f to finish."))
 
   (it "says who declined a pull request with a newer source commit, and what to type"
     (expect (pr-review-background-check-text
              14593 pr-review-background-test--reviewed
-             (pr-review-background-test--object "DECLINED" "ffffffffffff" "Ann Lee") nil)
+             (pr-review-background-test--object 'closed "ffffffffffff" "Ann Lee") nil)
             :to-equal
             "#14593 was declined by Ann Lee. Type R for its final version, C-c r f to finish."))
 
   (it "says only who merged a pull request with nothing new"
     (expect (pr-review-background-check-text
              14593 pr-review-background-test--reviewed
-             (pr-review-background-test--object "MERGED" "a1b2c3d4e5f6" "Ann Lee") nil)
+             (pr-review-background-test--object 'merged "a1b2c3d4e5f6" "Ann Lee") nil)
             :to-equal "#14593 was merged by Ann Lee."))
 
   (it "says only who declined a pull request with nothing new"
     (expect (pr-review-background-check-text
              14593 pr-review-background-test--reviewed
-             (pr-review-background-test--object "DECLINED" "a1b2c3d4e5f6" "Ann Lee") nil)
+             (pr-review-background-test--object 'closed "a1b2c3d4e5f6" "Ann Lee") nil)
             :to-equal "#14593 was declined by Ann Lee."))
+
+  (it "names the state with the word of the review's host"
+    (cl-defmethod pr-review-host-state-name ((_host (eql background-test)) _state) "shut")
+    (expect (pr-review-background-check-text
+             14593 pr-review-background-test--reviewed
+             (pr-review-background-test--object 'closed "a1b2c3d4e5f6" "Ann Lee") nil
+             'background-test)
+            :to-equal "#14593 was shut by Ann Lee."))
 
   (it "says that Bitbucket could not be reached when the request failed"
     (expect (pr-review-background-check-text

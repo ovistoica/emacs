@@ -10,7 +10,7 @@
 
 (package "pr-review"
          "0.1.0"
-         "Review Bitbucket pull requests in Magit")
+         "Review pull requests of a code host in Magit")
 
 (keywords "vc" "tools")
 

@@ -227,13 +227,16 @@ FIELDS go to `pr-review-fake-host-setup'."
               :to-throw 'user-error '("Verdicts are for peer reviews"))
       (expect prompts :to-be nil)))
 
-  (it "refuses for a merged or declined pull request"
+  (it "refuses for a merged or closed pull request, in the host's words"
     (pr-review-fixture-with-environment
       (setq worktree (pr-review-verdict-test--open fixture))
-      (pr-review-verdict-test--set-state worktree :state "MERGED")
+      (pr-review-verdict-test--set-state worktree :state 'merged)
       (expect (pr-review-verdict-test--run worktree)
               :to-throw 'user-error '("#1 is merged: no verdict"))
-      (pr-review-verdict-test--set-state worktree :state "DECLINED")
+      (pr-review-verdict-test--set-state worktree :state 'closed)
+      (expect (pr-review-verdict-test--run worktree)
+              :to-throw 'user-error '("#1 is closed: no verdict"))
+      (pr-review-verdict-test--set-state worktree :host 'bitbucket)
       (expect (pr-review-verdict-test--run worktree)
               :to-throw 'user-error '("#1 is declined: no verdict"))
       (expect prompts :to-be nil)

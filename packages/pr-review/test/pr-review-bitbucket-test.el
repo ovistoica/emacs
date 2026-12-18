@@ -150,19 +150,41 @@
                         :author "Ovi Stoica"
                         :author-id "{x}"
                         :description "Line one\nLine two"
-                        :state "OPEN"
+                        :state open
                         :source "CHM-881-currencies"
                         :destination "main"
                         :source-hash "0123456789ab"
                         :destination-hash "ba9876543210"
                         :source-repository "ohanainc/kapital"
+                        :from-fork nil
                         :closed-by nil)))
 
   (it "names who closed a merged or declined pull request"
     (expect (plist-get (pr-review-bitbucket-pull-request-facts
                         '((state . "MERGED") (closed_by (display_name . "Ann Lee"))))
                        :closed-by)
-            :to-equal "Ann Lee")))
+            :to-equal "Ann Lee"))
+
+  (it "reads the states pr-review knows as symbols, and keeps another as its string"
+    (expect (mapcar (lambda (state)
+                      (plist-get (pr-review-bitbucket-pull-request-facts
+                                  `((state . ,state)))
+                                 :state))
+                    '("OPEN" "MERGED" "DECLINED" "SUPERSEDED"))
+            :to-equal '(open merged closed "SUPERSEDED")))
+
+  (it "says a pull request is from a fork when its source repository is another"
+    (expect (plist-get (pr-review-bitbucket-pull-request-facts
+                        '((source (repository (full_name . "someone/kapital")))
+                          (destination (repository (full_name . "ohanainc/kapital")))))
+                       :from-fork)
+            :not :to-be nil)))
+
+(describe "The Bitbucket state names"
+  (it "says open, merged and declined"
+    (expect (mapcar (apply-partially #'pr-review-host-state-name 'bitbucket)
+                    '(open merged closed))
+            :to-equal '("open" "merged" "declined"))))
 
 (describe "The Bitbucket adapter"
   (it "reads the current user as the uuid of GET /user"
@@ -176,7 +198,7 @@
             :and-return-value '((state . "OPEN") (author (display_name . "A") (uuid . "{a}"))))
     (let ((facts (pr-review-host-pull-request 'bitbucket "ws" "repo" 7)))
       (expect (plist-get facts :author-id) :to-equal "{a}")
-      (expect (plist-get facts :state) :to-equal "OPEN"))
+      (expect (plist-get facts :state) :to-be 'open))
     (expect 'pr-review-bitbucket--api
             :to-have-been-called-with "/repositories/ws/repo/pullrequests/7"))
 

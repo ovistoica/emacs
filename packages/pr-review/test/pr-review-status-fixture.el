@@ -24,7 +24,7 @@
          :source (plist-get fixture :source)
          :destination (plist-get fixture :destination)
          :title "The fixture pull request" :author "Agent"
-         :description "Changes." :state "OPEN")))
+         :description "Changes." :state 'open)))
 
 (defun pr-review-status-fixture-show (directory)
   "Show the Magit status buffer of DIRECTORY with `magit-status-setup-buffer'.
