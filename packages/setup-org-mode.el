@@ -274,7 +274,7 @@ LABEL is used in the echo-area message."
           ("p" "Private templates")
           ("ps" "Shopping item" entry
            (file+headline "~/Dropbox/org/inbox.org" "Shopping list")
-           "* %? :SHOPPING:\n")
+           "* TODO %? :SHOPPING:\n")
           ("pt" "TODO entry" entry
            (file+headline "~/Dropbox/org/private.org" "Capture")
            (file "~/Dropbox/org/tpl-todo.txt"))

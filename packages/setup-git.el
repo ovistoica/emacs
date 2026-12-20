@@ -6,6 +6,31 @@
 ;;; Code:
 
 (declare-function magit-git-lines "magit-git")
+(declare-function magit-toplevel "magit-git")
+(declare-function magit-get-mode-buffer "magit-mode")
+
+(defvar my/previous-window-configuration)
+
+(defun my/magit-status-show-existing (&optional arg)
+  "Show this repository's Magit status buffer fullscreen, as it is.
+When a status buffer already exists for the repository, switch to it
+without refreshing it, so point and difftastic toggles stay put; press
+`g' in it to refresh.  Otherwise, or with a prefix ARG, run
+`magit-status'."
+  (interactive "P")
+  (require 'magit)
+  (let ((buffer (and (not arg)
+                     (magit-toplevel)
+                     (magit-get-mode-buffer 'magit-status-mode))))
+    (cond ((null buffer) (call-interactively #'magit-status))
+          ((eq buffer (current-buffer)) (delete-other-windows))
+          (t (let ((prev (list (current-window-configuration) (point-marker))))
+               (switch-to-buffer buffer)
+               (delete-other-windows)
+               ;; Like `wrap-fullscreen': `q' (`magit-quit') returns here.
+               (setq-local my/previous-window-configuration prev))))))
+
+(global-set-key (kbd "C-x g") #'my/magit-status-show-existing)
 
 (use-package magit
   :defer t
