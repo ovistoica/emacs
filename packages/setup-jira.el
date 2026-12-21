@@ -19,6 +19,13 @@
 
 (declare-function jira-issues--reset-pagination "jira-issues")
 (declare-function jira-issues--fetch-and-display "jira-issues")
+(declare-function jira-issues-mode "jira-issues")
+(declare-function jira-api--initialize-current-url "jira-api")
+(declare-function jira-api-get-basic-data "jira-api")
+(declare-function jira-complete-ask-issue "jira-complete" (&optional prompt))
+(declare-function jira-detail-show-issue "jira-detail" (key))
+
+(defvar jira-issues--current-jql)
 
 (defvar jira-token)
 
@@ -42,17 +49,42 @@ Signals a `user-error' if the `op' CLI is not found or not signed in."
       (setq jira-token result)
       (message "jira: token loaded from 1Password"))))
 
+(defun my/jira-ensure-token! ()
+  "Fetch the Jira token from 1Password unless `jira-token' is already set."
+  (when (or (not (boundp 'jira-token))
+            (null jira-token)
+            (string-empty-p jira-token))
+    (my/jira-fetch-token-from-1password)))
+
 (defun my/jira--ensure-token-then-call (orig-fn &rest args)
   "Fetch the Jira token from 1Password if not yet set, then call ORIG-FN with ARGS.
 Self-removes after the first successful fetch so subsequent calls
 pay no overhead."
-  (when (or (not (boundp 'jira-token))
-            (null jira-token)
-            (string-empty-p jira-token))
-    (my/jira-fetch-token-from-1password))
+  (my/jira-ensure-token!)
   ;; Remove self so this overhead never runs again in this session.
   (advice-remove 'jira-issues #'my/jira--ensure-token-then-call)
   (apply orig-fn args))
+
+;;; API gateway ---------------------------------------------------------
+;;
+;; The 1Password token is a *scoped* Atlassian API token.  Atlassian
+;; accepts scoped tokens only through the api.atlassian.com gateway; the
+;; site URL answers 401 (x-seraph-loginreason: AUTHENTICATED_FAILED).
+;; `jira-base-url' stays on the site, so "open in browser" links work,
+;; and only the REST URLs that jira.el builds are rewritten here.
+
+(defconst my/jira-site-url "https://teamohana.atlassian.net"
+  "The TeamOhana Jira site URL, used for browser links.")
+
+(defconst my/jira-api-gateway-url
+  "https://api.atlassian.com/ex/jira/7fa964ce-1020-4f9d-a9bd-2281e32368f4"
+  "The api.atlassian.com gateway URL for the TeamOhana Jira site (cloud id).")
+
+(defun my/jira--api-url-via-gateway (url)
+  "Return URL with the Jira site prefix replaced by the API gateway prefix."
+  (if (string-prefix-p my/jira-site-url url)
+      (concat my/jira-api-gateway-url (substring url (length my/jira-site-url)))
+    url))
 
 ;;; Saved queries -------------------------------------------------------
 ;;
@@ -91,7 +123,10 @@ take precedence; local queries fill in anything missing."
 
 (use-package jira
   :config
-  (setq jira-base-url "https://teamohana.atlassian.net")
+  (setq jira-base-url my/jira-site-url)
+  ;; Send REST calls through the gateway; see "API gateway" above.
+  ;; `jira-api--url' is jira.el's single URL builder for every request.
+  (advice-add 'jira-api--url :filter-return #'my/jira--api-url-via-gateway)
   (setq jira-username "ovi@teamohana.com")
   ;; Token is intentionally not set here — fetched lazily on first use.
   (setq jira-token nil)
@@ -122,19 +157,51 @@ take precedence; local queries fill in anything missing."
 ;; with the API response, which would wipe local entries).
 (add-hook 'jira-issues-mode-hook #'my/jira-merge-saved-queries)
 
-;;; Quick-open command --------------------------------------------------
+;;; Quick-open commands -------------------------------------------------
+
+(defun my/jira-show-jql! (jql)
+  "Open the *Jira Issues* buffer and list the issues that match JQL.
+Sets up the buffer like `jira-issues', but skips its first fetch.  That
+fetch uses the menu's default arguments (`--myself'), and while it runs
+jira.el drops any other fetch, so the list showed every issue assigned
+to you instead of the JQL result.  Note that `g' (`tablist-revert')
+lists with the menu arguments again."
+  (require 'jira-issues)
+  (my/jira-ensure-token!)
+  (switch-to-buffer "*Jira Issues*")
+  (jira-issues-mode)
+  (jira-api--initialize-current-url)
+  (jira-api-get-basic-data)
+  (setq jira-issues--current-jql jql)
+  (jira-issues--reset-pagination)
+  (jira-issues--fetch-and-display nil))
 
 (defun my/jira-open-saved-query ()
   "Prompt for a saved query by name and open the issues list with it applied."
   (interactive)
+  (my/jira-ensure-token!)
   (let* ((all-queries (append my/jira-saved-queries jira-filters))
          (name (completing-read "Jira saved query: " (mapcar #'car all-queries) nil t))
          (jql  (cdr (assoc name all-queries))))
     (when jql
-      (jira-issues)
-      (setq jira-issues--current-jql jql)
-      (jira-issues--reset-pagination)
-      (jira-issues--fetch-and-display nil))))
+      (my/jira-show-jql! jql))))
+
+(defun my/jira-open-issue ()
+  "Prompt for a Jira issue key or URL and show that issue.
+The prompt defaults to the issue key or Jira URL at point."
+  (interactive)
+  (require 'jira-complete)
+  (require 'jira-detail)
+  (my/jira-ensure-token!)
+  ;; On bad input `jira-complete-ask-issue' returns its error message, so
+  ;; check the key here.
+  (let ((key (upcase (or (jira-complete-ask-issue "Jira issue (key or URL)") ""))))
+    (unless (string-match-p "\\`[A-Z][A-Z0-9]*-[0-9]+\\'" key)
+      (user-error "Not a Jira issue key or URL"))
+    (jira-detail-show-issue key)))
+
+;; `C-x j' is the Jira prefix; org-mode adds `l' and `i' (settings/work.el).
+(keymap-global-set "C-x j o" #'my/jira-open-issue)
 
 (provide 'setup-jira)
 ;;; setup-jira.el ends here
