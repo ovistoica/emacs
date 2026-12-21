@@ -64,5 +64,25 @@ A macro, because `skip-unless' works only in the body of `ert-deftest'."
   (setup-jira-test--load)
   (should (equal (jira-api--get-current-url) setup-jira-test--site)))
 
+(ert-deftest setup-jira/search-jql ()
+  "Keywords become a full-text JQL search, newest updates first."
+  (setup-jira-test--load)
+  (should (equal (my/jira-search-jql "recruiting  sorting ")
+                 "text ~ \"recruiting  sorting\" ORDER BY updated DESC"))
+  (should (equal (my/jira-search-jql "impersonation" t)
+                 (concat "assignee = currentUser() AND text ~ \"impersonation\""
+                         " ORDER BY updated DESC"))))
+
+(ert-deftest setup-jira/search-jql-escapes ()
+  "Double quotes and backslashes in keywords are escaped for JQL."
+  (setup-jira-test--load)
+  (should (equal (my/jira-search-jql "\"Not set\" a\\b")
+                 "text ~ \"\\\"Not set\\\" a\\\\b\" ORDER BY updated DESC")))
+
+(ert-deftest setup-jira/search-jql-empty ()
+  "Blank keywords signal a `user-error'."
+  (setup-jira-test--load)
+  (should-error (my/jira-search-jql "   ") :type 'user-error))
+
 (provide 'setup-jira-test)
 ;;; setup-jira-test.el ends here

@@ -200,8 +200,33 @@ The prompt defaults to the issue key or Jira URL at point."
       (user-error "Not a Jira issue key or URL"))
     (jira-detail-show-issue key)))
 
+(defvar my/jira-search-history nil
+  "Minibuffer history for `my/jira-search'.")
+
+(defun my/jira-search-jql (keywords &optional mine)
+  "Return JQL for a full-text search on KEYWORDS, newest updates first.
+`text ~' matches summary, description and comments.  With MINE
+non-nil, keep only issues assigned to the current user.  Signals a
+`user-error' when KEYWORDS is blank."
+  (let ((words (string-trim keywords)))
+    (when (string-empty-p words)
+      (user-error "No search keywords"))
+    (format "%stext ~ \"%s\" ORDER BY updated DESC"
+            (if mine "assignee = currentUser() AND " "")
+            (replace-regexp-in-string "[\"\\]" "\\\\\\&" words))))
+
+(defun my/jira-search (keywords &optional mine)
+  "List Jira issues that match KEYWORDS, newest updates first.
+With a prefix argument (MINE), keep only issues assigned to you."
+  (interactive
+   (list (read-string (if current-prefix-arg "Search my Jira issues: " "Search Jira: ")
+                      nil 'my/jira-search-history)
+         current-prefix-arg))
+  (my/jira-show-jql! (my/jira-search-jql keywords mine)))
+
 ;; `C-x j' is the Jira prefix; org-mode adds `l' and `i' (settings/work.el).
 (keymap-global-set "C-x j o" #'my/jira-open-issue)
+(keymap-global-set "C-x j s" #'my/jira-search)
 
 (provide 'setup-jira)
 ;;; setup-jira.el ends here
