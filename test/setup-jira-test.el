@@ -84,5 +84,47 @@ A macro, because `skip-unless' works only in the body of `ert-deftest'."
   (setup-jira-test--load)
   (should-error (my/jira-search-jql "   ") :type 'user-error))
 
+(defvar jira-detail--current-key)
+(declare-function jira-utils-marked-items "jira-utils" ())
+(declare-function jira-utils-marked-item "jira-utils" ())
+
+(ert-deftest setup-jira/detail-buffer-targets-its-issue ()
+  "In an issue detail buffer, the change menu acts on that buffer's issue.
+jira.el picks its issues with this expression; it used to give (nil),
+and the menu said \"Run jira-issues first\"."
+  (setup-jira-test--load)
+  (require 'jira-utils)
+  (with-temp-buffer
+    ;; tablist treats the line at point as the item when point is not at
+    ;; the end of the buffer, so the buffer needs some text, as a real
+    ;; detail buffer has.
+    ;; Lines that start with `*' look like tablist marks.
+    (insert "CHM-508  Some issue summary\n\nDescription\n* one\n* two\n")
+    (goto-char (point-min))
+    (setq-local jira-detail--current-key "CHM-508")
+    (should (equal (or (jira-utils-marked-items) (list (jira-utils-marked-item)))
+                   '("CHM-508")))
+    ;; Otherwise the menu greys out Resolution and Estimate.
+    (should-not (jira-utils-multiple-marked-items-p))))
+
+(ert-deftest setup-jira/issue-list-keeps-marked-rows ()
+  "In a tabulated list, marked rows and the row at point still count."
+  (setup-jira-test--load)
+  (require 'jira-utils)
+  (with-temp-buffer
+    (tablist-mode)
+    (setq tabulated-list-format [("Key" 10 nil)]
+          tabulated-list-entries '(("EX-1" ["EX-1"]) ("EX-2" ["EX-2"]) ("EX-3" ["EX-3"])))
+    (tabulated-list-init-header)
+    (tabulated-list-print)
+    (goto-char (point-min))
+    (should (equal (jira-utils-marked-items) '("EX-1")))
+    (should (equal (jira-utils-marked-item) "EX-1"))
+    (tablist-put-mark)
+    (forward-line 2)
+    (tablist-put-mark)
+    (should (equal (jira-utils-marked-items) '("EX-1" "EX-3")))
+    (should (jira-utils-multiple-marked-items-p))))
+
 (provide 'setup-jira-test)
 ;;; setup-jira-test.el ends here

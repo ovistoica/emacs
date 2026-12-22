@@ -86,6 +86,33 @@ pay no overhead."
       (concat my/jira-api-gateway-url (substring url (length my/jira-site-url)))
     url))
 
+;;; Change status from an issue detail buffer ---------------------------
+;;
+;; jira.el asks tablist for the marked issues in every buffer.  Outside a
+;; tabulated list, tablist returns the line at point (id nil) and counts
+;; every line that starts with `*' as marked.  So in an issue detail
+;; buffer the change menu (`C') said "Run jira-issues first", and with two
+;; `*' lines it greyed out Resolution and Estimate.  These advices ask
+;; tablist only in tabulated lists, like upstream PR #96
+;; (github.com/unmonoqueteclea/jira.el/pull/96).  Remove them once
+;; jira.el includes that fix.
+
+(defun my/jira--in-tablist-p ()
+  "Return non-nil when the current buffer is a tabulated list."
+  (derived-mode-p 'tabulated-list-mode))
+
+(defun my/jira--marked-items-only-in-tablist (orig-fn &rest args)
+  "Call ORIG-FN with ARGS in a tabulated list; elsewhere return nil."
+  (when (my/jira--in-tablist-p)
+    (apply orig-fn args)))
+
+(defun my/jira--marked-item-or-detail-key (orig-fn &rest args)
+  "Call ORIG-FN with ARGS in a tabulated list.
+Elsewhere return `jira-detail--current-key'."
+  (if (my/jira--in-tablist-p)
+      (apply orig-fn args)
+    (bound-and-true-p jira-detail--current-key)))
+
 ;;; Saved queries -------------------------------------------------------
 ;;
 ;; `jira-filters' is an alist of (NAME . JQL) used by the built-in
@@ -127,6 +154,11 @@ take precedence; local queries fill in anything missing."
   ;; Send REST calls through the gateway; see "API gateway" above.
   ;; `jira-api--url' is jira.el's single URL builder for every request.
   (advice-add 'jira-api--url :filter-return #'my/jira--api-url-via-gateway)
+  ;; Let `C' in an issue detail buffer act on that issue; see above.
+  (advice-add 'jira-utils-marked-items :around #'my/jira--marked-items-only-in-tablist)
+  (advice-add 'jira-utils-multiple-marked-items-p
+              :around #'my/jira--marked-items-only-in-tablist)
+  (advice-add 'jira-utils-marked-item :around #'my/jira--marked-item-or-detail-key)
   (setq jira-username "ovi@teamohana.com")
   ;; Token is intentionally not set here — fetched lazily on first use.
   (setq jira-token nil)
