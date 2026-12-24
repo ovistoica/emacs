@@ -13,8 +13,8 @@
 ;; session, with live per-chat status (idle / running / needs approval /
 ;; has a question / unread), elapsed time and current tool call,
 ;; cursor-follow preview in a side window, fold support, and management
-;; commands (accept tool calls, new/close/rename chat, permanent
-;; server-side delete, stop/restart session).
+;; commands (accept tool calls, new/close/rename chat, mark chat unread,
+;; permanent server-side delete, stop/restart session).
 ;;
 ;; Every chat takes exactly two lines.  The second is reserved for the
 ;; tool call in flight, or for the approval or question the chat is
@@ -47,6 +47,10 @@
 ;; Present in eca-chat.el but possibly missing from an older compiled
 ;; eca-chat.elc picked up at compile time.
 (declare-function eca-chat--switch-to-buffer "eca-chat" (buffer session))
+(declare-function eca-chat--clear-unread "eca-chat" (&optional session))
+(declare-function eca-chat--force-tab-line-update "eca-chat" ())
+(declare-function eca-chat--invalidate-tab-line-cache "eca-chat" (&optional session))
+(declare-function eca-chat--notify-status-changed "eca-chat" (session))
 (declare-function eca-chat-delete "eca-chat" ())
 (declare-function eca-chat--switch-windows-to-sibling "eca-chat" (session buffer))
 (declare-function eca-chat-send-prompt "eca-chat" (prompt))
@@ -213,7 +217,9 @@ of a chat.  Zero disables the padding."
 
 (defface multi-eca-chat-unread
   '((t :inherit eca-chat-tab-unread-face))
-  "Face for chat lines with a finished response not yet seen."
+  "Face for unread chat lines.
+These have a finished response not yet seen, or were marked unread by
+hand with `multi-eca-toggle-unread'."
   :group 'multi-eca)
 
 (defface multi-eca-chevron
@@ -264,6 +270,10 @@ via `register-val-jump-to'.")
   "In-flight tool calls of this chat buffer, newest first.
 Each element is a list (ID LABEL TURN), TURN being the value of
 `eca-chat--prompt-start-time' when the call was recorded.")
+
+(defvar-local multi-eca--marked-unread nil
+  "Non-nil when this chat buffer was marked unread by hand.
+See `multi-eca-toggle-unread'.")
 
 ;;;; Entry collection
 
@@ -928,9 +938,25 @@ No-op when the dashboard buffer does not exist."
     (setq multi-eca--refresh-timer
           (run-with-idle-timer 0.1 nil #'multi-eca--refresh))))
 
-(defun multi-eca--on-status-change (_session)
-  "Schedule a dashboard refresh after a session status transition."
+(defun multi-eca--on-status-change (session)
+  "Schedule a dashboard refresh after a status transition of SESSION.
+When the current buffer is a chat with a turn in progress, also drop
+its manual unread mark: eca tracks whether the new response is read."
+  (when (and multi-eca--marked-unread eca-chat--chat-loading)
+    (multi-eca--unmark-unread (current-buffer) session))
   (multi-eca--schedule-refresh))
+
+(defun multi-eca--marked-unread-p (&rest _)
+  "Return non-nil when the current chat was marked unread by hand.
+Installed as a before-until advice on `eca-chat--clear-unread', which
+eca runs whenever the chat is shown, so the mark outlives previews."
+  multi-eca--marked-unread)
+
+(defun multi-eca--forget-unread-mark (&rest _)
+  "Drop the manual unread mark of the chat about to be cleared.
+Installed as a before advice on `eca-chat--clear', which then resets
+eca's own unread state."
+  (setq multi-eca--marked-unread nil))
 
 (defun multi-eca--on-chat-kill ()
   "Schedule a dashboard refresh when an ECA chat buffer is killed."
@@ -1036,8 +1062,7 @@ entry block is a candidate.  Return nil when no line matches."
 
 (defun multi-eca--attention-line-p (entry)
   "Return non-nil when ENTRY is a chat entry worth jumping to.
-That is a chat needing attention (approval or question) or with an
-unread response."
+That is an unread chat or one needing attention (approval or question)."
   (and (multi-eca--chat-line-p entry)
        (let ((status (plist-get entry :status)))
          (or (multi-eca--attention-status-p status)
@@ -1058,14 +1083,14 @@ unread response."
     (message "No more chats")))
 
 (defun multi-eca-next-attention ()
-  "Move point to the next chat needing attention or with an unread response."
+  "Move point to the next chat that needs attention or is unread."
   (interactive)
   (if-let* ((pos (multi-eca--find-line 1 #'multi-eca--attention-line-p)))
       (goto-char pos)
     (message "No chats need attention or are unread")))
 
 (defun multi-eca-previous-attention ()
-  "Move point to the previous chat needing attention or with an unread response."
+  "Move point to the previous chat that needs attention or is unread."
   (interactive)
   (if-let* ((pos (multi-eca--find-line -1 #'multi-eca--attention-line-p)))
       (goto-char pos)
@@ -1177,14 +1202,59 @@ Reuses a window already showing BUF, else displays it via
 (defun multi-eca-visit ()
   "Focus the chat at point, or toggle folding when on a group header.
 The chat is selected in the main area right of the dashboard
-sidebar, reusing its window when already visible."
+sidebar, reusing its window when already visible.  Visiting also
+drops the manual unread mark, see `multi-eca-toggle-unread'."
   (interactive)
   (let ((entry (multi-eca--entry-at-point)))
     (pcase (and entry (plist-get entry :type))
-      ('chat (multi-eca--focus-chat (plist-get entry :buffer)
-                                    (plist-get entry :session)))
+      ('chat (let ((buf (plist-get entry :buffer))
+                   (session (plist-get entry :session)))
+               (when (buffer-live-p buf)
+                 (multi-eca--unmark-unread buf session))
+               (multi-eca--focus-chat buf session)))
       ('group (multi-eca-toggle-fold))
       (_ (user-error "Nothing at point")))))
+
+(defun multi-eca--mark-unread (buf session)
+  "Mark chat BUF of SESSION unread until `multi-eca--unmark-unread'."
+  (with-current-buffer buf
+    (setq multi-eca--marked-unread t)
+    (setq-local eca-chat--unread t)
+    (eca-chat--invalidate-tab-line-cache session)
+    (eca-chat--force-tab-line-update)
+    (eca-chat--notify-status-changed session)))
+
+(defun multi-eca--unmark-unread (buf session)
+  "Drop the manual unread mark of chat BUF of SESSION, making it read.
+No-op when BUF has no such mark."
+  (with-current-buffer buf
+    (when multi-eca--marked-unread
+      (setq multi-eca--marked-unread nil)
+      (eca-chat--clear-unread session))))
+
+(defun multi-eca-toggle-unread ()
+  "Mark the chat at point unread, or drop the mark set that way.
+Unlike the unread state eca sets itself, the mark survives showing
+the chat, so the cursor-follow preview leaves it alone.  It lasts
+until the chat starts a new turn or is cleared, this command runs
+again, or \\<multi-eca-list-mode-map>\\[multi-eca-visit] visits the chat."
+  (interactive)
+  (let* ((entry (multi-eca--chat-entry-at-point))
+         (buf (plist-get entry :buffer))
+         (session (plist-get entry :session)))
+    (cond
+     ((buffer-local-value 'multi-eca--marked-unread buf)
+      (multi-eca--unmark-unread buf session)
+      (message "Marked %S as read" (plist-get entry :title)))
+     ;; A stopping chat has no in-progress status, but eca still sets its
+     ;; unread flag when the stop completes, which would undo the mark.
+     ((or (buffer-local-value 'eca-chat--chat-loading buf)
+          (multi-eca--in-progress-status-p (multi-eca--chat-status buf)))
+      (user-error "Chat is still in progress"))
+     (t
+      (multi-eca--mark-unread buf session)
+      (message "Marked %S as unread" (plist-get entry :title))))
+    (multi-eca--refresh)))
 
 (defun multi-eca-accept-tool-calls ()
   "Accept every pending tool call of the chat at point."
@@ -1658,6 +1728,7 @@ Kills the compose buffer afterwards."
     (define-key map (kbd "M-n") #'multi-eca-next-attention)
     (define-key map (kbd "M-p") #'multi-eca-previous-attention)
     (define-key map (kbd "f") #'multi-eca-toggle-follow)
+    (define-key map (kbd "u") #'multi-eca-toggle-unread)
     (define-key map (kbd "a") #'multi-eca-accept-tool-calls)
     (define-key map (kbd "+") #'multi-eca-new-chat)
     ;; Same key as `eca-chat-new' in eca chat buffers.
@@ -1742,6 +1813,8 @@ frame; \\<multi-eca-list-mode-map>\\[multi-eca-quit] restores it."
 (add-hook 'kill-buffer-hook #'multi-eca--on-chat-kill)
 (add-hook 'window-buffer-change-functions #'multi-eca--on-window-change)
 (advice-add 'eca-chat-opened :after #'multi-eca--on-chat-opened)
+(advice-add 'eca-chat--clear-unread :before-until #'multi-eca--marked-unread-p)
+(advice-add 'eca-chat--clear :before #'multi-eca--forget-unread-mark)
 (advice-add 'eca-chat--point-at-new-context-p :around
             #'multi-eca-compose--suppress-chat-fields)
 (advice-add 'eca-chat--point-at-prompt-field-p :around

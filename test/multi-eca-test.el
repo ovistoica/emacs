@@ -2,10 +2,10 @@
 
 ;;; Commentary:
 
-;; ERT tests for the pure pieces of `multi-eca': tool call labels,
-;; elapsed-time labels, status styles, attention predicates, tool call
-;; tracking, line layout, chat and group rendering, and the header and
-;; mode line strings.
+;; ERT tests for `multi-eca': tool call labels, elapsed-time labels,
+;; status styles, attention predicates, the manual unread mark, tool
+;; call tracking, line layout, chat and group rendering, and the header
+;; and mode line strings.
 
 ;;; Code:
 
@@ -207,6 +207,83 @@ state is bound for the call only, so it is restored afterwards."
     (should-not (multi-eca--attention-line-p (list :type 'chat :status status))))
   (dolist (status '(approval question unread))
     (should-not (multi-eca--attention-line-p (list :type 'group :status status)))))
+
+;;;; Manual unread mark
+
+(defmacro multi-eca-test--with-chat (&rest body)
+  "Run BODY with `chat' bound to a chat buffer and point on its entry.
+The current buffer stands in for the dashboard."
+  (declare (indent 0) (debug t))
+  `(let ((multi-eca-buffer-name " *multi-eca-test-absent*")
+         (chat (generate-new-buffer " *multi-eca-test-chat*")))
+     (unwind-protect
+         (with-temp-buffer
+           (multi-eca--render-chat
+            (list :type 'chat :title "A" :status 'idle :buffer chat) 64)
+           (goto-char (point-min))
+           ,@body)
+       (kill-buffer chat))))
+
+(ert-deftest multi-eca-test-toggle-unread ()
+  "The mark outlives eca clearing the unread state; toggling drops it."
+  (multi-eca-test--with-chat
+    (multi-eca-toggle-unread)
+    (should (eq (multi-eca--chat-status chat) 'unread))
+    (with-current-buffer chat (eca-chat--clear-unread))
+    (should (eq (multi-eca--chat-status chat) 'unread))
+    (multi-eca-toggle-unread)
+    (should (eq (multi-eca--chat-status chat) 'idle))))
+
+(ert-deftest multi-eca-test-toggle-unread-keeps-eca-unread ()
+  "Marking a chat eca already holds unread keeps it unread."
+  (multi-eca-test--with-chat
+    (with-current-buffer chat (setq-local eca-chat--unread t))
+    (multi-eca-toggle-unread)
+    (with-current-buffer chat (eca-chat--clear-unread))
+    (should (eq (multi-eca--chat-status chat) 'unread))))
+
+(ert-deftest multi-eca-test-visit-drops-unread-mark ()
+  "Visiting a chat marked unread makes it read."
+  (multi-eca-test--with-chat
+    (multi-eca-toggle-unread)
+    (cl-letf (((symbol-function 'multi-eca--focus-chat) #'ignore))
+      (multi-eca-visit))
+    (should (eq (multi-eca--chat-status chat) 'idle))))
+
+(ert-deftest multi-eca-test-new-turn-drops-unread-mark ()
+  "Eca starting a turn in a chat marked unread drops the mark."
+  (multi-eca-test--with-chat
+    (multi-eca-toggle-unread)
+    (with-current-buffer chat
+      (cl-letf (((symbol-function 'eca-chat--refresh-transient-area) #'ignore))
+        (unwind-protect
+            (eca-chat--set-chat-loading (make-eca--session) t)
+          (when (timerp eca-chat--modeline-timer)
+            (cancel-timer eca-chat--modeline-timer))))
+      (should-not multi-eca--marked-unread)
+      (should-not eca-chat--unread))))
+
+(ert-deftest multi-eca-test-toggle-unread-in-progress ()
+  "A chat with a turn running or stopping cannot be marked unread."
+  (dolist (loading '(t stopping))
+    (multi-eca-test--with-chat
+      (with-current-buffer chat (setq-local eca-chat--chat-loading loading))
+      (should-error (multi-eca-toggle-unread) :type 'user-error)
+      (with-current-buffer chat
+        (should-not multi-eca--marked-unread)
+        (should-not eca-chat--unread)))))
+
+(ert-deftest multi-eca-test-clear-drops-unread-mark ()
+  "Clearing a chat marked unread drops the mark."
+  (multi-eca-test--with-chat
+    (multi-eca-toggle-unread)
+    (with-current-buffer chat
+      ;; No prompt area is needed to exercise the state reset.
+      (cl-letf (((symbol-function 'eca-chat--insert-prompt-string) #'ignore)
+                ((symbol-function 'eca-chat--refresh-context) #'ignore))
+        (eca-chat--clear))
+      (should-not multi-eca--marked-unread)
+      (should-not eca-chat--unread))))
 
 ;;;; Tool call tracking
 
