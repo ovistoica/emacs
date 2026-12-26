@@ -54,7 +54,10 @@
                (rust . ("https://github.com/tree-sitter/tree-sitter-rust" "v0.24.0"))
                ;; Only uben0's grammar works correctly with typst-ts-mode
                (typst . ("https://github.com/uben0/tree-sitter-typst"))
-
+               ;; Only the "-with-generated-files" tags ship parser.c, and 0.7.4
+               ;; breaks keyword highlighting in swift-ts-mode 20250915.
+               (swift . ("https://github.com/alex-pinkus/tree-sitter-swift"
+                         "0.7.3-with-generated-files"))
 
                ))
       (add-to-list 'treesit-language-source-alist grammar)
@@ -93,6 +96,11 @@
 ;; Grammar is installed by `os/setup-install-grammars' above.
 (use-package typst-ts-mode
   :mode ("\\.typ\\'" . typst-ts-mode))
+
+;; Swift tree-sitter major mode (from MELPA).
+;; Grammar is installed by `os/setup-install-grammars' above.
+(use-package swift-ts-mode
+  :mode ("\\.swift\\'" . swift-ts-mode))
 
 (use-package combobulate
   :after (treesit)
